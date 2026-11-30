@@ -852,18 +852,17 @@ void SeepageBoundaryPage::setupBatchGroupCombo()
                     for (MeshIdType id : source) ids.push_back(static_cast<vtkIdType>(id));
                     PickManager::instance().setPreviewPointIds(
                         pickDomain(), m_uuid, GridKind::Solid, ids);
-                }, Qt::UniqueConnection);
+                });
         connect(groupCombo, &CustomComboBox::dropdownClosed, this,
                 [this]()
                 {
                     PickManager::instance().clearPreviewSelection(
                         pickDomain(), m_uuid, PickMode::Node);
-                }, Qt::UniqueConnection);
+                });
     }
 
     connect(ui->btnBatchAdd, &QPushButton::clicked, this,
-            [this]() { onGroupChanged(ui->comboBoxGroup->currentIndex()); },
-            Qt::UniqueConnection);
+            [this]() { onGroupChanged(ui->comboBoxGroup->currentIndex()); });
     refreshGroupCombo();
 }
 

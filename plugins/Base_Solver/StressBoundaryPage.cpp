@@ -610,24 +610,21 @@ void StressBoundaryPage::setupBatchGroupCombo()
                         PickManager::instance().setPreviewEdgeKeys(pickDomain(), m_uuid,
                                                                    GridKind::Solid, edgeKeys);
                     }
-                },
-                Qt::UniqueConnection);
+                });
 
         connect(groupCombo, &CustomComboBox::dropdownClosed, this,
                 [this]()
                 {
                     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid,
                                                                   currentPickMode());
-                },
-                Qt::UniqueConnection);
+                });
     }
 
     connect(ui->btnBatchAdd, &QPushButton::clicked, this,
             [this]()
             {
                 onGroupChanged(ui->comboBoxGroup->currentIndex());
-            },
-            Qt::UniqueConnection);
+            });
 }
 
 void StressBoundaryPage::onGroupChanged(int index)

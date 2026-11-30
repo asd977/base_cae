@@ -21,6 +21,8 @@ def main():
     ap.add_argument('--cave-project', type=Path, required=True)
     ap.add_argument('--seepage-project', type=Path, required=True)
     ap.add_argument('--output', type=Path, required=True)
+    ap.add_argument('--cave-case', default='C06')
+    ap.add_argument('--seepage-case', default='D01')
     a = ap.parse_args()
     a.build = a.build.resolve()
     a.output = a.output.resolve()
@@ -60,10 +62,10 @@ def main():
     cases = []
     try:
         for name, source, identifier, code, stop in [
-            ('cave_controls_and_error_log', a.cave_project, 'C06', 0, False),
-            ('seepage_invalid_residual_and_no_head', a.seepage_project, 'D01', 0, False),
-            ('actual_nonzero_exit', a.cave_project, 'C06', 17, False),
-            ('user_stop', a.cave_project, 'C06', 0, True),
+            ('cave_controls_and_error_log', a.cave_project, a.cave_case, 0, False),
+            ('seepage_invalid_residual_and_no_head', a.seepage_project, a.seepage_case, 0, False),
+            ('actual_nonzero_exit', a.cave_project, a.cave_case, 17, False),
+            ('user_stop', a.cave_project, a.cave_case, 0, True),
         ]:
             project = a.output / name
             shutil.copytree(source / '工程数据', project / '工程数据')
@@ -71,7 +73,7 @@ def main():
             data = read(data_path)
             node = next(n for n in data['items'] if n['title'].startswith(identifier))
             data['items'] = [node]
-            if identifier == 'C06':
+            if source == a.cave_project:
                 def walk(n):
                     yield n
                     for child in n.get('children', []):
@@ -93,9 +95,11 @@ def main():
             (project / 'fixture-driver.log').write_bytes(result.stdout)
             workspace = project / node['title']
             manifest = read(workspace / '分析信息.json')
-            expected = 'stopped' if stop else 'failed' if code else 'completed'
+            # The fixture deliberately writes fatal ERROR diagnostics. A zero
+            # exit must retain them as a failed run, after the natural exit.
+            expected = 'stopped' if stop else 'failed'
             assert manifest['state'] == expected, (name, manifest, result.stdout[-2000:])
-            assert result.returncode == (8 if code else 0), (name, result.returncode)
+            assert result.returncode == (0 if stop else 8), (name, result.returncode)
             marker = workspace / 'fixture_natural_exit.json'
             if stop:
                 assert not marker.exists(), name

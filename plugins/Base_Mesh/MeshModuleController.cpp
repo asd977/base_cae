@@ -3108,6 +3108,8 @@ bool MeshModuleController::saveProject()
         vtkDataArray* elementIds = m_importedGrid->GetCellData()->GetArray("elem_id");
         auto* groupNames = vtkStringArray::SafeDownCast(
             m_importedGrid->GetCellData()->GetAbstractArray("BAR_GROUP_NAME"));
+        auto* placementUuids = vtkStringArray::SafeDownCast(
+            m_importedGrid->GetCellData()->GetAbstractArray("BAR_PLACEMENT_UUID"));
         QMap<int, QJsonObject> groups;
         QMap<int, QJsonArray> groupElements;
         for (vtkIdType cid = 0; groupIds && cid < m_importedGrid->GetNumberOfCells(); ++cid)
@@ -3121,6 +3123,9 @@ bool MeshModuleController::saveProject()
             if (groupNames && cid < groupNames->GetNumberOfValues())
                 group[QStringLiteral("name")] =
                     QString::fromStdString(groupNames->GetValue(cid));
+            if (placementUuids && cid < placementUuids->GetNumberOfValues())
+                group[QStringLiteral("placement_uuid")] =
+                    QString::fromStdString(placementUuids->GetValue(cid));
             groups.insert(groupId, group);
             groupElements[groupId].append(
                 elementIds ? static_cast<int>(elementIds->GetTuple1(cid))
@@ -3342,15 +3347,28 @@ bool MeshModuleController::loadProject()
             auto groupNames = vtkSmartPointer<vtkStringArray>::New();
             groupNames->SetName("BAR_GROUP_NAME");
             groupNames->SetNumberOfValues(cellCount);
+            auto* cachedPlacementUuids = vtkStringArray::SafeDownCast(
+                m_importedGrid->GetCellData()->GetAbstractArray("BAR_PLACEMENT_UUID"));
+            auto placementUuids = vtkSmartPointer<vtkStringArray>::New();
+            placementUuids->SetName("BAR_PLACEMENT_UUID");
+            placementUuids->SetNumberOfValues(cellCount);
             for (vtkIdType cid = 0; cid < cellCount; ++cid)
+            {
                 groupNames->SetValue(cid, std::string());
+                placementUuids->SetValue(cid,
+                    cachedPlacementUuids && cid < cachedPlacementUuids->GetNumberOfValues()
+                        ? cachedPlacementUuids->GetValue(cid) : std::string());
+            }
 
             QHash<int, QPair<int, QString>> groupByElementId;
+            QHash<int, QString> placementByGroupId;
             for (const QJsonValue& value : savedBarGroups)
             {
                 const QJsonObject group = value.toObject();
                 const int groupId = group.value(QStringLiteral("id")).toInt();
                 const QString name = group.value(QStringLiteral("name")).toString();
+                placementByGroupId.insert(groupId,
+                    group.value(QStringLiteral("placement_uuid")).toString());
                 for (const QJsonValue& element : group.value(QStringLiteral("element_ids")).toArray())
                     groupByElementId.insert(element.toInt(), qMakePair(groupId, name));
             }
@@ -3365,9 +3383,13 @@ bool MeshModuleController::loadProject()
                     continue;
                 groupIds->SetValue(cid, it.value().first);
                 groupNames->SetValue(cid, it.value().second.toStdString());
+                const QString placementUuid = placementByGroupId.value(it.value().first);
+                if (!placementUuid.isEmpty())
+                    placementUuids->SetValue(cid, placementUuid.toStdString());
             }
             m_importedGrid->GetCellData()->AddArray(groupIds);
             m_importedGrid->GetCellData()->AddArray(groupNames);
+            m_importedGrid->GetCellData()->AddArray(placementUuids);
         }
 
         normalizeGridAttributeTupleCounts(m_importedGrid);

@@ -39,8 +39,12 @@ def inspect_analytic_displacement(workspace, started, definition):
                 elif loading=='moment':v=P*x*x/(2*EI);theta=P*x/EI
                 elif loading=='uniform':v=P*x*x*(6*L*L-4*L*x+x*x)/(24*EI);theta=P*x*(3*L*L-3*L*x+x*x)/(6*EI)
                 elif loading=='rotation':v=P*x*x/(2*L);theta=P*x/L
+                elif loading=='tip_reference':
+                    if not (abs(x)<1e-8 or abs(x-L)<1e-8):raise ValueError('tip reference requires two-node beam fixture')
+                    expected=[0.,0.,0.] if abs(x)<1e-8 else definition['expected_free']
+                    v,theta=expected[1:]
                 else:raise ValueError('unknown beam loading')
-                expected=[0,v,theta]
+                if loading!='tip_reference':expected=[0,v,theta]
             elif definition.get('field')=='thermal_gradient':
                 axis=definition['gradient_axis'];beta=definition['strain_gradient_per_m']
                 expected=[beta*xyz[axis]*xyz[i] for i in range(3)]
@@ -95,8 +99,19 @@ def inspect_analytic_head(workspace,started,definition):
     return {'metrics':metrics,'errors':errors}
 
 
+def calculation_mode(node):
+    if node.get('type') in ('DamAnalysis','SlopeStabilityAnalysis'):
+        return int(node['state']['base_values'][18])
+    elif node.get('type')=='CaveExcavationAnalysis':
+        return int(next(p for p in walk(node) if p.get('type')=='CaveSupportComputation')['state'].get('line_22',1))
+    return 3
+
+
 def inspect_feature_results(workspace, started, node):
     """Require fresh native mode/wave outputs, not just preceding static results."""
+    # A hidden remembered modal/wave flag is not an active request in static
+    # mode. The dedicated mode audit separately asserts no dynamics ran.
+    if calculation_mode(node)==1:return {'artifacts':[],'errors':[]}
     settings=[p.get('state',{}) for p in walk(node)]
     def enabled(key):
         return any(str(s.get(key.lower(),s.get('values',{}).get(key,'0'))) not in ('0','0.0','False','') for s in settings)
@@ -223,6 +238,18 @@ def attempt(driver, project, case, phase, device, logs, timeout, node, debugger=
     results = inspect_results(manifest_path.parent, started,node['type']=='SeepageAnalysis')
     results['warnings']=list(manifest.get('convergenceWarnings',[]))
     results['postprocessing_generated']='post_prepared=1' in text
+    if phase=='geostress' and 'expected_geo_mode' in case:
+        protocol=manifest_path.parent/'IGEOS.DAT'
+        lines=protocol.read_text('gbk',errors='replace').splitlines() if protocol.exists() else []
+        def control(index):
+            try:return int(lines[index-1].split()[0].strip("'"))
+            except (ValueError,IndexError):return None
+        point_lines=[line for line in lines if 'NUM_GEO' in line]
+        point_count=int(point_lines[0].split()[0]) if point_lines else 0
+        results['geostress_protocol']={'mode':control(8),'force_enabled':control(11),'point_count':point_count}
+        if control(8)!=case['expected_geo_mode']:results['errors'].append('wrong exported geostress calculation mode')
+        if point_count<case.get('minimum_geo_points',0):results['errors'].append('measured regression points were not exported')
+        if 'expected_geo_force' in case and control(11)!=case['expected_geo_force']:results['errors'].append('nonzero geostress traction was not enabled')
     if postprocess and not results['postprocessing_generated']:results['errors'].append('postprocessing results were not generated')
     if phase=='analysis':
         equilibrium=inspect_static_convergence(text,node)
@@ -247,7 +274,11 @@ def attempt(driver, project, case, phase, device, logs, timeout, node, debugger=
     success = ((code == 0 or clean_fast_completion) and manifest.get('state') == 'completed'
                and '成功运行程序' in text and not results['errors'])
     if phase != 'geostress':
-        success = success and bool(results['displacements'])
+        # Dynamic-only modal extraction has new IEIGEN/mode data but need not
+        # rewrite static IIDISP. Fresh feature validation above remains strict.
+        modal_only_reuse=(calculation_mode(node)==2 and bool(results.get('feature_outputs'))
+                         and all('mode_count' in f for f in results['feature_outputs']))
+        success = success and (bool(results['displacements']) or modal_only_reuse)
     for token in ['forrtl: severe', 'ERROR ', 'NaN', 'Infinity']:
         if token in text:
             success = False
@@ -259,14 +290,18 @@ def attempt(driver, project, case, phase, device, logs, timeout, node, debugger=
     results['warnings']=list(dict.fromkeys(results['warnings']))
     inputs = manifest_path.parent/'计算输入'
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in inputs.iterdir() if p.is_file() and p.suffix.upper() in ('.DAT','.TXT')}
+              for p in (inputs.iterdir() if inputs.is_dir() else [])
+              if p.is_file() and p.suffix.upper() in ('.DAT','.TXT')}
+    if not inputs.is_dir():
+        results['errors'].append('No generated analysis input directory')
+        success = False
     return {'device': device, 'phase': phase, 'returncode': code, 'started_at_epoch':started,
             'elapsed_seconds': round(time.time()-started, 2), 'log': str(log),
             'completed':bool(success),'passed':bool(success and not results['warnings']), 'manifest': manifest, 'results': results,
-            'input_sha256': hashes,
-            'directory_files_match': Path('C:/IIIDIR.DAT').exists()
+            'input_sha256': hashes, 'native_launched': 'IDEVICE=' in text,
+            'directory_files_match': Path('C:/IIIDIR.DAT').exists() and Path('D:/IIIDIR.DAT').exists()
                 and Path('C:/IIIDIR.DAT').read_bytes()==Path('D:/IIIDIR.DAT').read_bytes(),
-            'native_error_bridge_active': 'solver\\Runtime\\' in Path('D:/IIIDIR.DAT').read_text('gbk',errors='replace')}
+            'native_error_bridge_active': Path('D:/IIIDIR.DAT').exists() and 'solver\\Runtime\\' in Path('D:/IIIDIR.DAT').read_text('gbk',errors='replace')}
 
 
 def accepted_static_dependency(root,project,case,dependency):
@@ -353,7 +388,8 @@ def main():
                     continue
                 node = solver_nodes[case['analysis_uuid']]
                 timeout=args.timeout if args.timeout is not None else case.get('timeout_seconds',180)
-                phases = (['geostress','analysis'] if node['type']=='CaveExcavationAnalysis'
+                phases = (['analysis'] if case.get('reuse_initial_geostress') else
+                    ['geostress','analysis'] if node['type']=='CaveExcavationAnalysis' or case.get('initial_geostress')
                     else ['steady','analysis'] if node['type']=='SeepageAnalysis' and node['state'].get('compute_type')==2
                     else ['analysis'])
                 passed = True

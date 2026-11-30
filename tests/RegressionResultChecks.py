@@ -65,6 +65,17 @@ class ResultChecks(unittest.TestCase):
         result=inspect_feature_results(self.root,self.started,{'state':{'ifwave':'1'}})
         self.assertEqual(len(result['errors']),2)
 
+    def test_static_mode_ignores_remembered_dynamic_flags(self):
+        values=['']*30;values[18]='1'
+        node={'type':'SlopeStabilityAnalysis','state':{'base_values':values,'ifmode':'3','ifwave':'1'}}
+        result=inspect_feature_results(self.root,self.started,node)
+        self.assertEqual(result,{'errors':[],'artifacts':[]})
+
+    def test_dynamic_only_cannot_reuse_static_as_modal_output(self):
+        values=['']*30;values[18]='2';self.result('1 .001 0 0\n')
+        node={'type':'SlopeStabilityAnalysis','state':{'base_values':values,'ifmode':'3','ifwave':'0'}}
+        self.assertTrue(inspect_feature_results(self.root,self.started,node)['errors'])
+
     def test_empty_mode_file_is_rejected(self):
         (self.root/'IEIGEN.TXT').touch()
         result=inspect_feature_results(self.root,self.started,{'state':{'ifmode':'1'}})

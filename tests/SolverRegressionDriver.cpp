@@ -16,6 +16,8 @@
 #include <iostream>
 #include <cmath>
 #include "RegressionBoundaryExport.h"
+#include "SolverSettingsAudit.h"
+#include "BoltWorkflowAudit.h"
 #include <services/VisualWidgetService.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
@@ -172,6 +174,100 @@ int main(int argc,char** argv) {
  }
  if(!mesh||!materials||!physical||!solver||!mesh->loadProject()||!materials->loadProject()||!physical->loadProject()||!solver->loadProject())return 4;
  if(withPost){auto* post=services.getService<PostProcessingService>();if(!post)return 4;post->newProject();}
+ if(args[4]=="audit-bolt-workflow")return auditBoltWorkflow(app,tree.tree,args[1],mesh,materials,solver);
+ if(args[4]=="audit-bolt-suspended")return auditSuspendedBoltPage(app,tree.tree,args[1],physical);
+ if(args[4]=="audit-solver-settings")return auditSolverSettingsPages(app,tree.tree,args[1]);
+ if(args[4]=="audit-boundary-groups")return auditSolverBoundaryGroups(app,tree.tree,args[1]);
+ if(args[4]=="audit-page-actions")return auditSolverPageActions(app,tree.tree,args[1]);
+ if(args[4]=="audit-measure-import")return auditMeasurePointImport(app,tree.tree,args[1],mesh->getVtkUnstructuredGrid());
+ if(args[4]=="audit-batch"||args[4]=="audit-batch-stop")return auditSolverBatch(app,tree.tree,args[1],dynamic_cast<QObject*>(solver),args[4].endsWith("-stop"));
+ if(args[4]=="audit-solver-tree"){dialogs.stop();return auditSolverTreeCommands(app,tree.tree,args[1],dynamic_cast<QObject*>(solver));}
+ if(args[4]=="audit-limit-section-sources")return auditLimitSectionSources(app,tree.tree,args[1],&visual,dimension);
+ if(args[4]=="roundtrip-solver-settings"){
+  const QString path=QDir(args[1]).filePath(QStringLiteral("工程数据/solver.json"));
+  auto readState=[&]{QFile f(path);f.open(QIODevice::ReadOnly);return QJsonDocument::fromJson(f.readAll()).object();};
+  if(!solver->saveProject())return 73;const auto first=readState();
+  if(!solver->loadProject()||!solver->saveProject())return 74;const auto second=readState();
+  const bool equal=canonicalSolverSettings(first)==canonicalSolverSettings(second);
+  QFile out(QDir(args[1]).filePath("solver-project-roundtrip.json"));out.open(QIODevice::WriteOnly);
+  out.write(QJsonDocument(QJsonObject{{"passed",equal},{"raw_equal",first==second},{"child_group_order_normalized",first!=second&&equal},
+      {"before",first},{"after",equal?QJsonObject{}:second}}).toJson());
+  return equal?0:75;
+ }
+ if(args[4]=="audit-mesh-faces"){
+  vtkUnstructuredGrid* grid=mesh->getVtkUnstructuredGridSolid();if(!grid)grid=mesh->getVtkUnstructuredGrid();
+  if(!grid||grid->GetNumberOfCells()==0)return 56;
+  double bounds[6];grid->GetBounds(bounds);QJsonArray faces,types;
+  for(vtkIdType ci=0;ci<grid->GetNumberOfCells();++ci){
+   auto* cell=grid->GetCell(ci);types.append(cell->GetCellType());
+   for(int fi=0;fi<cell->GetNumberOfFaces();++fi){
+    auto* face=cell->GetFace(fi);bool right=true;
+    for(vtkIdType j=0;j<face->GetNumberOfPoints();++j){double p[3];grid->GetPoint(face->GetPointId(j),p);right&=std::abs(p[0]-bounds[1])<1.e-8;}
+    if(right)faces.append(double(ci*16+fi));
+   }
+  }
+  QFile out(QDir(args[1]).filePath("mesh-face-audit.json"));if(!out.open(QIODevice::WriteOnly))return 57;
+  out.write(QJsonDocument(QJsonObject{{"right_face_keys",faces},{"cell_types",types},{"solver_launched",solverLaunched}}).toJson());
+  return faces.isEmpty()||solverLaunched?58:0;
+ }
+ if(args[4]=="audit-material-models"){
+  QFile source(QDir(args[1]).filePath(QStringLiteral("工程数据/material.json")));
+  if(!source.open(QIODevice::ReadOnly))return 50;
+  const auto models=QJsonDocument::fromJson(source.readAll()).object()["models"].toArray();source.close();
+  const QString outputDir=QDir(args[1]).filePath("material-export-audit");QDir().mkpath(outputDir);
+  QJsonArray rows;
+  for(const auto& v:models){
+   const auto m=v.toObject();const QString key=m["key"].toString();
+   materials->newProject();materials->addMaterialFromMenu(key);
+   const auto entries=materials->assignableMaterialEntries();QString diagnostic;
+   const bool assigned=!entries.isEmpty()&&materials->assignMatypesToMaterial(entries.first().first,QSet<int>{3},&diagnostic);
+   const QString input=QDir(args[1]).filePath(QStringLiteral("工程数据/计算输入/IMAT.DAT"));QFile::remove(input);
+   const bool generated=assigned&&materials->generateIMATFile();QFile f(input);QByteArray bytes;if(f.open(QIODevice::ReadOnly))bytes=f.readAll();f.close();
+   const QString artifact=QDir(outputDir).filePath(key+".DAT");if(generated&&!bytes.isEmpty()){QFile out(artifact);if(out.open(QIODevice::WriteOnly))out.write(bytes);}
+   rows.append(QJsonObject{{"model",key},{"assigned",assigned},{"exported",generated&&!bytes.isEmpty()},
+       {"diagnostic",diagnostic},{"bytes",double(bytes.size())},{"artifact",artifact}});
+  }
+  QFile report(QDir(outputDir).filePath("result.json"));if(!report.open(QIODevice::WriteOnly))return 51;
+  report.write(QJsonDocument(QJsonObject{{"models",rows},{"scope","default model export on solid fixture; not constitutive accuracy"},{"solver_launched",solverLaunched}}).toJson());
+  std::cout<<"MATERIAL_MODEL_AUDIT="<<rows.size()<<std::endl;return solverLaunched?52:0;
+ }
+ if(args[4]=="audit-limit-equilibrium"||args[4]=="audit-block-stability"||args[4]=="audit-block-settings"){
+  auto* n=tree.findNodeByUuid(args[2]);if(!n||!n->getPage())return 53;
+  auto* page=n->getPage();auto* object=dynamic_cast<QObject*>(solver);const bool limit=args[4]=="audit-limit-equilibrium";
+  QElapsedTimer timer;timer.start();bool launched=false;
+  if(limit){
+   page->beforeLoad();QPushButton* calculate=nullptr;
+   for(auto* b:page->findChildren<QPushButton*>())if(b->text()==QStringLiteral("计算")){calculate=b;break;}
+   if(!calculate)return 54;calculate->click();
+  }else if(!QMetaObject::invokeMethod(object,"onComputeCaveBlockStability",Qt::DirectConnection,Q_ARG(ProjectNode*,n)))return 55;
+  const int budget=args[4]=="audit-block-settings"?200:20000;
+  int idle=0;
+  while(timer.elapsed()<budget){
+   bool running=false;
+   for(auto* p:object->findChildren<QProcess*>())running|=p->state()!=QProcess::NotRunning;
+   for(auto* p:page->findChildren<QProcess*>())running|=p->state()!=QProcess::NotRunning;
+   if(running){launched=true;idle=0;}else ++idle;
+   if(idle>30)break;
+   app.processEvents(QEventLoop::AllEvents,20);QThread::msleep(10);
+  }
+  const bool timedOut=timer.elapsed()>=budget;
+  if(timedOut){QMetaObject::invokeMethod(object,"stopSolverExecutable",Qt::DirectConnection);
+   for(auto* p:object->findChildren<QProcess*>()){if(p->state()!=QProcess::NotRunning){p->kill();p->waitForFinished(1000);}}
+   for(auto* p:page->findChildren<QProcess*>()){p->kill();p->waitForFinished(1000);}}
+  const auto state=page->saveJson();QString job=state["last_job"].toString();QJsonObject native;
+  if(limit){QFile f(QDir(job).filePath("status.json"));if(f.open(QIODevice::ReadOnly))native=QJsonDocument::fromJson(f.readAll()).object();}
+  const double factor=native["result"].toObject()["factor"].toDouble();
+  QString nativeArtifact;
+  if(!limit){QDirIterator it(args[1],QStringList{"SAFE_CAVEBLK.DAT"},QDir::Files,QDirIterator::Subdirectories);
+   while(it.hasNext()){const auto path=it.next();if(QFileInfo(path).size()>0){nativeArtifact=path;break;}}}
+  const bool passed=launched&&!timedOut&&!dialogFailure&&(limit?(native["success"].toBool()&&std::isfinite(factor)&&factor>0):!nativeArtifact.isEmpty());
+  QFile f(QDir(args[1]).filePath("external-analysis-audit.json"));if(!f.open(QIODevice::WriteOnly))return 56;
+  f.write(QJsonDocument(QJsonObject{{"passed",passed},{"native_launched",launched},{"timed_out",timedOut},
+      {"dialog_failure",dialogFailure},{"state",state},{"native_status",native},{"job_directory",job},{"factor",factor},{"native_artifact",nativeArtifact},
+      {"export_only",args[4]=="audit-block-settings"}}).toJson());
+  if(args[4]=="audit-block-settings")return dialogFailure?58:0;
+  return passed?0:57;
+ }
  if(args[4]=="check-quiet-boundary"){
   QJsonArray checks;
   for(QTreeWidgetItemIterator i(&tree.tree);*i;++i)if(auto* n=dynamic_cast<ProjectNode*>(*i);n&&n->getPage()){

@@ -60,7 +60,8 @@ BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new U
     ui->doubleSpinBoxA->setDecimals(6);ui->doubleSpinBoxA->setRange(0,1.e9);
     ui->doubleSpinBoxP->setDecimals(6);ui->doubleSpinBoxP->setRange(-1.e15,1.e15);
 
-    ui->spinBoxLDTYPE->setRange(1, 4);
+    // Native FLTYPE defines nine beam load types, including uniform load (6).
+    ui->spinBoxLDTYPE->setRange(1, 9);
     ui->spinBoxIDIR->setRange(1, 3);
     ui->spinBoxLDTYPE->setValue(1);
     ui->doubleSpinBoxA->setValue(0.0);

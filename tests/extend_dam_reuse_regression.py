@@ -6,7 +6,9 @@ from pathlib import Path
 from build_geotechnical_regression import read,write,clone,child,add_case
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('suite',type=Path);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('suite',type=Path)
+    ap.add_argument('--static-folder',default='CASE01WETT',choices=['CASE01WETT','CASE01PACK01'])
+    ap.add_argument('--allow-uncertified',action='store_true',help='Test valid native reuse without claiming frontend fingerprint protection');a=ap.parse_args()
     project=a.suite/'坝_多工况回归';path=project/'工程数据/solver.json';solver=read(path)
     source=next(n for n in solver['items'] if n['title'].startswith('D12－'))
     baseline=next(c for p in read(a.suite/'coverage.json')['projects'] for c in p['cases'] if c['id']=='D12')
@@ -21,11 +23,15 @@ def main():
     dynamic['values'].update(IFMODE='0',IFWAVE='1',DT='.02',TSTA='0',TEND='.4',WOMI_1=str(omega))
     workspace=project/node['title'];workspace.mkdir()
     evidence=[]
-    for folder in ['DISK00','CASE01WETT']:
+    for folder in ['DISK00',a.static_folder]:
         destination=workspace/folder;destination.mkdir()
-        for name in ['IIIN.DAT','IIIN.TXT','IIID.DAT','IMAT.DAT','ISGMAR.TXT','IIICMM.TXT','IIDISP.TXT','MODSTR.TXT','STATIC_STATE.json']:
+        names=([p.name for p in (project/source['title']/folder).iterdir() if p.is_file()] if a.allow_uncertified else
+               ['IIIN.DAT','IIIN.TXT','IIID.DAT','IMAT.DAT','ISGMAR.TXT','IIICMM.TXT','IIDISP.TXT','MODSTR.TXT','STATIC_STATE.json'])
+        for name in names:
             p=project/source['title']/folder/name
-            if not p.exists():raise RuntimeError('Missing native static source '+str(p))
+            if not p.exists():
+                if name=='STATIC_STATE.json' and a.allow_uncertified:continue
+                raise RuntimeError('Missing native static source '+str(p))
             q=destination/name;shutil.copy2(p,q)
             evidence.append({'source':str(p),'copy':str(q),'sha256':hashlib.sha256(q.read_bytes()).hexdigest()})
     record=next(p for p in read(a.suite/'coverage.json')['projects'] if p['directory']==project.name)

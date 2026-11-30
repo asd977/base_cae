@@ -2876,6 +2876,9 @@ void PhysicalField::writeIIWL_Part8_BeamSpecialDistributedLoad(QTextStream& os)
     };
 
     QVector<Row> rows;
+    const bool hasPlanarBeam = !pages.isEmpty() && NDIM == DIMENSION_2D &&
+        (!planarBeamNodes(gLine).isEmpty() || !planarBeamNodes(gSolid).isEmpty());
+    const int maxLdType = hasPlanarBeam ? 9 : ((NDIM == DIMENSION_2D) ? 3 : 4);
 
     for (ProjectNode* n : pages)
     {
@@ -2904,7 +2907,6 @@ void PhysicalField::writeIIWL_Part8_BeamSpecialDistributedLoad(QTextStream& os)
 
         bool wroteByNode = false;
 
-        const int maxLdType = (NDIM == DIMENSION_2D) ? 3 : 4;
         if (ldType < 1 || ldType > maxLdType)
         {
             qWarning() << "[Part8] invalid beam LDTYPE=" << ldType << "(allowed 1.." << maxLdType << "); skipping page" << uuid;
