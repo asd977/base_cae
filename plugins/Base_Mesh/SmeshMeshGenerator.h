@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <memory>
 
 #include <vtkSmartPointer.h>
 
@@ -47,6 +49,7 @@ struct SmeshMeshingRequest
     bool allGeometry = true;
     QVector<SmeshEntityReference> geometryScope;
     std::function<void(const QString&)> progress;
+    std::shared_ptr<std::atomic_bool> cancelled;
     SmeshWorkflowSettings workflow;
 };
 
@@ -89,6 +92,7 @@ class SmeshMeshGenerator
 
     static bool generate(const SmeshMeshingRequest& request, SmeshMeshingResult* result,
                          QString* errMsg = nullptr);
+    static void requestCancellation(const std::shared_ptr<std::atomic_bool>& cancelled);
 
     static bool writeNastran(vtkUnstructuredGrid* grid, const QString& fileName,
                              QString* errMsg = nullptr);

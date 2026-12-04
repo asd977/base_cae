@@ -57,6 +57,8 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     bool exportIiinDatFile(const QString& filePath, QString* errMsg = nullptr) override;
 
     bool importGeneratedSmeshMesh(const QString& vtkPath, QString* errMsg = nullptr) override;
+    bool importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> grid, const QString& vtkPath,
+                                  QString* errMsg = nullptr);
 
     MshPickMap mshPickMapSolid();
     QString matypePhysicalName(int matype, int dim = 3) const override;
@@ -70,6 +72,20 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
                                     const QString& attribute, int groupId,
                                     const QString& displayName,
                                     QString* errMsg = nullptr) override;
+    QVector<MeshTagSet> selectionTagSets(bool includeStale = false) const override;
+    bool saveSelectionGroup(int id, const QString& name, const QVector<MeshIdType>& cellIds,
+                            const QString& colorHex = QString(),
+                            bool carveFromSourceRegion = false,
+                            int* outId = nullptr,
+                            QString* errMsg = nullptr) override;
+    bool renameSelectionGroup(int id, const QString& newName,
+                              QString* errMsg = nullptr) override;
+    bool renameSourceMeshGroup(const DomainKey& key, const QString& newName,
+                               QString* errMsg = nullptr) override;
+    bool deleteSelectionGroup(int id, QString* errMsg = nullptr) override;
+    bool applyCompiledMatypesToSolidCells(const QHash<MeshIdType, int>& cellMatypes,
+                                          QString* errMsg = nullptr) override;
+    bool openMeshGroupingForNewGroup() override;
     bool assignDamConstructionLayers(const QSet<MeshIdType>& foundationCellIds,
                                      const QSet<MeshIdType>& damCellIds,
                                      int fillLayerCount,
@@ -138,6 +154,8 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     int suggestedQualityObjectType() const;
     void onMeshEdit();
     void onBarElements();
+    void openBarElements();
+    BarElementPlacementWidget* createBarPlacementPage();
     void onMeshGrouping();
     void openImportSettingsPage(bool setCurrent = true);
     void openGridDisplayControlPage();

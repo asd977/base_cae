@@ -1,760 +1,1913 @@
 #include "MeshGroupingWidget.h"
+#include "ui_MeshGroupingWidget.h"
 
-#include <ServiceRegistry.h>
+#include <EventManager.h>
 #include <PickManager.h>
+#include <ServiceRegistry.h>
 #include <services/MaterialManagerService.h>
 #include <services/MeshModuleControllerService.h>
 #include <services/VisualWidgetService.h>
 #include <struct/MeshMap.h>
+
 #include <vtkActor.h>
-#include <vtkExtractCells.h>
 #include <vtkCell.h>
 #include <vtkCellData.h>
-#include <vtkDataArray.h>
-#include <vtkConnectivityFilter.h>
+#include <vtkCellTypes.h>
 #include <vtkCubeSource.h>
+#include <vtkDataArray.h>
 #include <vtkDataSetSurfaceFilter.h>
+#include <vtkExtractCells.h>
 #include <vtkIdList.h>
 #include <vtkIdTypeArray.h>
 #include <vtkIntArray.h>
+#include <vtkMapper.h>
 #include <vtkNew.h>
 #include <vtkOutlineFilter.h>
 #include <vtkPointData.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
-#include <vtkMapper.h>
-#include <vtkPolyDataNormals.h>
 #include <vtkProperty.h>
-#include <vtkStringArray.h>
 #include <vtkUnstructuredGrid.h>
 
-#include <QMap>
-#include <QComboBox>
-#include <QSpinBox>
-#include <QLineEdit>
-#include <QPushButton>
-#include <QGroupBox>
-#include <QTabWidget>
-#include <QCheckBox>
 #include <QAbstractItemView>
-#include <QItemSelectionModel>
-#include <QModelIndex>
+#include <QButtonGroup>
+#include <QCheckBox>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDoubleSpinBox>
+#include <QFrame>
+#include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
-#include <QVBoxLayout>
 #include <QHeaderView>
-#include <QGuiApplication>
-#include <QMenu>
-#include <QSignalBlocker>
+#include <QInputDialog>
+#include <QItemSelectionModel>
+#include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMap>
+#include <QMenu>
 #include <QMessageBox>
-#include <QSet>
-#include <QTableWidgetItem>
+#include <QPainter>
+#include <QPixmap>
+#include <QPushButton>
+#include <QShortcut>
+#include <QSignalBlocker>
+#include <QThread>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
-
-#include "ui_MeshGroupingWidget.h"
+#include <vector>
 
 namespace
 {
-const QString kRangePreviewPropId = "mesh.grouping.range.preview";
-const QString kManualPreviewPropId = "mesh.grouping.selection.preview";
-const QString kPickDomain = "MeshGroupingManual";
-const QString kPickUuid = "cells";
-constexpr int kMaxPreviewCells = 100000;
-constexpr int FIRST_AUTO_MATYPE = 3;
-constexpr int MAX_SOLVER_MATYPE = 300;
+const QString kRangePreviewPropId = QStringLiteral("mesh.grouping.range.preview");
+const QString kManualPreviewPropId = QStringLiteral("mesh.grouping.selection.preview");
+const QString kStaleBoundsPropId = QStringLiteral("mesh.grouping.stale.bounds");
+const QString kSurfacePropId = QStringLiteral("mesh.imported.surface");
+const QString kPickDomain = QStringLiteral("MeshGroupingCellEditor");
+const QString kPickUuid = QStringLiteral("cells");
+constexpr vtkIdType kAsyncPreviewCells = 32000;
+constexpr int kMaxUndoSnapshots = 20;
+constexpr int kFirstAutoMatype = 3;
+constexpr int kMaxSolverMatype = 300;
 
-static bool physicalTagExists(const MshPickMap& pick, int physId)
+QIcon colorSwatchIcon(const QColor& color)
 {
-    if (physId <= 0)
-        return false;
+    QPixmap pm(12, 12);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setBrush(color.isValid() ? color : QColor(QStringLiteral("#2D87C8")));
+    p.setPen(QColor(0, 0, 0, 80));
+    p.drawRoundedRect(1, 1, 10, 10, 2, 2);
+    return QIcon(pm);
+}
 
-    for (auto it = pick.tagSets.constBegin(); it != pick.tagSets.constEnd(); ++it)
+int highestMeshDimension(vtkUnstructuredGrid* grid)
+{
+    if (!grid)
+        return 0;
+    int dim = 0;
+    const vtkIdType n = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < n; ++cid)
     {
-        const MeshTagKey& key = it.key();
-        if (key.category == QStringLiteral("Physical") && key.id == physId)
-            return true;
+        dim = qMax(dim, vtkCellTypes::GetDimension(grid->GetCellType(cid)));
+        if (dim == 3)
+            break;
     }
-    return false;
+    return dim;
 }
 
-static QVector<MeshIdType> toMeshIds(const QVector<int>& values)
+DomainKey materialBindingKey(DomainKey key)
 {
-    QVector<MeshIdType> out;
-    out.reserve(values.size());
-    for (int v : values)
-        out.push_back(static_cast<MeshIdType>(v));
-    return out;
+    if (key.category == QLatin1String(kOriginalMatypeCategory))
+        key.category = QStringLiteral("MATYPE");
+    return key;
 }
+} // namespace
 
-static QVector<MeshIdType> toMeshIds(const QVector<qint64>& values)
+struct MeshGroupingWidget::PreviewRequest
 {
-    QVector<MeshIdType> out;
-    out.reserve(values.size());
-    for (qint64 v : values)
-        out.push_back(static_cast<MeshIdType>(v));
-    return out;
-}
+    enum class Kind { BrowseHighlight, BrowseIsolation, EditorOverlay, EditorIsolation, EditorHide };
 
-static void insertPhysicalBoundarySet(MshPickMap& pick,
-                                      int dim,
-                                      int physId,
-                                      const QString& name,
-                                      const QString& source,
-                                      const QVector<int>& pointIds,
-                                      const QVector<qint64>& edgeKeys = {},
-                                      const QVector<qint64>& faceKeys = {})
-{
-    if (physId <= 0 || dim < 0 || dim > 2)
-        return;
+    Kind kind = Kind::BrowseHighlight;
+    vtkSmartPointer<vtkUnstructuredGrid> grid;
+    QVector<QVector<MeshIdType>> groups;
+    QSet<MeshIdType> selection;
+    QColor color;
+    std::atomic_bool cancelled{false};
 
-    const MeshTagKey key{QStringLiteral("Physical"), dim, physId};
-
-    MeshTagSet set;
-    set.key = key;
-    set.name = name;
-    set.source = source;
-    set.pointIds = toMeshIds(pointIds);
-    set.edgeKeys = toMeshIds(edgeKeys);
-    set.faceKeys = toMeshIds(faceKeys);
-
-    pick.tagSets.insert(key, set);
-
-    for (int pid : pointIds)
+    bool isEditor() const
     {
-        if (pid < 0)
-            continue;
-
-        QVector<MeshTagKey>& tags = pick.pointIdToBoundaryTags[static_cast<MeshIdType>(pid)];
-        if (!tags.contains(key))
-            tags.push_back(key);
+        return kind == Kind::EditorOverlay || kind == Kind::EditorIsolation || kind == Kind::EditorHide;
     }
-}
-}
+
+    bool replacesSurface() const
+    {
+        return kind == Kind::BrowseIsolation || kind == Kind::EditorIsolation || kind == Kind::EditorHide;
+    }
+};
+
+struct MeshGroupingWidget::PreviewResult
+{
+    vtkSmartPointer<vtkPolyData> surface;
+    QSet<vtkIdType> allowedCells;
+    vtkIdType cellCount = 0;
+};
 
 MeshGroupingWidget::MeshGroupingWidget(QWidget* parent)
     : BasePage("MeshGroupingWidget"), ui(new Ui::MeshGroupingWidget)
 {
+    Q_UNUSED(parent);
     ui->setupUi(this);
 
-    ui->cmbTargetArray->clear();
-    ui->cmbTargetArray->addItem("材料分组", "MATYPE");
-    ui->cmbTargetArray->addItem("填筑层分组", "LAYER");
-    ui->cmbRangeTargetArray->clear();
-    ui->cmbRangeTargetArray->addItem("材料分组", "MATYPE");
-    ui->cmbRangeTargetArray->addItem("填筑层分组", "LAYER");
+    buildUnifiedGroupsUi();
+    buildSelectionEditorUi();
+    buildSelectionHudUi();
+    m_draftNotice = new QLabel(this);
+    m_draftNotice->setWordWrap(true);
+    m_draftNotice->hide();
+    ui->contentLayout->insertWidget(0, m_draftNotice);
+    m_previewStatus = new QLabel(tr("正在更新网格预览…"), this);
+    m_previewStatus->hide();
+    ui->contentLayout->addWidget(m_previewStatus);
 
-
-    auto syncMatypeNumberBounds = [this]()
-    {
-        const bool autoTargetIsMatype =
-            ui->cmbTargetArray->currentData().toString().compare("MATYPE", Qt::CaseInsensitive) == 0;
-        ui->spStartValue->setMinimum(autoTargetIsMatype ? FIRST_AUTO_MATYPE : 1);
-        ui->spStartValue->setMaximum(autoTargetIsMatype ? MAX_SOLVER_MATYPE : 1000000);
-        if (autoTargetIsMatype && ui->spStartValue->value() < FIRST_AUTO_MATYPE)
-            ui->spStartValue->setValue(FIRST_AUTO_MATYPE);
-
-        const bool rangeTargetIsMatype =
-            ui->cmbRangeTargetArray->currentData().toString().compare("MATYPE", Qt::CaseInsensitive) == 0;
-        ui->spTargetValue->setMinimum(rangeTargetIsMatype ? FIRST_AUTO_MATYPE : 1);
-        ui->spTargetValue->setMaximum(rangeTargetIsMatype ? MAX_SOLVER_MATYPE : 1000000);
-        if (rangeTargetIsMatype && ui->spTargetValue->value() < FIRST_AUTO_MATYPE)
-            ui->spTargetValue->setValue(FIRST_AUTO_MATYPE);
-    };
-
-    connect(ui->btnAutoGrouping, &QPushButton::clicked, this, &MeshGroupingWidget::onAutoGrouping);
-    connect(ui->btnRangeGrouping, &QPushButton::clicked, this,
-            &MeshGroupingWidget::onRangeGrouping);
-    connect(ui->btnRefreshGroups, &QPushButton::clicked, this,
-            &MeshGroupingWidget::onRefreshGroups);
-    connect(ui->btnAutoBoundaryGrouping, &QPushButton::clicked, this,
-            &MeshGroupingWidget::onAutoDetectBoundaries);
-    connect(ui->chkShowRangeBox, &QCheckBox::toggled, this,
-            &MeshGroupingWidget::onToggleRangePreview);
-    connect(ui->cmbTargetArray, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            [this, syncMatypeNumberBounds](int idx)
-            {
-                ui->cmbRangeTargetArray->setCurrentIndex(idx);
-                syncMatypeNumberBounds();
-            });
-    connect(ui->cmbRangeTargetArray, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            [this, syncMatypeNumberBounds](int idx)
-            {
-                ui->cmbTargetArray->setCurrentIndex(idx);
-                syncMatypeNumberBounds();
-            });
-    syncMatypeNumberBounds();
-
-    auto bindRangeChanged = [this](QDoubleSpinBox* s)
-    {
-        connect(s, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
-                &MeshGroupingWidget::onRangeValueChanged);
-    };
-    bindRangeChanged(ui->dsXMin);
-    bindRangeChanged(ui->dsXMax);
-    bindRangeChanged(ui->dsYMin);
-    bindRangeChanged(ui->dsYMax);
-    bindRangeChanged(ui->dsZMin);
-    bindRangeChanged(ui->dsZMax);
-
-    buildManualGroupingControls();
-    connect(&PickManager::instance(), &PickManager::selectionChanged, this,
-            [this](const QString& domain, const QString& uuid, PickMode mode, GridKind kind) {
-                if (m_activeManualPicking && !m_ignoreFaceSignal &&
-                    domain == kPickDomain && uuid == kPickUuid &&
-                    mode == PickMode::Face && kind == GridKind::Solid)
-                    onPickedFacesChanged();
-            });
+    connect(&PickManager::instance(), &PickManager::cellAreaPicked, this,
+            &MeshGroupingWidget::onCellAreaPicked);
     connect(&PickManager::instance(), &PickManager::contextMenuRequested, this,
-            [this](const QString& domain, const QString& uuid, PickMode mode, const QPoint& globalPos) {
-                if (m_activeManualPicking && domain == kPickDomain && uuid == kPickUuid)
+            [this](const QString& domain, const QString& uuid, PickMode mode, const QPoint& globalPos)
+            {
+                if (m_pageActive && domain == kPickDomain && uuid == kPickUuid)
                     onViewContextMenu(domain, uuid, static_cast<int>(mode), globalPos);
             });
-    initializeRangeByGridBounds(false);
+
+    EventManager::instance().registerHandler(
+        QStringLiteral("mesh.groups.changed"), this,
+        [this](const QVariantMap&)
+        {
+            if (m_pageActive && !m_rebuildingGroups && (!m_editorActive || !validateSelectionDraft()))
+                refreshGroupList();
+        });
+
     refreshGroupList();
-    refreshBoundaryGroupList();
-    refreshSelectionSets();
 }
 
 MeshGroupingWidget::~MeshGroupingWidget()
 {
-    clearRangePreview(false);
+    beforeUnload();
+    if (m_selectionHud)
+    {
+        delete m_selectionHud;
+        m_selectionHud = nullptr;
+    }
     delete ui;
+}
+
+void MeshGroupingWidget::buildUnifiedGroupsUi()
+{
+    auto* tabLayout = ui->contentLayout;
+    m_browseContainer = new QWidget(this);
+    auto* browseLayout = new QVBoxLayout(m_browseContainer);
+    browseLayout->setContentsMargins(0, 0, 0, 0);
+    browseLayout->setSpacing(6);
+
+    auto* topBar = new QHBoxLayout();
+    topBar->setSpacing(6);
+    m_btnNewGroup = new QPushButton(QStringLiteral("新建网格组"), m_browseContainer);
+    m_btnNewGroup->setMinimumWidth(10);
+    m_btnNewGroup->setToolTip(QStringLiteral("进入三维圈选模式：支持点选、框选和多边形自由套索，新建命名网格组。"));
+
+    m_btnRename = new QPushButton(QStringLiteral("重命名"), m_browseContainer);
+    m_btnRename->setObjectName(QStringLiteral("renameMeshGroupButton"));
+    m_btnRename->setMinimumWidth(10);
+    m_btnRename->setToolTip(QStringLiteral("选中一组后重命名（F2）"));
+    topBar->addWidget(m_btnNewGroup, 1);
+    topBar->addWidget(m_btnRename);
+    browseLayout->addLayout(topBar);
+
+    m_groupsTree = new QTreeWidget(m_browseContainer);
+    m_groupsTree->setObjectName(QStringLiteral("meshGroupsTree"));
+    m_groupsTree->setColumnCount(3);
+    m_groupsTree->setHeaderLabels(
+        {QStringLiteral("组名"), QStringLiteral("单元数"), QStringLiteral("用途")});
+    m_groupsTree->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_groupsTree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_groupsTree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_groupsTree->setAlternatingRowColors(true);
+    m_groupsTree->setUniformRowHeights(true);
+    m_groupsTree->setMinimumSize(10, 120);
+    m_groupsTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    auto* header = m_groupsTree->header();
+    header->setStretchLastSection(true);
+    header->setMinimumSectionSize(44);
+    header->setSectionResizeMode(0, QHeaderView::Stretch);
+    header->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    auto addSection = [this](const QString& title)
+    {
+        auto* section = new QTreeWidgetItem(m_groupsTree, {title});
+        section->setFlags(Qt::ItemIsEnabled);
+        section->setFirstColumnSpanned(true);
+        QFont font = section->font(0);
+        font.setBold(true);
+        section->setFont(0, font);
+        section->setData(0, Qt::UserRole, title);
+        return section;
+    };
+    m_customGroups = addSection(QStringLiteral("自定义分组"));
+    m_materialGroups = addSection(QStringLiteral("材料分组"));
+    m_layerGroups = addSection(QStringLiteral("分层分组"));
+    m_customGroups->setExpanded(true);
+    browseLayout->addWidget(m_groupsTree, 1);
+
+    m_staleBanner = new QLabel(m_browseContainer);
+    m_staleBanner->setWordWrap(true);
+    m_staleBanner->setStyleSheet(
+        QStringLiteral("QLabel { background: #FFF4E5; color: #8A4B08; border: 1px solid #F0C36D; "
+                       "border-radius: 3px; padding: 4px 6px; }"));
+    m_staleBanner->setVisible(false);
+    browseLayout->addWidget(m_staleBanner);
+
+    auto* rowActions = new QHBoxLayout();
+    rowActions->setSpacing(4);
+    m_btnEditMember = new QPushButton(QStringLiteral("编辑成员"), m_browseContainer);
+    m_btnEditMember->setMinimumWidth(10);
+    m_btnIsolate = new QPushButton(QStringLiteral("仅显示此组"), m_browseContainer);
+    m_btnIsolate->setMinimumWidth(10);
+    m_btnShowAll = new QPushButton(QStringLiteral("恢复全部"), m_browseContainer);
+    m_btnShowAll->setMinimumWidth(10);
+
+    rowActions->addWidget(m_btnEditMember);
+    rowActions->addWidget(m_btnIsolate);
+    rowActions->addWidget(m_btnShowAll);
+    browseLayout->addLayout(rowActions);
+
+    tabLayout->addWidget(m_browseContainer, 1);
+
+    connect(m_btnNewGroup, &QPushButton::clicked, this, &MeshGroupingWidget::startNewGroupSelection);
+    connect(m_btnRename, &QPushButton::clicked, this, [this]()
+    {
+        const auto entries = selectedGroupEntries();
+        if (entries.size() == 1)
+            renameGroup(entries.first());
+    });
+    auto* renameShortcut = new QShortcut(QKeySequence(Qt::Key_F2), m_groupsTree);
+    renameShortcut->setContext(Qt::WidgetShortcut);
+    connect(renameShortcut, &QShortcut::activated, m_btnRename, &QPushButton::click);
+    connect(m_groupsTree, &QTreeWidget::itemSelectionChanged, this,
+            &MeshGroupingWidget::onGroupSelectionChanged);
+    connect(m_groupsTree, &QTreeWidget::itemDoubleClicked, this,
+            &MeshGroupingWidget::onGroupDoubleClicked);
+    connect(m_groupsTree, &QTreeWidget::customContextMenuRequested, this,
+            &MeshGroupingWidget::onGroupContextMenu);
+    connect(m_groupsTree, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* section)
+    {
+        {
+            const QSignalBlocker block(m_groupsTree);
+            for (int index = 0; index < section->childCount(); ++index)
+                section->child(index)->setSelected(false);
+        }
+        onGroupSelectionChanged();
+    });
+    connect(m_btnEditMember, &QPushButton::clicked, this, [this]()
+    {
+        const GroupRowEntry* entry = currentGroupEntry();
+        if (!entry)
+            return;
+        if (entry->isCustom)
+        {
+            QSet<MeshIdType> initIds;
+            if (auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            {
+                for (MeshIdType cid : svc->cellIdsOfTag({entry->key.category, entry->key.dim, entry->key.id}))
+                    initIds.insert(cid);
+            }
+            enterSelectionEditor(entry->key.id, entry->displayName, entry->colorHex, initIds);
+        }
+        else
+        {
+            copySourceDomainToNewGroup(*entry);
+        }
+    });
+    connect(m_btnIsolate, &QPushButton::clicked, this, &MeshGroupingWidget::toggleIsolateCurrentGroup);
+    connect(m_btnShowAll, &QPushButton::clicked, this, [this]() { clearBrowseIsolation(true); });
+}
+
+void MeshGroupingWidget::buildSelectionEditorUi()
+{
+    m_editorBox = new QGroupBox(QStringLiteral("圈选编辑网格组"), this);
+    m_editorBox->setVisible(false);
+    auto* edLayout = new QVBoxLayout(m_editorBox);
+    edLayout->setSpacing(6);
+
+    m_editorTitle = new QLabel(QStringLiteral("新建网格组"), m_editorBox);
+    QFont tf = m_editorTitle->font();
+    tf.setBold(true);
+    m_editorTitle->setFont(tf);
+    edLayout->addWidget(m_editorTitle);
+
+    auto* nameRow = new QHBoxLayout();
+    nameRow->addWidget(new QLabel(QStringLiteral("组名称"), m_editorBox));
+    m_edtGroupName = new QLineEdit(m_editorBox);
+    m_edtGroupName->setPlaceholderText(QStringLiteral("输入网格组名称（如：软弱带、第2级开挖体）"));
+    m_edtGroupName->setMinimumWidth(10);
+    m_btnGroupColor = new QPushButton(m_editorBox);
+    m_btnGroupColor->setFixedSize(28, 24);
+    m_btnGroupColor->setToolTip(QStringLiteral("选择网格组颜色"));
+    nameRow->addWidget(m_edtGroupName, 1);
+    nameRow->addWidget(m_btnGroupColor);
+    edLayout->addLayout(nameRow);
+
+    m_lblPickCount = new QLabel(QStringLiteral("已选中：0 个单元"), m_editorBox);
+    edLayout->addWidget(m_lblPickCount);
+
+    auto* hintLbl = new QLabel(
+        tr("在视图上方选择点选、框选或多边形。Ctrl+Z 撤销；切页会保留草稿。"),
+        m_editorBox);
+    hintLbl->setWordWrap(true);
+    edLayout->addWidget(hintLbl);
+
+    m_btnToggleRange = new QToolButton(m_editorBox);
+    m_btnToggleRange->setText(QStringLiteral("按坐标范围添加 / 裁剪 ▸"));
+    m_btnToggleRange->setCheckable(true);
+    m_btnToggleRange->setChecked(false);
+    m_btnToggleRange->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_btnToggleRange->setAutoRaise(true);
+    edLayout->addWidget(m_btnToggleRange);
+
+    m_rangePanel = new QWidget(m_editorBox);
+    m_rangePanel->setVisible(false);
+    auto* rangeGrid = new QGridLayout(m_rangePanel);
+    rangeGrid->setContentsMargins(6, 4, 6, 4);
+    rangeGrid->setSpacing(4);
+    auto makeSpin = [this]()
+    {
+        auto* s = new QDoubleSpinBox(m_rangePanel);
+        s->setRange(-1e9, 1e9);
+        s->setDecimals(3);
+        s->setMinimumWidth(10);
+        connect(s, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+                &MeshGroupingWidget::onRangeValueChanged);
+        return s;
+    };
+    m_dsXMin = makeSpin();
+    m_dsXMax = makeSpin();
+    m_dsYMin = makeSpin();
+    m_dsYMax = makeSpin();
+    m_dsZMin = makeSpin();
+    m_dsZMax = makeSpin();
+
+    rangeGrid->addWidget(new QLabel(QStringLiteral("X"), m_rangePanel), 0, 0);
+    rangeGrid->addWidget(m_dsXMin, 0, 1);
+    rangeGrid->addWidget(m_dsXMax, 0, 2);
+    rangeGrid->addWidget(new QLabel(QStringLiteral("Y"), m_rangePanel), 1, 0);
+    rangeGrid->addWidget(m_dsYMin, 1, 1);
+    rangeGrid->addWidget(m_dsYMax, 1, 2);
+    rangeGrid->addWidget(new QLabel(QStringLiteral("Z"), m_rangePanel), 2, 0);
+    rangeGrid->addWidget(m_dsZMin, 2, 1);
+    rangeGrid->addWidget(m_dsZMax, 2, 2);
+
+    m_chkShowRangeBox = new QCheckBox(QStringLiteral("显示范围框"), m_rangePanel);
+    rangeGrid->addWidget(m_chkShowRangeBox, 3, 0, 1, 3);
+
+    auto* rangeBtns = new QHBoxLayout();
+    auto* btnRangeAdd = new QPushButton(QStringLiteral("添加范围内单元"), m_rangePanel);
+    btnRangeAdd->setMinimumWidth(10);
+    auto* btnRangeClip = new QPushButton(QStringLiteral("仅保留范围内(裁剪)"), m_rangePanel);
+    btnRangeClip->setMinimumWidth(10);
+    rangeBtns->addWidget(btnRangeAdd);
+    rangeBtns->addWidget(btnRangeClip);
+    rangeGrid->addLayout(rangeBtns, 4, 0, 1, 3);
+    edLayout->addWidget(m_rangePanel);
+
+    m_chkCarveFromSource = new QCheckBox(QStringLiteral("保存时从原域剥离所选单元（互斥切分）"), m_editorBox);
+    m_chkCarveFromSource->setToolTip(
+        QStringLiteral("默认不破坏原始几何域，允许组与组重叠；勾选后将同时在原始域中拆分出独立子域。"));
+    edLayout->addWidget(m_chkCarveFromSource);
+    edLayout->addStretch();
+
+    auto* bottomRow = new QHBoxLayout();
+    m_btnCancelEdit = new QPushButton(QStringLiteral("取消"), m_editorBox);
+    m_btnCancelEdit->setMinimumWidth(10);
+    m_btnSaveGroup = new QPushButton(QStringLiteral("保存网格组"), m_editorBox);
+    m_btnSaveGroup->setMinimumWidth(10);
+    bottomRow->addWidget(m_btnCancelEdit);
+    bottomRow->addWidget(m_btnSaveGroup, 1);
+    edLayout->addLayout(bottomRow);
+
+    ui->contentLayout->addWidget(m_editorBox);
+
+    connect(m_btnGroupColor, &QPushButton::clicked, this, [this]()
+    {
+        const QColor chosen = QColorDialog::getColor(
+            QColor(m_editingColorHex), this, QStringLiteral("选择网格组颜色"));
+        if (chosen.isValid())
+        {
+            m_editingColorHex = chosen.name();
+            m_btnGroupColor->setIcon(colorSwatchIcon(chosen));
+            updateManualSelectionPreview();
+        }
+    });
+    connect(m_btnToggleRange, &QToolButton::toggled, this, [this](bool on)
+    {
+        m_btnToggleRange->setText(on ? QStringLiteral("按坐标范围添加 / 裁剪 ▾")
+                                     : QStringLiteral("按坐标范围添加 / 裁剪 ▸"));
+        m_rangePanel->setVisible(on);
+        if (on)
+            initializeRangeByGridBounds(false);
+        else
+            clearRangePreview(true);
+    });
+    connect(m_chkShowRangeBox, &QCheckBox::toggled, this, &MeshGroupingWidget::onToggleRangePreview);
+    connect(btnRangeAdd, &QPushButton::clicked, this, [this]() { applyCoordinateRangeToSelection(false); });
+    connect(btnRangeClip, &QPushButton::clicked, this, [this]() { applyCoordinateRangeToSelection(true); });
+    connect(m_btnCancelEdit, &QPushButton::clicked, this, [this]() { exitSelectionEditor(true); });
+    connect(m_btnSaveGroup, &QPushButton::clicked, this, &MeshGroupingWidget::saveSelectionEditor);
+}
+
+void MeshGroupingWidget::buildSelectionHudUi()
+{
+    auto* hud = new QFrame();
+    hud->setObjectName(QStringLiteral("meshGroupingSelectionHud"));
+    hud->setFrameShape(QFrame::StyledPanel);
+    hud->setStyleSheet(
+        QStringLiteral("#meshGroupingSelectionHud { background: palette(window); "
+                       "border-bottom: 1px solid palette(mid); }"));
+    auto* layout = new QHBoxLayout(hud);
+    layout->setContentsMargins(8, 3, 8, 3);
+    layout->setSpacing(4);
+
+    auto makeToolBtn = [hud](const QString& text, const QString& tip, bool checkable)
+    {
+        auto* btn = new QToolButton(hud);
+        btn->setText(text);
+        btn->setToolTip(tip);
+        btn->setCheckable(checkable);
+        btn->setAutoRaise(true);
+        return btn;
+    };
+
+    m_btnToolClick = makeToolBtn(QStringLiteral("点选"), QStringLiteral("左键点选单个网格单元"), true);
+    m_btnToolBox = makeToolBtn(QStringLiteral("框选"), QStringLiteral("左键拖拽矩形框选网格单元"), true);
+    m_btnToolPolygon = makeToolBtn(
+        QStringLiteral("多边形"),
+        QStringLiteral("单击绘制折线（双击或点起点闭合，Backspace回退，Esc取消）；按住左键拖动自由套索"),
+        true);
+    m_btnToolPolygon->setChecked(true);
+
+    m_toolBtnGroup = new QButtonGroup(hud);
+    m_toolBtnGroup->setExclusive(true);
+    m_toolBtnGroup->addButton(m_btnToolClick, static_cast<int>(CellPickTool::Click));
+    m_toolBtnGroup->addButton(m_btnToolBox, static_cast<int>(CellPickTool::Box));
+    m_toolBtnGroup->addButton(m_btnToolPolygon, static_cast<int>(CellPickTool::Polygon));
+
+    layout->addWidget(new QLabel(QStringLiteral("圈选:"), hud));
+    layout->addWidget(m_btnToolClick);
+    layout->addWidget(m_btnToolBox);
+    layout->addWidget(m_btnToolPolygon);
+
+    auto addSep = [hud, layout]()
+    {
+        auto* line = new QFrame(hud);
+        line->setFrameShape(QFrame::VLine);
+        line->setFrameShadow(QFrame::Sunken);
+        layout->addWidget(line);
+    };
+    addSep();
+
+    m_btnBoolAdd = makeToolBtn(QStringLiteral("+加选"), QStringLiteral("将新命中单元加入当前选区 (Shift)"), true);
+    m_btnBoolRemove = makeToolBtn(QStringLiteral("-减选"), QStringLiteral("从当前选区移除新命中单元 (Ctrl)"), true);
+    m_btnBoolAdd->setChecked(true);
+    m_boolBtnGroup = new QButtonGroup(hud);
+    m_boolBtnGroup->setExclusive(true);
+    m_boolBtnGroup->addButton(m_btnBoolAdd, static_cast<int>(CellPickBoolean::Add));
+    m_boolBtnGroup->addButton(m_btnBoolRemove, static_cast<int>(CellPickBoolean::Remove));
+
+    m_btnInvert = makeToolBtn(QStringLiteral("反选"), QStringLiteral("反选当前最高维单元"), false);
+    m_btnClearSel = makeToolBtn(QStringLiteral("清空"), QStringLiteral("清空当前已选单元"), false);
+    m_btnUndo = makeToolBtn(QStringLiteral("撤销"), QStringLiteral("撤销上一步选区操作 (Ctrl+Z)"), false);
+    m_btnRedo = makeToolBtn(QStringLiteral("重做"), QStringLiteral("重做选区操作 (Ctrl+Y)"), false);
+
+    layout->addWidget(m_btnBoolAdd);
+    layout->addWidget(m_btnBoolRemove);
+    layout->addWidget(m_btnInvert);
+    layout->addWidget(m_btnClearSel);
+    layout->addWidget(m_btnUndo);
+    layout->addWidget(m_btnRedo);
+    addSep();
+
+    m_cmbDepth = new QComboBox(hud);
+    m_cmbDepth->addItem(QStringLiteral("仅可见"), static_cast<int>(CellPickDepth::Visible));
+    m_cmbDepth->addItem(QStringLiteral("穿透选取"), static_cast<int>(CellPickDepth::Through));
+    m_cmbDepth->setToolTip(QStringLiteral("仅可见：只选面向镜头的表层单元；穿透：贯穿前后（自动切正交投影防畸变）"));
+
+    m_cmbContainment = new QComboBox(hud);
+    m_cmbContainment->addItem(QStringLiteral("形心命中"), static_cast<int>(CellPickContainment::Centroid));
+    m_cmbContainment->addItem(QStringLiteral("全包含"), static_cast<int>(CellPickContainment::AllNodes));
+    m_cmbContainment->addItem(QStringLiteral("相交"), static_cast<int>(CellPickContainment::Crossing));
+    m_cmbContainment->setToolTip(QStringLiteral("形心命中边缘最平齐；全包含严格内含；相交沾边即选"));
+
+    m_cmbPreviewMode = new QComboBox(hud);
+    m_cmbPreviewMode->setObjectName(QStringLiteral("meshGroupingPreviewMode"));
+    m_cmbPreviewMode->addItem(QStringLiteral("高亮叠加"), static_cast<int>(PreviewMode::Overlay));
+    m_cmbPreviewMode->addItem(QStringLiteral("仅看所选"), static_cast<int>(PreviewMode::Isolate));
+    m_cmbPreviewMode->addItem(QStringLiteral("看挖空效果"), static_cast<int>(PreviewMode::HideSelected));
+    m_cmbPreviewMode->setToolTip(QStringLiteral("切换查看方式：半透明叠加、仅看已选体或隐藏所选体看开挖轮廓"));
+
+    layout->addWidget(m_cmbDepth);
+    layout->addWidget(m_cmbContainment);
+    layout->addWidget(m_cmbPreviewMode);
+    layout->addStretch(1);
+
+    m_selectionHud = hud;
+    m_selectionHud->hide();
+
+    m_undoShortcut = new QShortcut(QKeySequence::Undo, this);
+    m_undoShortcut->setEnabled(false);
+    m_undoShortcut->setContext(Qt::WindowShortcut);
+    m_redoShortcut = new QShortcut(QKeySequence::Redo, this);
+    m_redoShortcut->setEnabled(false);
+    m_redoShortcut->setContext(Qt::WindowShortcut);
+    connect(m_undoShortcut, &QShortcut::activated, this, [this]()
+    {
+        if (m_editorActive)
+            applyUndo();
+    });
+    connect(m_redoShortcut, &QShortcut::activated, this, [this]()
+    {
+        if (m_editorActive)
+            applyRedo();
+    });
+
+    connect(m_toolBtnGroup, &QButtonGroup::idClicked, this, [this](int id)
+    {
+        m_pickTool = static_cast<CellPickTool>(id);
+        syncPickManagerCellConfig();
+    });
+    connect(m_boolBtnGroup, &QButtonGroup::idClicked, this, [this](int id)
+    {
+        m_pickBoolean = static_cast<CellPickBoolean>(id);
+        syncPickManagerCellConfig();
+    });
+    connect(m_btnInvert, &QToolButton::clicked, this, &MeshGroupingWidget::invertSelection);
+    connect(m_btnClearSel, &QToolButton::clicked, this, &MeshGroupingWidget::clearManualSelection);
+    connect(m_btnUndo, &QToolButton::clicked, this, &MeshGroupingWidget::applyUndo);
+    connect(m_btnRedo, &QToolButton::clicked, this, &MeshGroupingWidget::applyRedo);
+
+    connect(m_cmbDepth, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]()
+    {
+        m_pickDepth = static_cast<CellPickDepth>(m_cmbDepth->currentData().toInt());
+        if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+        {
+            if (m_pickDepth == CellPickDepth::Through)
+            {
+                if (!m_hasSavedProjection)
+                {
+                    m_savedParallelProjection = visual->isParallelProjection();
+                    m_hasSavedProjection = true;
+                }
+                visual->setParallelProjection(true, true);
+            }
+            else
+            {
+                restoreProjectionMode(true);
+            }
+        }
+        syncPickManagerCellConfig();
+    });
+    connect(m_cmbContainment, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]()
+    {
+        m_pickContainment = static_cast<CellPickContainment>(m_cmbContainment->currentData().toInt());
+        syncPickManagerCellConfig();
+    });
+    connect(m_cmbPreviewMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]()
+    {
+        m_previewMode = static_cast<PreviewMode>(m_cmbPreviewMode->currentData().toInt());
+        updateManualSelectionPreview();
+    });
 }
 
 void MeshGroupingWidget::beforeLoad()
 {
-    m_hasAutoBoundaryGroups = false;
-    m_autoBoundaryPickMap = MshPickMap();
-    m_manualCellIds.clear();
-    m_lastFaceKeys.clear();
-    refreshSelectionSets();
-    initializeRangeByGridBounds(false);
-    refreshGroupList();
-    refreshBoundaryGroupList();
+    if (m_pageActive)
+        return;
+    m_pageActive = true;
     PickManager::instance().updateStructure();
-    m_ignoreFaceSignal = true;
-    PickManager::instance().activate(kPickDomain, kPickUuid, PickMode::Face);
-    PickManager::instance().setBoxSelectEnabled(kPickDomain, kPickUuid, true);
-    PickManager::instance().setClickPickEnabled(kPickDomain, kPickUuid, true);
-    PickManager::instance().clearSelection(kPickDomain, kPickUuid, PickMode::Face);
-    m_ignoreFaceSignal = false;
-    m_activeManualPicking = true;
-    syncGroupTab();
-    if (ui->chkShowRangeBox->isChecked())
+    if (m_editorActive && validateSelectionDraft())
     {
-        updateRangePreview(true);
+        attachSelectionEditor();
+        return;
     }
+    refreshGroupList();
+    initializeRangeByGridBounds(false);
 }
 
 void MeshGroupingWidget::beforeUnload()
 {
-    m_activeManualPicking = false;
-    m_ignoreFaceSignal = true;
-    PickManager::instance().deactivate(kPickDomain, kPickUuid, PickMode::Face);
-    m_ignoreFaceSignal = false;
+    if (!m_pageActive)
+        return;
+    m_pageActive = false;
+    if (m_editorActive)
+        detachSelectionEditor();
+    else
+        cancelPreview();
+    clearBrowseIsolation(false);
+    clearStaleReferenceBounds(false);
+    clearRangePreview(false);
+
     if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+    {
         visual->removeProp(kManualPreviewPropId, false);
+        visual->render();
+    }
     m_manualPreviewActor = nullptr;
-    clearRangePreview();
 }
 
-QString MeshGroupingWidget::currentTargetArrayName() const
+void MeshGroupingWidget::startNewGroupSelection()
 {
-    return ui->cmbRangeTargetArray->currentData().toString().trimmed();
+    if (!m_editorActive)
+        enterSelectionEditor(0, nextDefaultGroupName(), nextPaletteColorHex(), {});
 }
 
-QString MeshGroupingWidget::groupFieldForTab(int tab) const
+QString MeshGroupingWidget::primarySourceCategory() const
 {
-    const QWidget* page = ui->tabGroupingInfo->widget(tab);
-    if (page == ui->tabLayer) return QStringLiteral("LAYER");
-    return m_primaryGroupCategory;
+    if (auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+    {
+        const QString matCat = svc->domainCategoryForUse(MeshDomainUse::MaterialRegion);
+        if (!matCat.isEmpty())
+            return matCat;
+    }
+    return QStringLiteral("REGION");
 }
 
-bool MeshGroupingWidget::isSelectionTab() const
+QString MeshGroupingWidget::nextDefaultGroupName() const
 {
-    return ui->tabGroupingInfo->currentWidget() == m_selectionSetsPage;
+    QSet<QString> existingNames;
+    for (const GroupRowEntry& e : m_entries)
+        existingNames.insert(e.displayName);
+    int idx = 1;
+    while (existingNames.contains(QStringLiteral("网格组 %1").arg(idx)))
+        ++idx;
+    return QStringLiteral("网格组 %1").arg(idx);
 }
 
-void MeshGroupingWidget::onAutoGrouping()
+QString MeshGroupingWidget::nextPaletteColorHex() const
 {
-    auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshService)
-    {
-        QMessageBox::warning(this, "网格分组", "网格管理功能尚未就绪，请稍后重试。");
-        return;
-    }
-
-    const QString targetArray = ui->cmbTargetArray->currentData().toString().trimmed();
-    if (!m_dualSolverGroups && QMessageBox::question(this, QStringLiteral("重建原始区域"),
-        QStringLiteral("按空间位置重新划分原始网格区域？这会替换当前区域分组，已有材料/开挖/坝体区域引用不会自动迁移；MATYPE 和 LAYER 不变。"),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-        return;
-    QString prefix = targetArray == "LAYER" ? "LayerGroup"
-        : (targetArray == "MATYPE" ? "MaterialGroup" : "RegionGroup");
-
-    QString err;
-    if (!meshService->autoGroupingBySpatialBins(ui->spAutoGroupCount->value(), targetArray,
-                                                ui->spStartValue->value(), prefix, &err))
-    {
-        QMessageBox::warning(this, "自动分组失败", err.isEmpty() ? "自动分组失败" : err);
-        return;
-    }
-
-    refreshGroupList();
-    QMessageBox::information(this, "自动分组", "划分完成");
+    static const QStringList kPalette = {
+        QStringLiteral("#E07A2B"), QStringLiteral("#2D87C8"), QStringLiteral("#3B9E62"),
+        QStringLiteral("#9B59B6"), QStringLiteral("#D94F4F"), QStringLiteral("#16A085"),
+        QStringLiteral("#C08221"), QStringLiteral("#5C6BC0")
+    };
+    int customCount = 0;
+    for (const GroupRowEntry& e : m_entries)
+        if (e.isCustom)
+            ++customCount;
+    return kPalette.at(customCount % kPalette.size());
 }
 
-void MeshGroupingWidget::onRangeGrouping()
+void MeshGroupingWidget::refreshGroupList()
 {
-    auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshService)
+    QSet<DomainKey> prevSelected;
+    for (const GroupRowEntry& e : selectedGroupEntries())
+        prevSelected.insert(e.key);
+    const auto* previousItem = groupEntry(m_groupsTree->currentItem());
+    const DomainKey prevCurrent = previousItem ? previousItem->key : DomainKey{};
+
+    m_rebuildingGroups = true;
+    const QSignalBlocker treeBlock(m_groupsTree);
+    const auto sections = {m_customGroups, m_materialGroups, m_layerGroups};
+    for (auto* section : sections)
+        qDeleteAll(section->takeChildren());
+    m_entries.clear();
+
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    auto* matSvc = ServiceRegistry::instance().getService<MaterialManagerService>();
+
+    const auto selectionGroups = svc ? svc->selectionTagSets(true) : QVector<MeshTagSet>{};
+    for (const MeshTagSet& set : selectionGroups)
     {
-        QMessageBox::warning(this, "网格分组", "网格管理功能尚未就绪，请稍后重试。");
-        return;
-    }
-
-    const QString groupName = ui->edtGroupName->text().trimmed();
-    if (groupName.isEmpty())
-    {
-        QMessageBox::warning(this, "参数错误", "请输入分组名称。");
-        return;
-    }
-
-    QString err;
-    if (!meshService->groupByCoordinateRange(
-            ui->dsXMin->value(), ui->dsXMax->value(), ui->dsYMin->value(), ui->dsYMax->value(),
-            ui->dsZMin->value(), ui->dsZMax->value(), currentTargetArrayName(),
-            ui->spTargetValue->value(), groupName, &err))
-    {
-        QMessageBox::warning(this, "范围分组失败", err.isEmpty() ? "范围分组失败" : err);
-        return;
-    }
-
-    refreshGroupList();
-    QMessageBox::information(this, "范围分组", "划分完成");
-}
-
-void MeshGroupingWidget::onRefreshGroups()
-{
-    initializeRangeByGridBounds(true);
-    refreshGroupList();
-    refreshBoundaryGroupList();
-    refreshSelectionSets();
-}
-
-void MeshGroupingWidget::onAutoDetectBoundaries()
-{
-    detectBoundaryGroupsBySurfacePatches();
-    refreshBoundaryGroupList();
-}
-
-void MeshGroupingWidget::detectBoundaryGroupsBySurfacePatches()
-{
-    auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshService)
-    {
-        QMessageBox::warning(this, "边界自动分组", "网格管理功能尚未就绪，请稍后重试。");
-        return;
-    }
-
-    vtkSmartPointer<vtkUnstructuredGrid> grid = meshService->getVtkUnstructuredGridSolid();
-    if (!grid || grid->GetNumberOfCells() <= 0)
-    {
-        grid = meshService->getVtkUnstructuredGrid();
-    }
-    if (!grid || grid->GetNumberOfCells() <= 0)
-    {
-        QMessageBox::warning(this, "边界自动分组", "当前没有可识别的体网格。");
-        return;
-    }
-
-    vtkNew<vtkDataSetSurfaceFilter> surfaceFilter;
-    surfaceFilter->SetInputData(grid);
-    surfaceFilter->PassThroughPointIdsOn();
-    surfaceFilter->PassThroughCellIdsOn();
-    surfaceFilter->Update();
-
-    // CAE 常规做法：先按特征角在锐边处分裂，再做连通域。
-    // 这样立方体不会被识别为“一个外壳”，而是拆成多个边界面片。
-    vtkNew<vtkPolyDataNormals> normals;
-    normals->SetInputConnection(surfaceFilter->GetOutputPort());
-    normals->ComputePointNormalsOff();
-    normals->ComputeCellNormalsOn();
-    normals->SplittingOn();
-    // 收紧特征角，避免明显不共面的面片被归到同一边界组。
-    // 仍是常规做法：按特征角分裂 + 连通域。
-    normals->SetFeatureAngle(12.0);
-    normals->ConsistencyOn();
-    normals->AutoOrientNormalsOn();
-    normals->Update();
-
-    vtkNew<vtkConnectivityFilter> conn;
-    conn->SetInputConnection(normals->GetOutputPort());
-    conn->SetExtractionModeToAllRegions();
-    conn->ColorRegionsOn();
-    conn->Update();
-
-    vtkPolyData* poly = vtkPolyData::SafeDownCast(conn->GetOutput());
-    if (!poly || poly->GetNumberOfCells() <= 0)
-    {
-        QMessageBox::warning(this, "边界自动分组", "未识别到外边界面。\n请确认导入的是体网格。");
-        return;
-    }
-
-    auto* regionArr = vtkIntArray::SafeDownCast(poly->GetCellData()->GetArray("RegionId"));
-    auto* origPointIds =
-        vtkIdTypeArray::SafeDownCast(poly->GetPointData()->GetArray("vtkOriginalPointIds"));
-
-    auto collectPointsFromPoly = [&](vtkPolyData* p, int regionId, QHash<int, QSet<int>>& out)
-    {
-        if (!p)
-            return;
-        auto* pointIds =
-            vtkIdTypeArray::SafeDownCast(p->GetPointData()->GetArray("vtkOriginalPointIds"));
-        const vtkIdType nCellsLocal = p->GetNumberOfCells();
-        for (vtkIdType cid = 0; cid < nCellsLocal; ++cid)
+        GroupRowEntry entry;
+        entry.key = DomainKey{set.key.category, set.key.dim, set.key.id};
+        entry.displayName = set.name.trimmed().isEmpty()
+            ? QStringLiteral("网格组 %1").arg(set.key.id)
+            : set.name.trimmed();
+        entry.cellCount = set.stale ? 0 : set.cellIds.size();
+        entry.cellIds = set.stale ? QVector<MeshIdType>{} : set.cellIds;
+        entry.colorHex = set.colorHex.isEmpty() ? QStringLiteral("#E07A2B") : set.colorHex;
+        entry.isCustom = true;
+        entry.stale = set.stale;
+        entry.hasRefBounds = set.hasRefBounds;
+        entry.refBounds = set.refBounds;
+        if (set.stale)
         {
-            vtkCell* cell = p->GetCell(cid);
-            if (!cell)
-                continue;
-            vtkIdList* ids = cell->GetPointIds();
-            for (vtkIdType i = 0; i < ids->GetNumberOfIds(); ++i)
-            {
-                const vtkIdType surfPid = ids->GetId(i);
-                int originalPid = static_cast<int>(surfPid);
-                if (pointIds && surfPid < pointIds->GetNumberOfValues())
-                {
-                    const vtkIdType oid = pointIds->GetValue(surfPid);
-                    if (oid >= 0 && oid <= std::numeric_limits<int>::max())
-                    {
-                        originalPid = static_cast<int>(oid);
-                    }
-                }
-                out[regionId].insert(originalPid);
-            }
+            entry.usageText = QStringLiteral("⚠️ 网格已重划，待重选确认");
         }
-    };
+        else if (matSvc)
+        {
+            const QString matLabel = matSvc->assignedMaterialLabelForGroup(entry.key).trimmed();
+            entry.usageText = matLabel.isEmpty() ? QStringLiteral("自定义组") : QStringLiteral("材料: %1").arg(matLabel);
+        }
+        else
+        {
+            entry.usageText = QStringLiteral("自定义组");
+        }
+        m_entries.push_back(entry);
+    }
 
-    struct FaceEntry
+    if (svc)
+        appendSourceGroups(*svc);
+
+    for (int row = 0; row < m_entries.size(); ++row)
     {
-        qint64 key = -1;
-        QVector<int> pointIds;
-    };
+        const GroupRowEntry& e = m_entries.at(row);
+        auto* section = m_materialGroups;
+        if (e.isCustom)
+            section = m_customGroups;
+        else if (e.key.category.compare(QStringLiteral("LAYER"), Qt::CaseInsensitive) == 0)
+            section = m_layerGroups;
 
-    QVector<FaceEntry> allFaces;
-    allFaces.reserve((int)grid->GetNumberOfCells() * 4);
-
-    const vtkIdType nVolCells = grid->GetNumberOfCells();
-    for (vtkIdType cid = 0; cid < nVolCells; ++cid)
+        const QString nameText = e.stale
+            ? QStringLiteral("⚠️ %1").arg(e.displayName)
+            : e.displayName;
+        auto* item = new QTreeWidgetItem(section, {
+            nameText, e.stale ? QStringLiteral("-") : QString::number(e.cellCount), e.usageText
+        });
+        item->setData(0, Qt::UserRole, row);
+        item->setIcon(0, colorSwatchIcon(QColor(e.colorHex)));
+        item->setToolTip(0, e.displayName);
+        item->setToolTip(2, e.usageText);
+        item->setTextAlignment(1, Qt::AlignCenter);
+        if (e.stale)
+        {
+            const QColor warnBg(255, 244, 229);
+            for (int column = 0; column < m_groupsTree->columnCount(); ++column)
+                item->setBackground(column, warnBg);
+        }
+        if (e.key == prevCurrent && section->isExpanded())
+            m_groupsTree->setCurrentItem(item, 0, QItemSelectionModel::NoUpdate);
+        if (prevSelected.contains(e.key))
+            item->setSelected(true);
+    }
+    for (auto* section : sections)
     {
-        vtkCell* volCell = grid->GetCell(cid);
-        if (!volCell)
+        section->setText(0, QStringLiteral("%1（%2）")
+            .arg(section->data(0, Qt::UserRole).toString()).arg(section->childCount()));
+    }
+
+    m_rebuildingGroups = false;
+    updateRowActionButtons();
+    updateBrowseHighlight();
+}
+
+void MeshGroupingWidget::appendSourceGroups(MeshModuleControllerService& mesh)
+{
+    auto* materials = ServiceRegistry::instance().getService<MaterialManagerService>();
+    const auto tags = mesh.domainTagSets();
+    const QString material = mesh.domainCategoryForUse(MeshDomainUse::MaterialRegion);
+    const QString excavation = mesh.domainCategoryForUse(MeshDomainUse::ExcavationRegion);
+    const QString originalMatype = QLatin1String(kOriginalMatypeCategory);
+    const auto displayNames = mesh.mshPickMapSolid().groupDisplayNames;
+    const bool hasOriginalMatypes = std::any_of(tags.cbegin(), tags.cend(), [&originalMatype](const MeshTagSet& tag) {
+        return tag.key.category == originalMatype;
+    });
+    auto sourceCategory = [&](const QString& category) {
+        return hasOriginalMatypes && category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0
+            ? originalMatype : category;
+    };
+    const QStringList categories{sourceCategory(material), sourceCategory(excavation)};
+    for (const MeshTagSet& tag : tags)
+    {
+        const bool isLayer = tag.key.category.compare(QStringLiteral("LAYER"), Qt::CaseInsensitive) == 0;
+        if (tag.stale || tag.key.category == QStringLiteral("Selection") ||
+            (!isLayer && !categories.contains(tag.key.category, Qt::CaseInsensitive)))
             continue;
-        const int nFaces = volCell->GetNumberOfFaces();
-        for (int fi = 0; fi < nFaces; ++fi)
-        {
-            vtkCell* face = volCell->GetFace(fi);
-            if (!face)
-                continue;
-            vtkIdList* ids = face->GetPointIds();
-            if (!ids || ids->GetNumberOfIds() < 3)
-                continue;
+        GroupRowEntry entry;
+        entry.key = {tag.key.category, tag.key.dim, tag.key.id};
+        const DomainKey bindingKey = materialBindingKey(entry.key);
+        const QString labelKey = QStringLiteral("%1/%2/%3").arg(bindingKey.category).arg(tag.key.dim).arg(tag.key.id);
+        entry.displayName = displayNames.value(labelKey, tag.name).trimmed();
+        if (entry.displayName.isEmpty() || (tag.key.category == originalMatype &&
+            entry.displayName == QStringLiteral("%1=%2").arg(originalMatype).arg(tag.key.id)))
+            entry.displayName = QStringLiteral("%1=%2").arg(bindingKey.category).arg(tag.key.id);
+        entry.cellCount = tag.cellIds.size();
+        entry.cellIds = tag.cellIds;
+        entry.colorHex = QColor::fromHsv(((tag.key.id * 47) % 360 + 360) % 360, 150, 210).name();
+        const QString assigned = (!isLayer && materials)
+            ? materials->assignedMaterialLabelForGroup(bindingKey).trimmed() : QString();
+        if (isLayer)
+            entry.usageText = QStringLiteral("初始施工层");
+        else if (!assigned.isEmpty())
+            entry.usageText = QStringLiteral("初始域 · 材料: %1").arg(assigned);
+        else
+            entry.usageText = QStringLiteral("初始域");
+        m_entries.push_back(entry);
+    }
+}
 
-            FaceEntry e;
-            e.key = (qint64(cid) << 4) | (qint64(fi) & 0xF);
-            e.pointIds.reserve((int)ids->GetNumberOfIds());
-            for (vtkIdType i = 0; i < ids->GetNumberOfIds(); ++i)
+void MeshGroupingWidget::enterSelectionEditor(int editSelectionId, const QString& initialName,
+                                              const QString& colorHex,
+                                              const QSet<MeshIdType>& initialCells, bool allowSourceCarve)
+{
+    cancelPreview();
+    clearBrowseIsolation(false);
+    clearStaleReferenceBounds(false);
+
+    m_editorActive = true;
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    m_draftTopology.capture(svc ? svc->getVtkUnstructuredGrid().GetPointer() : nullptr);
+    m_draftNotice->hide();
+    m_editingSelectionId = editSelectionId;
+    m_editingColorHex = colorHex.trimmed().isEmpty() ? nextPaletteColorHex() : colorHex.trimmed();
+    m_manualCellIds = initialCells;
+    m_undoStack.clear();
+    m_redoStack.clear();
+
+    m_browseContainer->setVisible(false);
+    m_editorBox->setVisible(true);
+    if (editSelectionId > 0)
+        m_editorTitle->setText(QStringLiteral("编辑网格组：%1").arg(initialName));
+    else
+        m_editorTitle->setText(allowSourceCarve ? QStringLiteral("新建网格组（三维圈选）")
+                                               : QStringLiteral("合并为新网格组"));
+    m_edtGroupName->setText(initialName);
+    if (!allowSourceCarve)
+    {
+        m_edtGroupName->setFocus();
+        m_edtGroupName->selectAll();
+    }
+    m_btnGroupColor->setIcon(colorSwatchIcon(QColor(m_editingColorHex)));
+    m_chkCarveFromSource->setChecked(false);
+    m_chkCarveFromSource->setVisible(editSelectionId <= 0 && allowSourceCarve);
+
+    m_previewMode = PreviewMode::Overlay;
+    if (m_cmbPreviewMode)
+    {
+        const QSignalBlocker block(m_cmbPreviewMode);
+        m_cmbPreviewMode->setCurrentIndex(0);
+    }
+
+    if (m_pageActive)
+        attachSelectionEditor();
+}
+
+void MeshGroupingWidget::attachSelectionEditor()
+{
+    if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+    {
+        visual->setContextToolbar(m_selectionHud);
+        if (m_pickDepth == CellPickDepth::Through)
+        {
+            if (!m_hasSavedProjection)
             {
-                const vtkIdType pid = ids->GetId(i);
-                if (pid < 0 || pid > std::numeric_limits<int>::max())
-                    continue;
-                e.pointIds.push_back((int)pid);
+                m_savedParallelProjection = visual->isParallelProjection();
+                m_hasSavedProjection = true;
             }
-            if (e.pointIds.size() >= 3)
-                allFaces.push_back(e);
+            visual->setParallelProjection(true, false);
         }
     }
 
-    QHash<int, QSet<int>> regionToPointIds;
-    if (regionArr)
+    PickManager::instance().updateStructure();
+    syncPickManagerCellConfig();
+    m_undoShortcut->setEnabled(true);
+    m_redoShortcut->setEnabled(true);
+    updateUndoRedoButtons();
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+    if (m_btnToggleRange->isChecked() && m_chkShowRangeBox->isChecked())
+        updateRangePreview();
+}
+
+void MeshGroupingWidget::detachSelectionEditor()
+{
+    cancelPreview();
+    m_undoShortcut->setEnabled(false);
+    m_redoShortcut->setEnabled(false);
+    clearRangePreview(false);
+
+    PickManager::instance().setCellPickingOverrideActor(nullptr, false);
+    PickManager::instance().clearCellPickingConfig(kPickDomain, kPickUuid);
+    PickManager::instance().deactivate(kPickDomain, kPickUuid, PickMode::Face);
+
+    restoreSurfacePresentation(false);
+    restoreProjectionMode(false);
+
+    if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
     {
-        const vtkIdType nCells = poly->GetNumberOfCells();
-        for (vtkIdType cid = 0; cid < nCells; ++cid)
+        visual->removeProp(kManualPreviewPropId, false);
+        visual->setContextToolbar(nullptr);
+    }
+    m_manualPreviewActor = nullptr;
+}
+
+void MeshGroupingWidget::exitSelectionEditor(bool renderNow)
+{
+    if (!m_editorActive)
+        return;
+    if (m_pageActive)
+        detachSelectionEditor();
+    m_editorActive = false;
+    m_editingSelectionId = 0;
+    m_manualCellIds.clear();
+    m_undoStack.clear();
+    m_redoStack.clear();
+    if (m_btnToggleRange->isChecked())
+    {
+        const QSignalBlocker block(m_btnToggleRange);
+        m_btnToggleRange->setChecked(false);
+        m_btnToggleRange->setText(tr("按坐标范围添加 / 裁剪 ▸"));
+        m_rangePanel->hide();
+    }
+
+    m_editorBox->setVisible(false);
+    m_browseContainer->setVisible(true);
+    updateRowActionButtons();
+    if (renderNow)
+        updateBrowseHighlight();
+}
+
+bool MeshGroupingWidget::validateSelectionDraft()
+{
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (svc && m_draftTopology.matches(svc->getVtkUnstructuredGrid()))
+        return true;
+    exitSelectionEditor(false);
+    m_draftNotice->setText(tr("网格已变化，原圈选已清除。请重新选择单元。"));
+    m_draftNotice->show();
+    return false;
+}
+
+void MeshGroupingWidget::saveSelectionEditor()
+{
+    if (!validateSelectionDraft())
+    {
+        refreshGroupList();
+        return;
+    }
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!svc)
+    {
+        QMessageBox::warning(this, QStringLiteral("网格分组"), QStringLiteral("网格管理服务未就绪。"));
+        return;
+    }
+    const QString name = m_edtGroupName ? m_edtGroupName->text().trimmed() : QString();
+    if (name.isEmpty())
+    {
+        QMessageBox::warning(this, QStringLiteral("保存网格组"), QStringLiteral("请输入网格组名称。"));
+        return;
+    }
+    if (m_manualCellIds.isEmpty())
+    {
+        QMessageBox::warning(this, QStringLiteral("保存网格组"), QStringLiteral("请先在视图中圈选至少一个单元。"));
+        return;
+    }
+
+    QVector<MeshIdType> ids;
+    ids.reserve(m_manualCellIds.size());
+    for (MeshIdType cid : m_manualCellIds)
+        ids.push_back(cid);
+    std::sort(ids.begin(), ids.end());
+
+    int savedId = 0;
+    QString err;
+    const bool carve = m_chkCarveFromSource && m_chkCarveFromSource->isVisible() &&
+                       m_chkCarveFromSource->isChecked();
+    if (!svc->saveSelectionGroup(m_editingSelectionId, name, ids, m_editingColorHex, carve,
+                                   &savedId, &err))
+    {
+        QMessageBox::warning(this, QStringLiteral("保存失败"),
+                             err.isEmpty() ? QStringLiteral("保存网格组失败。") : err);
+        return;
+    }
+
+    exitSelectionEditor(false);
+    refreshGroupList();
+
+    for (int row = 0; row < m_customGroups->childCount(); ++row)
+    {
+        auto* item = m_customGroups->child(row);
+        if (groupEntry(item)->key.id == savedId)
         {
-            const int region = regionArr->GetValue(cid);
-            vtkCell* cell = poly->GetCell(cid);
-            if (!cell)
-                continue;
-            vtkIdList* ids = cell->GetPointIds();
-            for (vtkIdType i = 0; i < ids->GetNumberOfIds(); ++i)
-            {
-                const vtkIdType surfPid = ids->GetId(i);
-                int originalPid = static_cast<int>(surfPid);
-                if (origPointIds && surfPid < origPointIds->GetNumberOfValues())
-                {
-                    const vtkIdType oid = origPointIds->GetValue(surfPid);
-                    if (oid >= 0 && oid <= std::numeric_limits<int>::max())
-                    {
-                        originalPid = static_cast<int>(oid);
-                    }
-                }
-                regionToPointIds[region].insert(originalPid);
-            }
+            m_customGroups->setExpanded(true);
+            m_groupsTree->setCurrentItem(item, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            m_groupsTree->scrollToItem(item);
+            break;
+        }
+    }
+    updateBrowseHighlight();
+}
+
+void MeshGroupingWidget::syncPickManagerCellConfig()
+{
+    if (!m_pageActive || !m_editorActive)
+        return;
+    PickManager::instance().setCellPickingConfig(
+        kPickDomain, kPickUuid, true, m_pickTool, m_pickDepth, m_pickContainment, m_pickBoolean);
+}
+
+void MeshGroupingWidget::onCellAreaPicked(const QString& domain, const QString& uuid,
+                                          const QVector<vtkIdType>& cellIds, bool remove)
+{
+    if (!m_pageActive || !m_editorActive || domain != kPickDomain || uuid != kPickUuid || cellIds.isEmpty())
+        return;
+
+    QSet<MeshIdType> next = m_manualCellIds;
+    for (vtkIdType cid : cellIds)
+    {
+        const MeshIdType mid = static_cast<MeshIdType>(cid);
+        if (remove)
+            next.remove(mid);
+        else
+            next.insert(mid);
+    }
+    if (next == m_manualCellIds)
+        return;
+
+    pushUndoSnapshot();
+    m_manualCellIds = std::move(next);
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+}
+
+void MeshGroupingWidget::pushUndoSnapshot()
+{
+    m_undoStack.push_back(m_manualCellIds);
+    while (m_undoStack.size() > kMaxUndoSnapshots)
+        m_undoStack.removeFirst();
+    m_redoStack.clear();
+    updateUndoRedoButtons();
+}
+
+void MeshGroupingWidget::applyUndo()
+{
+    if (!m_editorActive || m_undoStack.isEmpty())
+        return;
+    m_redoStack.push_back(m_manualCellIds);
+    m_manualCellIds = m_undoStack.takeLast();
+    updateUndoRedoButtons();
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+}
+
+void MeshGroupingWidget::applyRedo()
+{
+    if (!m_editorActive || m_redoStack.isEmpty())
+        return;
+    m_undoStack.push_back(m_manualCellIds);
+    m_manualCellIds = m_redoStack.takeLast();
+    updateUndoRedoButtons();
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+}
+
+void MeshGroupingWidget::updateUndoRedoButtons()
+{
+    if (m_btnUndo)
+        m_btnUndo->setEnabled(!m_undoStack.isEmpty());
+    if (m_btnRedo)
+        m_btnRedo->setEnabled(!m_redoStack.isEmpty());
+}
+
+void MeshGroupingWidget::invertSelection()
+{
+    if (!m_editorActive)
+        return;
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    vtkUnstructuredGrid* grid = svc ? svc->getVtkUnstructuredGrid().GetPointer() : nullptr;
+    if (!grid)
+        return;
+    const int meshDim = highestMeshDimension(grid);
+    if (meshDim < 2)
+        return;
+
+    pushUndoSnapshot();
+    QSet<MeshIdType> inverted;
+    const vtkIdType n = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < n; ++cid)
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (cell && cell->GetCellDimension() == meshDim && !m_manualCellIds.contains(cid))
+            inverted.insert(cid);
+    }
+    m_manualCellIds = std::move(inverted);
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+}
+
+void MeshGroupingWidget::clearManualSelection()
+{
+    if (!m_editorActive || m_manualCellIds.isEmpty())
+        return;
+    pushUndoSnapshot();
+    m_manualCellIds.clear();
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+}
+
+void MeshGroupingWidget::applyCoordinateRangeToSelection(bool intersectClip)
+{
+    if (!m_editorActive)
+        return;
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    vtkUnstructuredGrid* grid = svc ? svc->getVtkUnstructuredGrid().GetPointer() : nullptr;
+    if (!grid)
+        return;
+    const int meshDim = highestMeshDimension(grid);
+    if (meshDim < 2)
+        return;
+
+    const double xmin = std::min(m_dsXMin->value(), m_dsXMax->value());
+    const double xmax = std::max(m_dsXMin->value(), m_dsXMax->value());
+    const double ymin = std::min(m_dsYMin->value(), m_dsYMax->value());
+    const double ymax = std::max(m_dsYMin->value(), m_dsYMax->value());
+    const double zmin = std::min(m_dsZMin->value(), m_dsZMax->value());
+    const double zmax = std::max(m_dsZMin->value(), m_dsZMax->value());
+
+    QSet<MeshIdType> inRange;
+    const vtkIdType n = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < n; ++cid)
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (!cell || cell->GetCellDimension() != meshDim)
+            continue;
+        vtkIdList* pids = cell->GetPointIds();
+        if (!pids || pids->GetNumberOfIds() <= 0)
+            continue;
+        double cx = 0.0, cy = 0.0, cz = 0.0;
+        for (vtkIdType i = 0; i < pids->GetNumberOfIds(); ++i)
+        {
+            double p[3];
+            grid->GetPoint(pids->GetId(i), p);
+            cx += p[0];
+            cy += p[1];
+            cz += p[2];
+        }
+        const double inv = 1.0 / static_cast<double>(pids->GetNumberOfIds());
+        cx *= inv;
+        cy *= inv;
+        cz *= inv;
+        if (cx >= xmin && cx <= xmax && cy >= ymin && cy <= ymax && cz >= zmin && cz <= zmax)
+            inRange.insert(cid);
+    }
+
+    pushUndoSnapshot();
+    if (intersectClip)
+    {
+        QSet<MeshIdType> clipped;
+        for (MeshIdType cid : m_manualCellIds)
+        {
+            if (inRange.contains(cid))
+                clipped.insert(cid);
+        }
+        m_manualCellIds = std::move(clipped);
+    }
+    else
+    {
+        m_manualCellIds.unite(inRange);
+    }
+    updateSelectionStatus();
+    updateManualSelectionPreview();
+}
+
+void MeshGroupingWidget::updateSelectionStatus()
+{
+    if (!m_lblPickCount)
+        return;
+    int totalTopCells = 0;
+    if (auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+    {
+        if (vtkUnstructuredGrid* grid = svc->getVtkUnstructuredGrid().GetPointer())
+        {
+            const int dim = highestMeshDimension(grid);
+            const vtkIdType n = grid->GetNumberOfCells();
+            for (vtkIdType cid = 0; cid < n; ++cid)
+                if (vtkCell* c = grid->GetCell(cid); c && c->GetCellDimension() == dim)
+                    ++totalTopCells;
+        }
+    }
+    const double pct = totalTopCells > 0
+        ? (100.0 * static_cast<double>(m_manualCellIds.size()) / static_cast<double>(totalTopCells))
+        : 0.0;
+    m_lblPickCount->setText(
+        QStringLiteral("已选中：%1 个单元（占全网 %2%）")
+            .arg(m_manualCellIds.size())
+            .arg(QString::number(pct, 'f', 1)));
+}
+
+void MeshGroupingWidget::restoreSurfacePresentation(bool renderNow)
+{
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual)
+        return;
+    if (m_surfaceDimmed)
+    {
+        if (auto* surfActor = vtkActor::SafeDownCast(visual->getProp(kSurfacePropId)))
+            surfActor->GetProperty()->SetOpacity(m_savedSurfaceOpacity);
+        m_surfaceDimmed = false;
+    }
+    if (m_surfaceTempHidden)
+    {
+        visual->setTemporaryVisible(kSurfacePropId, true, false);
+        m_surfaceTempHidden = false;
+    }
+    if (renderNow)
+        visual->render();
+}
+
+void MeshGroupingWidget::restoreProjectionMode(bool renderNow)
+{
+    if (!m_hasSavedProjection)
+        return;
+    if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+        visual->setParallelProjection(m_savedParallelProjection, renderNow);
+    m_hasSavedProjection = false;
+}
+
+MeshGroupingWidget::PreviewResult MeshGroupingWidget::buildPreview(const PreviewRequest& request)
+{
+    using Kind = PreviewRequest::Kind;
+    PreviewResult result;
+    const auto cellCount = request.grid->GetNumberOfCells();
+    std::vector<vtkIdType> ids;
+    if (request.kind == Kind::EditorHide)
+    {
+        const int dimension = highestMeshDimension(request.grid);
+        ids.reserve(cellCount);
+        for (vtkIdType id = 0; id < cellCount; ++id)
+        {
+            if ((id & 4095) == 0 && request.cancelled.load())
+                return {};
+            if (!request.selection.contains(id) &&
+                vtkCellTypes::GetDimension(request.grid->GetCellType(id)) == dimension)
+                ids.push_back(id);
         }
     }
     else
     {
-        // 某些 VTK 版本/管线不会输出 RegionId：退化为按指定连通域逐个提取。
-        const int regionCount = conn->GetNumberOfExtractedRegions();
-        for (int r = 0; r < regionCount; ++r)
+        const auto append = [&](const auto& members)
         {
-            vtkNew<vtkConnectivityFilter> byRegion;
-            byRegion->SetInputData(vtkPolyData::SafeDownCast(normals->GetOutput()));
-            byRegion->SetExtractionModeToSpecifiedRegions();
-            byRegion->AddSpecifiedRegion(r);
-            byRegion->Update();
-            vtkPolyData* regionPoly = vtkPolyData::SafeDownCast(byRegion->GetOutput());
-            collectPointsFromPoly(regionPoly, r, regionToPointIds);
-        }
+            ids.reserve(ids.size() + members.size());
+            for (MeshIdType id : members)
+                if (id >= 0 && id < cellCount)
+                    ids.push_back(static_cast<vtkIdType>(id));
+        };
+        if (request.isEditor())
+            append(request.selection);
+        else
+            for (const auto& group : request.groups)
+                append(group);
+
+        if (request.cancelled.load())
+            return {};
+        if (!std::is_sorted(ids.begin(), ids.end()))
+            std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     }
 
-    if (regionToPointIds.isEmpty())
+    result.cellCount = static_cast<vtkIdType>(ids.size());
+    if (ids.empty())
     {
-        QMessageBox::warning(this, "边界自动分组", "未识别到有效边界连通域。");
+        result.surface = vtkSmartPointer<vtkPolyData>::New();
+        return result;
+    }
+    if (request.cancelled.load())
+        return {};
+
+    const bool restrictPicking = request.kind == Kind::EditorHide || request.kind == Kind::EditorIsolation;
+    vtkNew<vtkDataSetSurfaceFilter> surface;
+    if (result.cellCount == cellCount)
+    {
+        surface->SetInputData(request.grid);
+        surface->SetPassThroughCellIds(restrictPicking);
+    }
+    else
+    {
+        vtkNew<vtkExtractCells> extract;
+        extract->SetInputData(request.grid);
+        extract->SetCellIds(ids.data(), result.cellCount);
+        extract->SetAssumeSortedAndUniqueIds(true);
+        extract->Update();
+        if (request.cancelled.load())
+            return {};
+
+        auto* subset = extract->GetOutput();
+        if (restrictPicking)
+        {
+            vtkNew<vtkIdTypeArray> originalIds;
+            originalIds->SetName("vtkOriginalCellIds");
+            originalIds->SetNumberOfValues(subset->GetNumberOfCells());
+            for (vtkIdType i = 0; i < subset->GetNumberOfCells(); ++i)
+                originalIds->SetValue(i, ids[i]);
+            subset->GetCellData()->AddArray(originalIds);
+        }
+        surface->SetInputData(subset);
+    }
+    surface->Update();
+    if (request.cancelled.load())
+        return {};
+
+    result.surface = surface->GetOutput();
+    if (restrictPicking)
+    {
+        result.allowedCells.reserve(result.cellCount);
+        for (vtkIdType id : ids)
+            result.allowedCells.insert(id);
+    }
+    return result;
+}
+
+void MeshGroupingWidget::cancelPreview()
+{
+    if (m_runningPreview)
+        m_runningPreview->cancelled.store(true);
+    m_queuedPreview.reset();
+    setProperty("mesh.grouping.preview.pending", false);
+    setProperty("mesh.grouping.preview.cells", 0);
+    if (m_previewStatus)
+        m_previewStatus->hide();
+}
+
+void MeshGroupingWidget::requestPreview(const std::shared_ptr<PreviewRequest>& request)
+{
+    using Kind = PreviewRequest::Kind;
+    qsizetype estimatedCells = request->selection.size();
+    for (const auto& group : request->groups)
+        estimatedCells += group.size();
+    const auto fullCells = request->grid->GetNumberOfCells();
+    if (request->kind == Kind::EditorHide)
+        estimatedCells = fullCells;
+    if (estimatedCells < kAsyncPreviewCells && fullCells < 250000)
+    {
+        presentPreview(*request, buildPreview(*request));
         return;
     }
 
-    // 把每个体网格面唯一指派到最匹配的 region，避免重合/交界碎片被单独算一组。
-    // 性能优化：由“遍历全部 region”改为“通过点反查候选 region”，复杂度显著降低。
-    QHash<int, QVector<qint64>> regionToFaceKeys;
-    QHash<int, QVector<int>> pointToRegions;
-    for (auto it = regionToPointIds.constBegin(); it != regionToPointIds.constEnd(); ++it)
+    m_queuedPreview = request;
+    setProperty("mesh.grouping.preview.pending", true);
+    m_previewStatus->show();
+    startQueuedPreview();
+}
+
+void MeshGroupingWidget::startQueuedPreview()
+{
+    if (m_runningPreview || !m_queuedPreview)
+        return;
+
+    const auto request = std::move(m_queuedPreview);
+    m_runningPreview = request;
+    const auto result = std::make_shared<PreviewResult>();
+    auto* thread = QThread::create([request, result]
     {
-        const int rid = it.key();
-        for (int pid : it.value())
+        if (request->cancelled.load())
+            return;
+        try
         {
-            pointToRegions[pid].push_back(rid);
+            *result = buildPreview(*request);
         }
+        catch (...)
+        {
+            request->cancelled.store(true);
+        }
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, thread, [thread] { thread->wait(); },
+            Qt::DirectConnection);
+    connect(thread, &QThread::finished, this, [this, request, result]
+    {
+        m_runningPreview.reset();
+        if (m_queuedPreview)
+        {
+            startQueuedPreview();
+            return;
+        }
+        if (!property("mesh.grouping.preview.pending").toBool())
+            return;
+        setProperty("mesh.grouping.preview.pending", false);
+        m_previewStatus->hide();
+        if (!request->cancelled.load())
+            presentPreview(*request, *result);
+        else if (m_editorActive)
+            PickManager::instance().setCellPickingOverrideActor(nullptr, false);
+    }, Qt::QueuedConnection);
+    thread->start();
+}
+
+void MeshGroupingWidget::presentPreview(const PreviewRequest& request, const PreviewResult& result)
+{
+    using Kind = PreviewRequest::Kind;
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual || !result.surface)
+        return;
+
+    if (request.replacesSurface())
+    {
+        visual->setTemporaryVisible(kSurfacePropId, false, false);
+        m_surfaceTempHidden = true;
     }
-
-    for (const FaceEntry& f : allFaces)
+    setProperty("mesh.grouping.preview.cells", QVariant::fromValue<qlonglong>(result.cellCount));
+    if (result.surface->GetNumberOfCells() == 0)
     {
-        QHash<int, int> hitCounter;
-        for (int pid : f.pointIds)
-        {
-            auto pit = pointToRegions.constFind(pid);
-            if (pit == pointToRegions.constEnd())
-                continue;
-            const QVector<int>& candidates = pit.value();
-            for (int rid : candidates)
-            {
-                hitCounter[rid] += 1;
-            }
-        }
-
-        int bestRegion = -1;
-        int bestHit = -1;
-        bool tie = false;
-        for (auto it = hitCounter.constBegin(); it != hitCounter.constEnd(); ++it)
-        {
-            const int rid = it.key();
-            const int hit = it.value();
-            if (hit > bestHit)
-            {
-                bestHit = hit;
-                bestRegion = rid;
-                tie = false;
-            }
-            else if (hit == bestHit)
-            {
-                tie = true;
-            }
-        }
-
-        if (bestRegion < 0 || tie)
-            continue;
-        if (bestHit != f.pointIds.size())
-            continue; // 必须完整覆盖该面
-        regionToFaceKeys[bestRegion].push_back(f.key);
-    }
-
-    MshPickMap merged = meshService->mshPickMapSolid();
-
-    QList<int> regions = regionToFaceKeys.keys();
-    std::sort(regions.begin(), regions.end());
-
-    int autoPhysId = 910001;
-    int added = 0;
-    for (int r : regions)
-    {
-        QVector<qint64> faceKeys = regionToFaceKeys.value(r);
-        std::sort(faceKeys.begin(), faceKeys.end());
-        faceKeys.erase(std::unique(faceKeys.begin(), faceKeys.end()), faceKeys.end());
-        if (faceKeys.isEmpty())
-            continue;
-
-        QSet<int> pointSet;
-        for (qint64 fk : faceKeys)
-        {
-            const vtkIdType cid = vtkIdType((fk >> 4));
-            const int fi = int(fk & 0xF);
-            vtkCell* volCell = grid->GetCell(cid);
-            if (!volCell || fi < 0 || fi >= volCell->GetNumberOfFaces())
-                continue;
-            vtkCell* face = volCell->GetFace(fi);
-            if (!face)
-                continue;
-            vtkIdList* ids = face->GetPointIds();
-            for (vtkIdType i = 0; i < ids->GetNumberOfIds(); ++i)
-            {
-                const vtkIdType pid = ids->GetId(i);
-                if (pid >= 0 && pid <= std::numeric_limits<int>::max())
-                    pointSet.insert((int)pid);
-            }
-        }
-        QVector<int> pts = pointSet.values().toVector();
-        std::sort(pts.begin(), pts.end());
-        if (pts.size() < 3)
-            continue;
-
-        while (physicalTagExists(merged, autoPhysId))
-            ++autoPhysId;
-
-        const QString baseName = QString("AutoPatch_%1").arg(added + 1, 3, 10, QChar('0'));
-
-        insertPhysicalBoundarySet(merged,
-                                  2,
-                                  autoPhysId,
-                                  baseName,
-                                  QStringLiteral("MeshGroupingWidget"),
-                                  pts,
-                                  {},
-                                  faceKeys);
-
-        // 额外生成线/点边界组，便于边界条件页面直接按 dim=1/0 复用。
-        QVector<qint64> edgeKeys;
-        QSet<int> edgePointSet;
-        for (qint64 fk : faceKeys)
-        {
-            const vtkIdType cid = vtkIdType((fk >> 4));
-            const int fi = int(fk & 0xF);
-            vtkCell* volCell = grid->GetCell(cid);
-            if (!volCell || fi < 0 || fi >= volCell->GetNumberOfFaces())
-                continue;
-            vtkCell* face = volCell->GetFace(fi);
-            if (!face)
-                continue;
-
-            for (int ei = 0; ei < face->GetNumberOfEdges(); ++ei)
-            {
-                vtkCell* fEdge = face->GetEdge(ei);
-                if (!fEdge || fEdge->GetNumberOfPoints() < 2)
-                    continue;
-                vtkIdType a = fEdge->GetPointId(0), b = fEdge->GetPointId(1);
-                if (a > b)
-                    std::swap(a, b);
-
-                for (int vei = 0; vei < volCell->GetNumberOfEdges(); ++vei)
-                {
-                    vtkCell* vEdge = volCell->GetEdge(vei);
-                    if (!vEdge || vEdge->GetNumberOfPoints() < 2)
-                        continue;
-                    vtkIdType va = vEdge->GetPointId(0), vb = vEdge->GetPointId(1);
-                    if (va > vb)
-                        std::swap(va, vb);
-                    if (va == a && vb == b)
-                    {
-                        edgeKeys.push_back((qint64(cid) << 4) | (qint64(vei) & 0xF));
-                        if (va >= 0 && va <= std::numeric_limits<int>::max())
-                            edgePointSet.insert((int)va);
-                        if (vb >= 0 && vb <= std::numeric_limits<int>::max())
-                            edgePointSet.insert((int)vb);
-                        break;
-                    }
-                }
-            }
-        }
-        std::sort(edgeKeys.begin(), edgeKeys.end());
-        edgeKeys.erase(std::unique(edgeKeys.begin(), edgeKeys.end()), edgeKeys.end());
-
-        int edgePhysId = autoPhysId + 100000;
-        while (physicalTagExists(merged, edgePhysId))
-            ++edgePhysId;
-        if (!edgeKeys.isEmpty())
-        {
-            QVector<int> edgePts = edgePointSet.values().toVector();
-            std::sort(edgePts.begin(), edgePts.end());
-
-            insertPhysicalBoundarySet(merged,
-                                      1,
-                                      edgePhysId,
-                                      baseName + "_Edge",
-                                      QStringLiteral("MeshGroupingWidget"),
-                                      edgePts,
-                                      edgeKeys,
-                                      {});
-        }
-
-        int pointPhysId = autoPhysId + 200000;
-        while (physicalTagExists(merged, pointPhysId))
-            ++pointPhysId;
-        if (!pts.isEmpty())
-        {
-            insertPhysicalBoundarySet(merged,
-                                      0,
-                                      pointPhysId,
-                                      baseName + "_Point",
-                                      QStringLiteral("MeshGroupingWidget"),
-                                      pts);
-        }
-
-        ++autoPhysId;
-        ++added;
-    }
-
-    if (added == 0)
-    {
-        QMessageBox::warning(this, "边界自动分组", "识别结果为空（可能全是退化面）。");
+        visual->render();
         return;
     }
 
-    m_autoBoundaryPickMap = merged;
-    m_hasAutoBoundaryGroups = true;
-    meshService->setMshPickMapSolid(merged);
+    vtkNew<vtkPolyDataMapper> mapper;
+    mapper->SetInputData(result.surface);
+    mapper->ScalarVisibilityOff();
+    vtkMapper::SetResolveCoincidentTopologyToPolygonOffset();
+    mapper->SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0);
 
-    QMessageBox::information(this, "边界自动分组", "划分完成");
+    auto actor = vtkSmartPointer<vtkActor>::New();
+    actor->SetMapper(mapper);
+    const bool browseHighlight = request.kind == Kind::BrowseHighlight;
+    const bool editorOverlay = request.kind == Kind::EditorOverlay;
+    const bool restrictPicking = request.kind == Kind::EditorIsolation || request.kind == Kind::EditorHide;
+    actor->SetPickable(restrictPicking);
+    actor->GetProperty()->SetColor(request.color.redF(), request.color.greenF(), request.color.blueF());
+    actor->GetProperty()->SetOpacity(browseHighlight ? 0.42 : (editorOverlay ? 0.90 : 1.0));
+    actor->GetProperty()->SetEdgeVisibility(!browseHighlight);
+    actor->GetProperty()->SetEdgeColor(0.15, 0.15, 0.15);
+    actor->GetProperty()->SetLighting(!browseHighlight);
+    visual->addProp(kManualPreviewPropId, actor, QStringLiteral("网格"),
+                    request.kind == Kind::BrowseIsolation ? QStringLiteral("隔离组显示") : QStringLiteral("选择预览"),
+                    false, false);
+    m_manualPreviewActor = actor;
+    if (restrictPicking)
+        PickManager::instance().setCellPickingOverrideActor(actor, true, result.allowedCells);
+    visual->render();
+}
+
+void MeshGroupingWidget::updateManualSelectionPreview()
+{
+    using Kind = PreviewRequest::Kind;
+    cancelPreview();
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    auto* mesh = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    auto* grid = mesh ? mesh->getVtkUnstructuredGrid().GetPointer() : nullptr;
+    if (!visual)
+        return;
+
+    visual->removeProp(kManualPreviewPropId, false);
+    m_manualPreviewActor = nullptr;
+    PickManager::instance().setCellPickingOverrideActor(nullptr, false);
+    restoreSurfacePresentation(false);
+    if (!grid || !m_editorActive)
+    {
+        visual->render();
+        return;
+    }
+
+    auto request = std::make_shared<PreviewRequest>();
+    if (m_previewMode == PreviewMode::Overlay)
+    {
+        request->kind = Kind::EditorOverlay;
+        if (m_manualCellIds.isEmpty())
+        {
+            visual->render();
+            return;
+        }
+        if (auto* surface = vtkActor::SafeDownCast(visual->getProp(kSurfacePropId)))
+        {
+            m_savedSurfaceOpacity = surface->GetProperty()->GetOpacity();
+            m_surfaceDimmed = true;
+            surface->GetProperty()->SetOpacity(0.22);
+        }
+    }
+    else
+    {
+        request->kind = m_previewMode == PreviewMode::HideSelected ? Kind::EditorHide : Kind::EditorIsolation;
+        PickManager::instance().setCellPickingOverrideActor(nullptr, true);
+    }
+
+    request->selection = m_manualCellIds;
+    request->color = request->kind == Kind::EditorHide ? QColor(QStringLiteral("#9FB0C0"))
+                                                     : QColor(m_editingColorHex);
+    request->grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+    request->grid->CopyStructure(grid);
+    requestPreview(request);
+}
+
+void MeshGroupingWidget::updateBrowseHighlight()
+{
+    using Kind = PreviewRequest::Kind;
+    if (m_editorActive)
+        return;
+
+    cancelPreview();
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    auto* mesh = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    auto* grid = mesh ? mesh->getVtkUnstructuredGrid().GetPointer() : nullptr;
+    if (!visual)
+        return;
+
+    clearStaleReferenceBounds(false);
+    visual->removeProp(kManualPreviewPropId, false);
+    m_manualPreviewActor = nullptr;
+    restoreSurfacePresentation(false);
+
+    const auto selected = selectedGroupEntries();
+    const bool stale = selected.size() == 1 && selected.first().stale;
+    if (stale)
+        m_staleBanner->setText(tr("网格组「%1」在重新划分网格后已失效。点击「编辑成员」可参照旧轮廓重新圈选。")
+                              .arg(selected.first().displayName));
+    m_staleBanner->setVisible(stale);
+
+    auto request = std::make_shared<PreviewRequest>();
+    if (m_browseIsolated)
+    {
+        const auto it = std::find_if(m_entries.cbegin(), m_entries.cend(),
+            [this](const GroupRowEntry& entry) { return entry.key == m_browseIsolatedKey; });
+        if (it != m_entries.cend() && !it->cellIds.isEmpty())
+        {
+            request->kind = Kind::BrowseIsolation;
+            request->color = QColor(QStringLiteral("#E0852E"));
+            request->groups.push_back(it->cellIds);
+        }
+        else
+            clearBrowseIsolation(false);
+    }
+    if (!m_browseIsolated && stale)
+    {
+        showStaleReferenceBounds(selected.first());
+        return;
+    }
+    if (!m_browseIsolated && !selected.isEmpty())
+    {
+        request->color = QColor(selected.first().colorHex);
+        for (const auto& entry : selected)
+            if (!entry.cellIds.isEmpty())
+                request->groups.push_back(entry.cellIds);
+    }
+    if (!grid || request->groups.isEmpty())
+    {
+        visual->render();
+        return;
+    }
+
+    request->grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+    request->grid->CopyStructure(grid);
+    requestPreview(request);
+}
+
+void MeshGroupingWidget::showStaleReferenceBounds(const GroupRowEntry& entry)
+{
+    if (!entry.hasRefBounds)
+        return;
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual)
+        return;
+
+    vtkNew<vtkCubeSource> cube;
+    cube->SetBounds(entry.refBounds[0], entry.refBounds[1],
+                    entry.refBounds[2], entry.refBounds[3],
+                    entry.refBounds[4], entry.refBounds[5]);
+    vtkNew<vtkOutlineFilter> outline;
+    outline->SetInputConnection(cube->GetOutputPort());
+    vtkNew<vtkPolyDataMapper> mapper;
+    mapper->SetInputConnection(outline->GetOutputPort());
+
+    auto actor = vtkSmartPointer<vtkActor>::New();
+    actor->SetMapper(mapper);
+    actor->PickableOff();
+    actor->GetProperty()->SetColor(0.90, 0.30, 0.15);
+    actor->GetProperty()->SetLineWidth(2.0);
+    actor->GetProperty()->SetLineStipplePattern(0xF0F0);
+    actor->GetProperty()->LightingOff();
+
+    visual->removeProp(kStaleBoundsPropId, false);
+    visual->addProp(kStaleBoundsPropId, actor, QStringLiteral("网格"),
+                    QStringLiteral("旧网格组空间轮廓"), false, true);
+    m_staleBoundsActor = actor;
+}
+
+void MeshGroupingWidget::clearStaleReferenceBounds(bool renderNow)
+{
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual)
+        return;
+    visual->removeProp(kStaleBoundsPropId, renderNow);
+    m_staleBoundsActor = nullptr;
+}
+
+const MeshGroupingWidget::GroupRowEntry* MeshGroupingWidget::groupEntry(const QTreeWidgetItem* item) const
+{
+    if (!item || !item->parent())
+        return nullptr;
+    const int index = item->data(0, Qt::UserRole).toInt();
+    return index >= 0 && index < m_entries.size() ? &m_entries.at(index) : nullptr;
+}
+
+const MeshGroupingWidget::GroupRowEntry* MeshGroupingWidget::currentGroupEntry() const
+{
+    const auto items = m_groupsTree->selectedItems();
+    return items.size() == 1 ? groupEntry(items.first()) : nullptr;
+}
+
+QVector<MeshGroupingWidget::GroupRowEntry> MeshGroupingWidget::selectedGroupEntries() const
+{
+    QVector<GroupRowEntry> out;
+    for (const auto* item : m_groupsTree->selectedItems())
+    {
+        if (const auto* entry = groupEntry(item))
+            out.push_back(*entry);
+    }
+    return out;
+}
+
+void MeshGroupingWidget::updateRowActionButtons()
+{
+    const GroupRowEntry* cur = currentGroupEntry();
+    const bool hasOne = (cur != nullptr);
+    m_btnRename->setEnabled(hasOne);
+    if (m_btnEditMember)
+    {
+        m_btnEditMember->setEnabled(hasOne);
+        m_btnEditMember->setText(cur && !cur->isCustom ? QStringLiteral("基于此域建组")
+                                                       : QStringLiteral("编辑成员"));
+    }
+    if (m_btnIsolate)
+        m_btnIsolate->setEnabled(hasOne && !cur->stale);
+    if (m_btnShowAll)
+        m_btnShowAll->setEnabled(m_browseIsolated);
+}
+
+void MeshGroupingWidget::onGroupSelectionChanged()
+{
+    if (m_rebuildingGroups)
+        return;
+    updateRowActionButtons();
+    updateBrowseHighlight();
+}
+
+void MeshGroupingWidget::onGroupDoubleClicked(QTreeWidgetItem* item, int col)
+{
+    const auto* entry = groupEntry(item);
+    if (!entry)
+        return;
+    const GroupRowEntry e = *entry;
+    if (col == 0)
+    {
+        renameGroup(e);
+    }
+    else if (e.isCustom)
+    {
+        QSet<MeshIdType> initIds;
+        if (auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        {
+            for (MeshIdType cid : svc->cellIdsOfTag({e.key.category, e.key.dim, e.key.id}))
+                initIds.insert(cid);
+        }
+        enterSelectionEditor(e.key.id, e.displayName, e.colorHex, initIds);
+    }
+}
+
+void MeshGroupingWidget::onGroupContextMenu(const QPoint& pos)
+{
+    auto* item = m_groupsTree->itemAt(pos);
+    if (!groupEntry(item))
+        return;
+    if (!item->isSelected())
+        m_groupsTree->setCurrentItem(item, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    const auto entries = selectedGroupEntries();
+    if (entries.isEmpty())
+        return;
+
+    QMenu menu(this);
+    if (entries.size() > 1)
+    {
+        const int dim = entries.first().key.dim;
+        const bool canMerge = std::all_of(entries.cbegin(), entries.cend(), [dim](const GroupRowEntry& entry)
+        {
+            return !entry.stale && entry.cellCount > 0 && entry.key.dim == dim;
+        });
+        auto* merge = menu.addAction(QStringLiteral("合并为新网格组…"), this, [this, entries]()
+        {
+            mergeSelectedGroups(entries);
+        });
+        merge->setEnabled(canMerge);
+        if (!canMerge)
+            merge->setText(QStringLiteral("合并需要有效的同维网格组"));
+        menu.exec(m_groupsTree->viewport()->mapToGlobal(pos));
+        return;
+    }
+
+    const GroupRowEntry* entry = &entries.first();
+    menu.addAction(QStringLiteral("重命名"), this, [this, e = *entry]() { renameGroup(e); });
+    if (entry->isCustom)
+    {
+        menu.addAction(QStringLiteral("编辑成员（圈选）"), this, [this, e = *entry]()
+        {
+            QSet<MeshIdType> initIds;
+            if (auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            {
+                for (MeshIdType cid : svc->cellIdsOfTag({e.key.category, e.key.dim, e.key.id}))
+                    initIds.insert(cid);
+            }
+            enterSelectionEditor(e.key.id, e.displayName, e.colorHex, initIds);
+        });
+        if (!entry->stale)
+        {
+            menu.addAction(QStringLiteral("基于此组复制为新建网格组..."), this, [this, e = *entry]()
+            {
+                copySourceDomainToNewGroup(e);
+            });
+        }
+        menu.addAction(QStringLiteral("删除网格组"), this, [this, e = *entry]()
+        {
+            deleteCustomGroup(e.key.id, e.displayName);
+        });
+    }
+    else
+    {
+        menu.addAction(QStringLiteral("基于此域复制为新建网格组..."), this, [this, e = *entry]()
+        {
+            copySourceDomainToNewGroup(e);
+        });
+    }
+
+    menu.addSeparator();
+    if (!entry->stale)
+    {
+        menu.addAction(QStringLiteral("仅显示此组（隔离）"), this,
+                       &MeshGroupingWidget::toggleIsolateCurrentGroup);
+    }
+    if (m_browseIsolated)
+    {
+        menu.addAction(QStringLiteral("恢复显示全部"), this, [this]() { clearBrowseIsolation(true); });
+    }
+
+    menu.exec(m_groupsTree->viewport()->mapToGlobal(pos));
+}
+
+void MeshGroupingWidget::onViewContextMenu(const QString& domain, const QString& uuid, int,
+                                           const QPoint& globalPos)
+{
+    if (!m_editorActive || domain != kPickDomain || uuid != kPickUuid)
+        return;
+
+    QMenu menu(this);
+    menu.addAction(QStringLiteral("保存网格组"), this, &MeshGroupingWidget::saveSelectionEditor);
+    menu.addAction(QStringLiteral("反选"), this, &MeshGroupingWidget::invertSelection);
+    menu.addAction(QStringLiteral("清空选择"), this, &MeshGroupingWidget::clearManualSelection);
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("取消编辑"), this, [this]() { exitSelectionEditor(true); });
+    menu.exec(globalPos);
+}
+
+void MeshGroupingWidget::toggleIsolateCurrentGroup()
+{
+    const GroupRowEntry* entry = currentGroupEntry();
+    if (!entry || entry->stale)
+        return;
+    if (m_browseIsolated && m_browseIsolatedKey == entry->key)
+    {
+        clearBrowseIsolation(true);
+        return;
+    }
+    m_browseIsolated = true;
+    m_browseIsolatedKey = entry->key;
+    updateRowActionButtons();
+    updateBrowseHighlight();
+}
+
+void MeshGroupingWidget::clearBrowseIsolation(bool renderNow)
+{
+    if (!m_browseIsolated)
+        return;
+    m_browseIsolated = false;
+    m_browseIsolatedKey = DomainKey{};
+    restoreSurfacePresentation(false);
+    updateRowActionButtons();
+    if (renderNow)
+        updateBrowseHighlight();
+}
+
+void MeshGroupingWidget::renameGroup(const GroupRowEntry& entry)
+{
+    bool ok = false;
+    const QString nextName = QInputDialog::getText(
+        this, QStringLiteral("重命名网格组"), QStringLiteral("新名称："),
+        QLineEdit::Normal, entry.displayName, &ok).trimmed();
+    if (!ok || nextName.isEmpty() || nextName == entry.displayName)
+        return;
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!svc)
+        return;
+    QString err;
+    const bool renamed = entry.isCustom ? svc->renameSelectionGroup(entry.key.id, nextName, &err)
+                                        : svc->renameSourceMeshGroup(entry.key, nextName, &err);
+    if (!renamed)
+    {
+        QMessageBox::warning(this, QStringLiteral("重命名失败"), err);
+        return;
+    }
+    refreshGroupList();
+}
+
+void MeshGroupingWidget::mergeSelectedGroups(const QVector<GroupRowEntry>& entries)
+{
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!svc)
+        return;
+
+    QSet<MeshIdType> cells;
+    for (const GroupRowEntry& entry : entries)
+    {
+        const auto groupCells = svc->domainCells(entry.key);
+        if (groupCells.isEmpty())
+        {
+            QMessageBox::warning(this, QStringLiteral("合并网格组"),
+                                 QStringLiteral("网格组「%1」已失效，请刷新选择后重试。").arg(entry.displayName));
+            return;
+        }
+        cells.unite(groupCells);
+    }
+
+    enterSelectionEditor(0, QStringLiteral("合并网格组"), nextPaletteColorHex(), cells, false);
+}
+
+void MeshGroupingWidget::deleteCustomGroup(int id, const QString& name)
+{
+    if (QMessageBox::question(
+            this, QStringLiteral("删除网格组"),
+            QStringLiteral("确定删除网格组「%1」？\n原始网格单元不会被删除。").arg(name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!svc)
+        return;
+    QString err;
+    if (!svc->deleteSelectionGroup(id, &err))
+    {
+        QMessageBox::warning(this, QStringLiteral("删除失败"), err);
+        return;
+    }
+    clearBrowseIsolation(false);
+    refreshGroupList();
+}
+
+void MeshGroupingWidget::copySourceDomainToNewGroup(const GroupRowEntry& entry)
+{
+    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!svc)
+        return;
+    const QSet<MeshIdType> cells = svc->domainCells(entry.key);
+    enterSelectionEditor(0, QStringLiteral("%1_子组").arg(entry.displayName),
+                         nextPaletteColorHex(), cells);
 }
 
 void MeshGroupingWidget::initializeRangeByGridBounds(bool force)
 {
+    if (!m_dsXMin || !m_dsXMax || !m_dsYMin || !m_dsYMax || !m_dsZMin || !m_dsZMax)
+        return;
     auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshService)
         return;
 
-    vtkSmartPointer<vtkUnstructuredGrid> grid = meshService->getVtkUnstructuredGridSolid();
-    if (!grid || grid->GetNumberOfCells() <= 0)
-    {
-        grid = meshService->getVtkUnstructuredGrid();
-    }
+    vtkSmartPointer<vtkUnstructuredGrid> grid = meshService->getVtkUnstructuredGrid();
     if (!grid || grid->GetNumberOfPoints() <= 0)
         return;
 
-    const bool hasUserRange = std::abs(ui->dsXMin->value() - ui->dsXMax->value()) > 1e-12 ||
-                              std::abs(ui->dsYMin->value() - ui->dsYMax->value()) > 1e-12 ||
-                              std::abs(ui->dsZMin->value() - ui->dsZMax->value()) > 1e-12;
+    const bool hasUserRange = std::abs(m_dsXMin->value() - m_dsXMax->value()) > 1e-12 ||
+                              std::abs(m_dsYMin->value() - m_dsYMax->value()) > 1e-12 ||
+                              std::abs(m_dsZMin->value() - m_dsZMax->value()) > 1e-12;
     if (hasUserRange && !force)
         return;
 
     double bounds[6] = {0, 0, 0, 0, 0, 0};
     grid->GetBounds(bounds);
-    ui->dsXMin->setValue(bounds[0]);
-    ui->dsXMax->setValue(bounds[1]);
-    ui->dsYMin->setValue(bounds[2]);
-    ui->dsYMax->setValue(bounds[3]);
-    ui->dsZMin->setValue(bounds[4]);
-    ui->dsZMax->setValue(bounds[5]);
+    const QSignalBlocker b1(m_dsXMin), b2(m_dsXMax), b3(m_dsYMin), b4(m_dsYMax), b5(m_dsZMin), b6(m_dsZMax);
+    m_dsXMin->setValue(bounds[0]);
+    m_dsXMax->setValue(bounds[1]);
+    m_dsYMin->setValue(bounds[2]);
+    m_dsYMax->setValue(bounds[3]);
+    m_dsZMin->setValue(bounds[4]);
+    m_dsZMax->setValue(bounds[5]);
 }
 
 void MeshGroupingWidget::onToggleRangePreview(bool on)
@@ -767,1197 +1920,45 @@ void MeshGroupingWidget::onToggleRangePreview(bool on)
 
 void MeshGroupingWidget::onRangeValueChanged()
 {
-    if (ui->chkShowRangeBox->isChecked())
-    {
+    if (m_chkShowRangeBox && m_chkShowRangeBox->isChecked())
         updateRangePreview(true);
-    }
-}
-
-void MeshGroupingWidget::refreshGroupList()
-{
-    auto selectedIds = [](QTableWidget* table) {
-        QSet<int> ids;
-        if (table && table->selectionModel())
-            for (const QModelIndex& index : table->selectionModel()->selectedRows())
-                if (auto* item = table->item(index.row(), 0)) ids.insert(item->text().toInt());
-        return ids;
-    };
-    const QSet<int> matPrior = selectedIds(ui->tblMatypeGroups);
-    const QSet<int> layPrior = selectedIds(ui->tblLayerGroups);
-    m_rebuildingGroups = true;
-    QSignalBlocker matBlock(ui->tblMatypeGroups);
-    QSignalBlocker layBlock(ui->tblLayerGroups);
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    ui->tblMatypeGroups->clearContents();
-    ui->tblLayerGroups->clearContents();
-    ui->tblMatypeGroups->setRowCount(0);
-    ui->tblLayerGroups->setRowCount(0);
-    if (!svc)
-    {
-        m_rebuildingGroups = false;
-        return;
-    }
-    const MshPickMap map = svc->mshPickMapSolid();
-    const QString materialCategory = svc->domainCategoryForUse(MeshDomainUse::MaterialRegion);
-    const QString excavationCategory = svc->domainCategoryForUse(MeshDomainUse::ExcavationRegion);
-    // Only native IIIN/DAT has two independent SOURCE groupings. For all
-    // other meshes there is one editable original region category.
-    const bool dual = materialCategory.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0
-        && excavationCategory.compare(QStringLiteral("LAYER"), Qt::CaseInsensitive) == 0;
-    const QString primary = materialCategory.isEmpty() ? QStringLiteral("MATYPE") : materialCategory;
-    const bool groupingChanged = dual != m_dualSolverGroups
-        || primary.compare(m_primaryGroupCategory, Qt::CaseInsensitive) != 0;
-    m_dualSolverGroups = dual;
-    m_primaryGroupCategory = primary;
-    if (groupingChanged)
-    {
-        QSignalBlocker tabBlock(ui->tabGroupingInfo);
-        QSignalBlocker autoBlock(ui->cmbTargetArray);
-        QSignalBlocker rangeBlock(ui->cmbRangeTargetArray);
-        const int layerTab = ui->tabGroupingInfo->indexOf(ui->tabLayer);
-        if (dual && layerTab < 0)
-            ui->tabGroupingInfo->insertTab(1, ui->tabLayer, QStringLiteral("施工/开挖层分组"));
-        else if (!dual && layerTab >= 0)
-            ui->tabGroupingInfo->removeTab(layerTab);
-        ui->tabGroupingInfo->setTabText(0,
-            dual ? QStringLiteral("材料分组") : QStringLiteral("网格区域"));
-        ui->tblMatypeGroups->horizontalHeaderItem(0)->setText(
-            dual ? QStringLiteral("材料编号") : QStringLiteral("区域编号"));
-        ui->cmbTargetArray->clear();
-        ui->cmbRangeTargetArray->clear();
-        if (dual)
-        {
-            ui->cmbTargetArray->addItem(QStringLiteral("材料分组"), QStringLiteral("MATYPE"));
-            ui->cmbTargetArray->addItem(QStringLiteral("施工/开挖层分组"), QStringLiteral("LAYER"));
-            ui->cmbRangeTargetArray->addItem(QStringLiteral("材料分组"), QStringLiteral("MATYPE"));
-            ui->cmbRangeTargetArray->addItem(QStringLiteral("施工/开挖层分组"), QStringLiteral("LAYER"));
-        }
-        else
-        {
-            ui->cmbTargetArray->addItem(QStringLiteral("网格区域"), primary);
-            ui->cmbRangeTargetArray->addItem(QStringLiteral("网格区域"), primary);
-        }
-        ui->spStartValue->setMinimum(dual ? FIRST_AUTO_MATYPE : 1);
-        ui->spStartValue->setMaximum(dual ? MAX_SOLVER_MATYPE : 1000000);
-        ui->spTargetValue->setMinimum(dual ? FIRST_AUTO_MATYPE : 1);
-        ui->spTargetValue->setMaximum(dual ? MAX_SOLVER_MATYPE : 1000000);
-        if (dual)
-        {
-            ui->spStartValue->setValue(qMax(FIRST_AUTO_MATYPE, ui->spStartValue->value()));
-            ui->spTargetValue->setValue(qMax(FIRST_AUTO_MATYPE, ui->spTargetValue->value()));
-        }
-        else
-        {
-            ui->spStartValue->setValue(1);
-            ui->spTargetValue->setValue(1);
-        }
-        // Avoid changing solver MATYPE/LAYER merely to split the original mesh.
-        ui->cmbTargetArray->setToolTip(dual ? QString()
-            : QStringLiteral("修改原始网格分区，不更改计算材料编号和施工层号。"));
-    }
-    struct Row { int id = 0; QString name; qsizetype count = 0; };
-    for (const QString& field : (dual
-        ? QStringList{QStringLiteral("MATYPE"), QStringLiteral("LAYER")}
-        : QStringList{primary}))
-    {
-        QMap<int, Row> groups;
-        for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
-        {
-            const MeshTagSet& set = it.value();
-            if (set.key.category.compare(field, Qt::CaseInsensitive) != 0 || set.key.dim != map.meshDim)
-                continue;
-            Row& row = groups[set.key.id];
-            row.id = set.key.id;
-            row.count += set.cellIds.size();
-            const QString label = map.groupDisplayNames.value(
-                QStringLiteral("%1/%2/%3").arg(field).arg(set.key.dim).arg(set.key.id));
-            if (!label.trimmed().isEmpty()) row.name = label.trimmed();
-            else if (!set.name.trimmed().isEmpty()) row.name = set.name.trimmed();
-        }
-        QTableWidget* table = field == QStringLiteral("LAYER")
-            ? ui->tblLayerGroups : ui->tblMatypeGroups;
-        table->setRowCount(groups.size());
-        int rowNumber = 0;
-        for (auto it = groups.begin(); it != groups.end(); ++it, ++rowNumber)
-        {
-            auto* id = new QTableWidgetItem(QString::number(it->id));
-            auto* name = new QTableWidgetItem(it->name.isEmpty()
-                ? QStringLiteral("%1=%2").arg(field).arg(it->id) : it->name);
-            auto* count = new QTableWidgetItem(QString::number(it->count));
-            id->setTextAlignment(Qt::AlignCenter);
-            count->setTextAlignment(Qt::AlignCenter);
-            table->setItem(rowNumber, 0, id);
-            table->setItem(rowNumber, 1, name);
-            table->setItem(rowNumber, 2, count);
-        }
-        table->resizeColumnsToContents();
-        const QSet<int>& prior = field == QStringLiteral("LAYER") ? layPrior : matPrior;
-        for (int row = 0; row < table->rowCount(); ++row)
-            if (auto* item = table->item(row, 0); item && prior.contains(item->text().toInt()))
-                table->selectionModel()->select(table->model()->index(row, 0),
-                    QItemSelectionModel::Select | QItemSelectionModel::Rows);
-    }
-    m_rebuildingGroups = false;
-    if (groupingChanged) syncGroupTab();
-    else updateGroupActionState();
-}
-
-void MeshGroupingWidget::refreshBoundaryGroupList()
-{
-    auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    ui->tblBoundaryGroups->clearContents();
-    ui->tblBoundaryGroups->setRowCount(0);
-    if (!meshService)
-        return;
-
-    QVector<MeshTagSet> boundarySets;
-    if (m_hasAutoBoundaryGroups)
-    {
-        for (auto it = m_autoBoundaryPickMap.tagSets.constBegin();
-             it != m_autoBoundaryPickMap.tagSets.constEnd(); ++it)
-            if (it.key().dim >= 0 && it.key().dim <= 2
-                && (it.key().category == QStringLiteral("Physical")
-                    || it.key().category == QStringLiteral("SmeshBoundary")))
-                boundarySets.push_back(it.value());
-    }
-    else
-        boundarySets = meshService->boundaryTagSets();
-
-    std::sort(boundarySets.begin(), boundarySets.end(),
-              [](const MeshTagSet& a, const MeshTagSet& b)
-              {
-                  if (a.key.dim != b.key.dim)
-                      return a.key.dim < b.key.dim;
-                  if (a.key.category != b.key.category)
-                      return a.key.category < b.key.category;
-                  return a.key.id < b.key.id;
-              });
-
-    ui->tblBoundaryGroups->setRowCount(boundarySets.size());
-
-    int row = 0;
-    for (const MeshTagSet& set : boundarySets)
-    {
-        const int dim = set.key.dim;
-        const QString dimName =
-            (dim == 0) ? QStringLiteral("点边界")
-                       : (dim == 1 ? QStringLiteral("线边界") : QStringLiteral("面边界"));
-
-        const int count = set.pointIds.size();
-        const QString name = set.name.trimmed().isEmpty()
-                                 ? QStringLiteral("%1%2").arg(dimName).arg(set.key.id)
-                                 : set.name.trimmed();
-
-        ui->tblBoundaryGroups->setItem(row, 0,
-                                       new QTableWidgetItem(QString::number(set.key.id)));
-        ui->tblBoundaryGroups->setItem(row, 1, new QTableWidgetItem(name));
-        ui->tblBoundaryGroups->setItem(row, 2, new QTableWidgetItem(dimName));
-        ui->tblBoundaryGroups->setItem(row, 3, new QTableWidgetItem(QString::number(count)));
-        ++row;
-    }
-
-    ui->tblBoundaryGroups->setRowCount(row);
-    ui->tblBoundaryGroups->resizeColumnsToContents();
-}
-
-void MeshGroupingWidget::buildManualGroupingControls()
-{
-    // Group and local-cell editing share ONE target and ONE apply action.
-    // Only the source of the selected cell IDs is different.
-    m_groupActions = new QGroupBox(QStringLiteral("调整分组"), this);
-    auto* layout = new QVBoxLayout(m_groupActions);
-
-    auto* modeRow = new QHBoxLayout();
-    m_modeLabel = new QLabel(QStringLiteral("选择范围"), m_groupActions);
-    m_selectMode = new QComboBox(m_groupActions);
-    m_selectMode->addItem(QStringLiteral("整组选择"));
-    m_selectMode->addItem(QStringLiteral("局部单元选择"));
-    modeRow->addWidget(m_modeLabel);
-    modeRow->addWidget(m_selectMode, 1);
-    layout->addLayout(modeRow);
-
-
-    auto* selectedRow = new QHBoxLayout();
-    m_manualStatus = new QLabel(QStringLiteral("当前选择：0 个单元"), m_groupActions);
-    m_clearButton = new QPushButton(QStringLiteral("清空选择"), m_groupActions);
-    selectedRow->addWidget(m_manualStatus, 1);
-    selectedRow->addWidget(m_clearButton);
-    layout->addLayout(selectedRow);
-
-    auto* targetRow = new QHBoxLayout();
-    m_targetLabel = new QLabel(QStringLiteral("目标编号"), m_groupActions);
-    m_mergeTargetId = new QSpinBox(m_groupActions);
-    m_mergeTargetId->setRange(3, MAX_SOLVER_MATYPE);
-    m_mergeTargetId->setValue(3);
-    m_mergeTargetId->setToolTip(QStringLiteral("目标编号可选择现有组或尚未使用的编号。"));
-    m_mergeTargetName = new QLineEdit(m_groupActions);
-    m_mergeTargetName->setPlaceholderText(QStringLiteral("目标组名（选填）"));
-    targetRow->addWidget(m_targetLabel);
-    targetRow->addWidget(m_mergeTargetId);
-    targetRow->addWidget(m_mergeTargetName, 1);
-    layout->addLayout(targetRow);
-
-    auto* actionButtonsRow = new QHBoxLayout();
-    m_mergeButton = new QPushButton(QStringLiteral("合并/应用分组"), m_groupActions);
-    m_splitButton = new QPushButton(QStringLiteral("拆分分组"), m_groupActions);
-    m_splitButton->setToolTip(QStringLiteral("整组模式下按不连通块自动拆分；局部单元模式下将所选单元拆分为新编号组。"));
-    actionButtonsRow->addWidget(m_mergeButton);
-    actionButtonsRow->addWidget(m_splitButton);
-    layout->addLayout(actionButtonsRow);
-    ui->contentLayout->insertWidget(1, m_groupActions);
-
-    // Selection sets remain separate data; they do NOT write MATYPE/LAYER.
-    auto* setsPage = new QWidget(this);
-    m_selectionSetsPage = setsPage;
-    auto* setsLayout = new QVBoxLayout(setsPage);
-    m_selectionSetsTable = new QTableWidget(setsPage);
-    m_selectionSetsTable->setColumnCount(3);
-    m_selectionSetsTable->setHorizontalHeaderLabels(
-        {QStringLiteral("编号"), QStringLiteral("名称"), QStringLiteral("单元数")});
-    m_selectionSetsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_selectionSetsTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_selectionSetsTable->horizontalHeader()->setStretchLastSection(true);
-    setsLayout->addWidget(m_selectionSetsTable);
-    auto* buttons = new QHBoxLayout();
-    auto* save = new QPushButton(QStringLiteral("新建选择集"), setsPage);
-    auto* add = new QPushButton(QStringLiteral("加入所选"), setsPage);
-    auto* remove = new QPushButton(QStringLiteral("移出所选"), setsPage);
-    auto* del = new QPushButton(QStringLiteral("删除选择集"), setsPage);
-    buttons->addWidget(save); buttons->addWidget(add);
-    buttons->addWidget(remove); buttons->addWidget(del);
-    setsLayout->addLayout(buttons);
-    ui->tabGroupingInfo->addTab(setsPage, QStringLiteral("选择集"));
-
-    for (QTableWidget* table : {ui->tblMatypeGroups, ui->tblLayerGroups})
-    {
-        table->setSelectionBehavior(QAbstractItemView::SelectRows);
-        table->setSelectionMode(QAbstractItemView::ExtendedSelection);
-        connect(table, &QTableWidget::itemSelectionChanged, this,
-                [this]() { if (!m_rebuildingGroups) selectGroupsFromTable(); });
-    }
-
-    connect(m_selectMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { syncGroupTab(); });
-    connect(m_clearButton, &QPushButton::clicked, this, [this]() {
-        if (!m_advancedCellMode)
-        {
-            if (QTableWidget* table = currentGroupTable())
-                table->clearSelection();
-        }
-        clearManualSelection();
-    });
-    connect(m_mergeButton, &QPushButton::clicked, this, [this]() {
-        if (m_advancedCellMode) applyManualGrouping();
-        else mergeSelectedGroups();
-    });
-    connect(m_splitButton, &QPushButton::clicked, this, &MeshGroupingWidget::splitSelectedGroups);
-    connect(save, &QPushButton::clicked, this, [this]() { writeSelectionSet("create"); });
-    connect(add, &QPushButton::clicked, this, [this]() { writeSelectionSet("add"); });
-    connect(remove, &QPushButton::clicked, this, [this]() { writeSelectionSet("remove"); });
-    connect(del, &QPushButton::clicked, this, &MeshGroupingWidget::deleteSelectionSet);
-    connect(ui->tabGroupingInfo, &QTabWidget::currentChanged, this,
-            [this](int) {
-                if (m_mergeTargetName) m_mergeTargetName->clear();
-                syncGroupTab();
-            });
-    updateGroupActionState();
-}
-
-void MeshGroupingWidget::syncGroupTab()
-{
-    // Selection-set creation needs individual members. For material and layer
-    // tabs, the user explicitly chooses whole groups or local cells.
-    const bool groupTab = ui->tabGroupingInfo->currentWidget() == ui->tabMaterial
-        || ui->tabGroupingInfo->currentWidget() == ui->tabLayer;
-    m_advancedCellMode = isSelectionTab() || (groupTab && m_selectMode->currentIndex() == 1);
-    if (m_advancedCellMode && groupTab)
-    {
-        // In local mode the group-list highlight is not the editable cell selection.
-        // Drop it so the user does not mistake a whole group for selected cells.
-        if (QTableWidget* table = currentGroupTable())
-        {
-            QSignalBlocker block(table);
-            table->clearSelection();
-        }
-    }
-    clearManualSelection();
-    if (!m_advancedCellMode && groupTab)
-        selectGroupsFromTable();
-    updateGroupActionState();
-}
-
-void MeshGroupingWidget::updateGroupActionState()
-{
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    const bool groupTab = ui->tabGroupingInfo->currentWidget() == ui->tabMaterial
-        || ui->tabGroupingInfo->currentWidget() == ui->tabLayer;
-    const bool selectionTab = isSelectionTab();
-    if (m_groupActions) m_groupActions->setVisible(groupTab || selectionTab);
-    if (m_modeLabel) m_modeLabel->setVisible(groupTab);
-    if (m_selectMode) m_selectMode->setVisible(groupTab);
-    if (m_modeHint)
-    {
-        m_modeHint->setText(selectionTab
-            ? QStringLiteral("点选或框选网格单元后，可创建选择集或调整选择集成员。")
-            : m_advancedCellMode
-                ? QStringLiteral("点击网格选择单元；Shift 框选添加、Ctrl 框选移除。内部单元需先隔离或剖切。")
-                : QStringLiteral("点击上方组名或视图中的区域选择整组；Ctrl/Shift 可多选组。"));
-    }
-    if (m_mergeTargetId)
-    {
-        const QString field = groupFieldForTab(tab);
-        m_mergeTargetId->setRange(field == QStringLiteral("MATYPE") ? 3 : 1,
-            field == QStringLiteral("MATYPE") ? MAX_SOLVER_MATYPE : 1000000);
-        m_mergeTargetId->setVisible(groupTab);
-    }
-    if (m_targetLabel) m_targetLabel->setVisible(groupTab);
-    if (m_mergeTargetName)
-        m_mergeTargetName->setPlaceholderText(selectionTab
-            ? QStringLiteral("选择集名称（选填）") : QStringLiteral("目标组名（选填）"));
-    if (m_mergeButton)
-    {
-        m_mergeButton->setVisible(groupTab);
-        QTableWidget* table = currentGroupTable();
-        const bool hasGroups = table && table->selectionModel()
-            && !table->selectionModel()->selectedRows().isEmpty();
-        m_mergeButton->setEnabled(m_advancedCellMode
-            ? !m_manualCellIds.isEmpty() : hasGroups);
-        if (m_splitButton)
-        {
-            m_splitButton->setVisible(groupTab);
-            m_splitButton->setText(m_advancedCellMode
-                ? QStringLiteral("拆分为新组")
-                : QStringLiteral("拆分分组"));
-            m_splitButton->setEnabled(m_advancedCellMode
-                ? !m_manualCellIds.isEmpty() : hasGroups);
-        }
-    }
-}
-
-void MeshGroupingWidget::selectGroupsFromTable()
-{
-    updateGroupActionState();
-    if (m_advancedCellMode) return;
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    if (ui->tabGroupingInfo->currentWidget() != ui->tabMaterial
-        && ui->tabGroupingInfo->currentWidget() != ui->tabLayer) return;
-    QTableWidget* table = currentGroupTable();
-    if (!table || !table->selectionModel()) return;
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc) return;
-    const MshPickMap map = svc->mshPickMapSolid();
-    const QString field = groupFieldForTab(tab);
-    QSet<int> selected;
-    for (const QModelIndex& index : table->selectionModel()->selectedRows())
-        if (const auto* item = table->item(index.row(), 0))
-            selected.insert(item->text().toInt());
-    m_manualCellIds.clear();
-    for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
-    {
-        const MeshTagSet& set = it.value();
-        if (set.key.category == field && set.key.dim == map.meshDim
-            && selected.contains(set.key.id))
-            for (MeshIdType cid : set.cellIds) m_manualCellIds.insert(cid);
-    }
-    // Stop the old Face selection from affecting subsequent group clicks.
-    m_ignoreFaceSignal = true;
-    PickManager::instance().clearSelection(kPickDomain, kPickUuid, PickMode::Face);
-    m_ignoreFaceSignal = false;
-    m_lastFaceKeys.clear();
-    updateManualSelectionPreview();
-}
-
-void MeshGroupingWidget::mergeSelectedGroups()
-{
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    if (ui->tabGroupingInfo->currentWidget() != ui->tabMaterial
-        && ui->tabGroupingInfo->currentWidget() != ui->tabLayer) return;
-    QTableWidget* table = currentGroupTable();
-    if (!table || !table->selectionModel()) return;
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc) return;
-    const QString field = groupFieldForTab(tab);
-    const int target = m_mergeTargetId->value();
-    QSet<int> sources;
-    for (const QModelIndex& index : table->selectionModel()->selectedRows())
-        if (const auto* item = table->item(index.row(), 0))
-            sources.insert(item->text().toInt());
-    sources.remove(target); // Selecting the target is harmless.
-    for (int source : sources)
-    {
-        if ((field == QStringLiteral("MATYPE") && source < 3) ||
-            (field == QStringLiteral("LAYER") && source <= 0) ||
-            (field != QStringLiteral("MATYPE") && field != QStringLiteral("LAYER") && source <= 0))
-        {
-            QMessageBox::warning(this, QStringLiteral("合并分组"),
-                QStringLiteral("所选组包含求解器保留材料编号或杆单元安装层号，不能直接合并。"));
-            return;
-        }
-    }
-    if (sources.isEmpty())
-    {
-        QMessageBox::information(this, QStringLiteral("合并分组"),
-            QStringLiteral("请在列表中选择一个或多个需要合并的来源组，并填写不同的目标组编号。"));
-        return;
-    }
-    const MshPickMap map = svc->mshPickMapSolid();
-    QVector<MeshIdType> ids;
-    for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
-    {
-        const MeshTagSet& set = it.value();
-        if (set.key.category.compare(field, Qt::CaseInsensitive) != 0
-            || !sources.contains(set.key.id)) continue;
-        if (set.key.dim != map.meshDim)
-        {
-            // Physical boundary tags may share an ID with volume groups.
-            // They are independent and must never be moved as volume cells.
-            if ((field == QStringLiteral("MATYPE") || field == QStringLiteral("LAYER"))
-                && !set.cellIds.isEmpty())
-            {
-                QMessageBox::warning(this, QStringLiteral("合并分组"),
-                    QStringLiteral("所选组包含其他维度单元，请在专用页面处理。"));
-                return;
-            }
-            continue;
-        }
-        ids += set.cellIds;
-    }
-    if (ids.isEmpty())
-    {
-        QMessageBox::warning(this, QStringLiteral("合并分组"),
-            QStringLiteral("所选分组中没有可修改的二维/三维实体单元。"));
-        return;
-    }
-    QStringList sourceNames;
-    for (int id : sources) sourceNames.append(QString::number(id));
-    sourceNames.sort();
-    const QString warning = field == QStringLiteral("LAYER")
-        ? QStringLiteral("施工层合并可能改变开挖/填筑阶段的作用范围，原工况中引用的旧层号不会自动替换。")
-        : field == QStringLiteral("MATYPE")
-            ? QStringLiteral("材料组合并会改变单元材料编号；请确认目标组已配置正确的材料参数，旧材料关联不会自动迁移。")
-            : QStringLiteral("修改原始区域会影响已有业务区域引用，MATYPE/LAYER 保持不变。请检查已设置的开挖或坝体区域。");
-    const QString details = QStringLiteral("将 %1 组 [%2] 的 %3 个单元合并到 %4=%5？\n\n%6\n\n另一套 MATYPE/LAYER 属性保持不变。")
-        .arg(field, sourceNames.join(QStringLiteral(", "))).arg(ids.size())
-        .arg(field).arg(target).arg(warning);
-    if (QMessageBox::question(this, QStringLiteral("确认合并分组"), details,
-         QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
-    QString error;
-    if (!svc->assignSelectedCellsToGroup(ids, field, target,
-                                          m_mergeTargetName->text().trimmed(), &error))
-    {
-        QMessageBox::warning(this, QStringLiteral("合并失败"), error);
-        return;
-    }
-    // Group names are metadata. Once a source id has no remaining members,
-    // remove its old name, otherwise re-using the id later displays stale text.
-    MshPickMap resultMap = svc->mshPickMapSolid();
-    bool namesChanged = false;
-    for (int source : sources)
-    {
-        bool stillExists = false;
-        for (auto it = resultMap.tagSets.constBegin(); it != resultMap.tagSets.constEnd(); ++it)
-            if (it.key().category == field && it.key().id == source && !it.value().cellIds.isEmpty())
-            {
-                stillExists = true;
-                break;
-            }
-        if (!stillExists)
-        {
-            const QString nameKey = QStringLiteral("%1/%2/%3").arg(field).arg(map.meshDim).arg(source);
-            namesChanged = resultMap.groupDisplayNames.remove(nameKey) > 0 || namesChanged;
-        }
-    }
-    if (namesChanged) svc->setMshPickMapSolid(resultMap);
-    clearManualSelection();
-    refreshGroupList();
-    table->clearSelection();
-    for (int row = 0; row < table->rowCount(); ++row)
-    {
-        const auto* item = table->item(row, 0);
-        if (item && item->text().toInt() == target)
-        {
-            table->selectRow(row);
-            break;
-        }
-    }
-}
-
-int MeshGroupingWidget::nextAvailableGroupId(const QString& field) const
-{
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc)
-        return field == QStringLiteral("MATYPE") ? 3 : 1;
-    const MshPickMap map = svc->mshPickMapSolid();
-    QSet<int> used;
-    for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
-    {
-        if (it.key().category.compare(field, Qt::CaseInsensitive) == 0 && !it.value().cellIds.isEmpty())
-            used.insert(it.key().id);
-    }
-    const int minId = (field == QStringLiteral("MATYPE")) ? 3 : 1;
-    const int maxId = (field == QStringLiteral("MATYPE")) ? MAX_SOLVER_MATYPE : 1000000;
-    for (int id = minId; id <= maxId; ++id)
-    {
-        if (!used.contains(id))
-            return id;
-    }
-    return minId;
-}
-
-void MeshGroupingWidget::splitSelectedGroups()
-{
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    if (ui->tabGroupingInfo->currentWidget() != ui->tabMaterial &&
-        ui->tabGroupingInfo->currentWidget() != ui->tabLayer)
-        return;
-
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    vtkUnstructuredGrid* grid = svc ? svc->getVtkUnstructuredGrid().GetPointer() : nullptr;
-    if (!svc || !grid)
-        return;
-
-    const QString field = groupFieldForTab(tab);
-
-    if (m_advancedCellMode)
-    {
-        if (m_manualCellIds.isEmpty())
-        {
-            QMessageBox::information(this, QStringLiteral("拆分分组"),
-                                     QStringLiteral("请先在视图中点选或框选要拆出的网格单元。"));
-            return;
-        }
-        const int newId = nextAvailableGroupId(field);
-        QVector<MeshIdType> ids;
-        ids.reserve(m_manualCellIds.size());
-        for (MeshIdType id : m_manualCellIds)
-            ids.push_back(id);
-        QString error;
-        if (!svc->assignSelectedCellsToGroup(ids, field, newId,
-                                             m_mergeTargetName ? m_mergeTargetName->text().trimmed() : QString(),
-                                             &error))
-        {
-            QMessageBox::warning(this, QStringLiteral("拆分分组失败"), error);
-            return;
-        }
-        if (m_mergeTargetId)
-            m_mergeTargetId->setValue(newId);
-        clearManualSelection();
-        refreshGroupList();
-        QMessageBox::information(this, QStringLiteral("拆分分组"),
-                                 QStringLiteral("已将 %1 个单元拆分为新分组 %2=%3。")
-                                     .arg(ids.size()).arg(field).arg(newId));
-        return;
-    }
-
-    QTableWidget* table = currentGroupTable();
-    if (!table || !table->selectionModel())
-        return;
-    QSet<int> selectedGroups;
-    for (const QModelIndex& index : table->selectionModel()->selectedRows())
-        if (const auto* item = table->item(index.row(), 0))
-            selectedGroups.insert(item->text().toInt());
-    if (selectedGroups.isEmpty())
-    {
-        QMessageBox::information(this, QStringLiteral("拆分分组"),
-                                 QStringLiteral("请先选择要拆分的分组。"));
-        return;
-    }
-
-    const MshPickMap map = svc->mshPickMapSolid();
-    int totalNewGroups = 0;
-    for (int groupId : selectedGroups)
-    {
-        QVector<MeshIdType> groupCells;
-        for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
-        {
-            if (it.key().category.compare(field, Qt::CaseInsensitive) == 0 &&
-                it.key().dim == map.meshDim && it.key().id == groupId)
-            {
-                groupCells += it.value().cellIds;
-            }
-        }
-        if (groupCells.size() < 2)
-            continue;
-
-        QHash<vtkIdType, QVector<int>> pointToLocalCells;
-        for (int i = 0; i < groupCells.size(); ++i)
-        {
-            const vtkIdType cid = static_cast<vtkIdType>(groupCells[i]);
-            if (cid < 0 || cid >= grid->GetNumberOfCells())
-                continue;
-            if (vtkCell* cell = grid->GetCell(cid))
-            {
-                vtkIdList* pids = cell->GetPointIds();
-                for (vtkIdType k = 0; pids && k < pids->GetNumberOfIds(); ++k)
-                    pointToLocalCells[pids->GetId(k)].push_back(i);
-            }
-        }
-
-        QVector<bool> visited(groupCells.size(), false);
-        QVector<QVector<MeshIdType>> components;
-        QVector<int> queue;
-        for (int start = 0; start < groupCells.size(); ++start)
-        {
-            if (visited[start])
-                continue;
-            visited[start] = true;
-            queue.clear();
-            queue.push_back(start);
-            QVector<MeshIdType> comp;
-            for (int head = 0; head < queue.size(); ++head)
-            {
-                const int u = queue[head];
-                const vtkIdType cid = static_cast<vtkIdType>(groupCells[u]);
-                comp.push_back(groupCells[u]);
-                if (vtkCell* cell = (cid >= 0 && cid < grid->GetNumberOfCells()) ? grid->GetCell(cid) : nullptr)
-                {
-                    vtkIdList* pids = cell->GetPointIds();
-                    for (vtkIdType k = 0; pids && k < pids->GetNumberOfIds(); ++k)
-                    {
-                        for (int v : pointToLocalCells.value(pids->GetId(k)))
-                        {
-                            if (!visited[v])
-                            {
-                                visited[v] = true;
-                                queue.push_back(v);
-                            }
-                        }
-                    }
-                }
-            }
-            components.push_back(comp);
-        }
-
-        if (components.size() <= 1)
-            continue;
-
-        std::sort(components.begin(), components.end(),
-                  [](const QVector<MeshIdType>& a, const QVector<MeshIdType>& b) {
-                      return a.size() > b.size();
-                  });
-
-        for (int ci = 1; ci < components.size(); ++ci)
-        {
-            const int newId = nextAvailableGroupId(field);
-            QString err;
-            if (svc->assignSelectedCellsToGroup(components[ci], field, newId, QString(), &err))
-                ++totalNewGroups;
-        }
-    }
-
-    if (totalNewGroups == 0)
-    {
-        QMessageBox::information(
-            this, QStringLiteral("拆分分组"),
-            QStringLiteral("所选分组内部均为单一连通块，无可自动拆分的独立区域。\n"
-                           "如需拆分连通体的一部分，请将“选择范围”切换为“局部单元选择”，框选单元后点击“拆分为新组”。"));
-        return;
-    }
-
-    clearManualSelection();
-    refreshGroupList();
-    table->clearSelection();
-    QMessageBox::information(this, QStringLiteral("拆分分组"),
-                             QStringLiteral("已按连通块自动拆分出 %1 个新分组。").arg(totalNewGroups));
-}
-
-void MeshGroupingWidget::onViewContextMenu(const QString& domain, const QString& uuid,
-                                           int, const QPoint& globalPos)
-{
-    if (domain != kPickDomain || uuid != kPickUuid)
-        return;
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    const bool groupTab = ui->tabGroupingInfo->currentWidget() == ui->tabMaterial ||
-                          ui->tabGroupingInfo->currentWidget() == ui->tabLayer;
-    if (!groupTab && !isSelectionTab())
-        return;
-
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc)
-        return;
-
-    QTableWidget* table = currentGroupTable();
-    const QString field = groupFieldForTab(tab);
-
-    QSet<int> selectedGroups;
-    if (!m_advancedCellMode && table && table->selectionModel())
-    {
-        for (const QModelIndex& idx : table->selectionModel()->selectedRows())
-            if (const auto* item = table->item(idx.row(), 0))
-                selectedGroups.insert(item->text().toInt());
-    }
-
-    QMenu menu(this);
-    if (groupTab)
-    {
-        if (!m_advancedCellMode && !selectedGroups.isEmpty())
-        {
-            const int target = m_mergeTargetId ? m_mergeTargetId->value() : nextAvailableGroupId(field);
-            menu.addAction(QStringLiteral("合并所选 %1 组到 %2=%3")
-                               .arg(selectedGroups.size()).arg(field).arg(target),
-                           this, &MeshGroupingWidget::mergeSelectedGroups);
-
-            if (table && table->rowCount() > 1)
-            {
-                QMenu* mergeToExisting = menu.addMenu(QStringLiteral("合并所选组到已有组"));
-                for (int r = 0; r < table->rowCount(); ++r)
-                {
-                    const auto* idItem = table->item(r, 0);
-                    const auto* nameItem = table->item(r, 1);
-                    if (!idItem) continue;
-                    const int gid = idItem->text().toInt();
-                    if (field == QStringLiteral("MATYPE") && gid < 3) continue;
-                    const QString label = nameItem ? QStringLiteral("%1 (%2)").arg(gid).arg(nameItem->text())
-                                                   : QString::number(gid);
-                    mergeToExisting->addAction(label, this, [this, gid]()
-                    {
-                        if (m_mergeTargetId)
-                            m_mergeTargetId->setValue(gid);
-                        mergeSelectedGroups();
-                    });
-                }
-            }
-
-            menu.addAction(QStringLiteral("按连通块拆分所选分组"),
-                           this, &MeshGroupingWidget::splitSelectedGroups);
-
-            if (field == QStringLiteral("MATYPE"))
-            {
-                if (auto* matSvc = ServiceRegistry::instance().getService<MaterialManagerService>())
-                {
-                    const auto entries = matSvc->assignableMaterialEntries();
-                    if (!entries.isEmpty())
-                    {
-                        QMenu* matMenu = menu.addMenu(
-                            QStringLiteral("批量赋予材料（%1 组）").arg(selectedGroups.size()));
-                        for (const auto& pair : entries)
-                        {
-                            matMenu->addAction(pair.second, this,
-                                               [this, matSvc, entryId = pair.first, selectedGroups]()
-                                               {
-                                                   QString msg;
-                                                   if (matSvc->assignMatypesToMaterial(entryId, selectedGroups, &msg))
-                                                       QMessageBox::information(this, QStringLiteral("批量赋予材料"), msg);
-                                                   else if (!msg.isEmpty())
-                                                       QMessageBox::warning(this, QStringLiteral("批量赋予材料"), msg);
-                                               });
-                        }
-                    }
-                }
-            }
-            menu.addSeparator();
-        }
-        else if (m_advancedCellMode && !m_manualCellIds.isEmpty())
-        {
-            const int newId = nextAvailableGroupId(field);
-            menu.addAction(QStringLiteral("将所选 %1 个单元拆分为新组 (%2=%3)")
-                               .arg(m_manualCellIds.size()).arg(field).arg(newId),
-                           this, &MeshGroupingWidget::splitSelectedGroups);
-            if (m_mergeTargetId)
-            {
-                menu.addAction(QStringLiteral("将所选单元移入目标组 (%1=%2)")
-                                   .arg(field).arg(m_mergeTargetId->value()),
-                               this, &MeshGroupingWidget::applyManualGrouping);
-            }
-            menu.addSeparator();
-        }
-
-        menu.addAction(m_advancedCellMode
-                           ? QStringLiteral("切换为：整组选择模式")
-                           : QStringLiteral("切换为：局部单元选择模式"),
-                       this, [this]()
-                       {
-                           if (m_selectMode)
-                               m_selectMode->setCurrentIndex(m_advancedCellMode ? 0 : 1);
-                       });
-    }
-
-    menu.addAction(QStringLiteral("清空选择"), this, [this]()
-    {
-        if (!m_advancedCellMode)
-        {
-            if (QTableWidget* tbl = currentGroupTable())
-                tbl->clearSelection();
-        }
-        clearManualSelection();
-    });
-
-    menu.exec(globalPos);
-}
-
-QTableWidget* MeshGroupingWidget::currentGroupTable() const
-{
-    if (ui->tabGroupingInfo->currentWidget() == ui->tabMaterial) return ui->tblMatypeGroups;
-    if (ui->tabGroupingInfo->currentWidget() == ui->tabLayer) return ui->tblLayerGroups;
-    if (isSelectionTab()) return m_selectionSetsTable;
-    return nullptr;
-}
-
-int MeshGroupingWidget::selectedGroupId() const
-{
-    QTableWidget* table = currentGroupTable();
-    if (!table || table->currentRow() < 0)
-        return 0;
-    const auto* item = table->item(table->currentRow(), 0);
-    return item ? item->text().toInt() : 0;
-}
-
-void MeshGroupingWidget::updateManualCount()
-{
-    if (m_manualStatus)
-        m_manualStatus->setText(QStringLiteral("当前选择：%1 个单元%2")
-            .arg(m_manualCellIds.size())
-            .arg(m_manualCellIds.size() > kMaxPreviewCells
-                     ? QStringLiteral("（仅高亮预览前 %1 个）").arg(kMaxPreviewCells)
-                     : QString()));
-    updateGroupActionState();
-}
-
-void MeshGroupingWidget::onPickedFacesChanged()
-{
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    vtkUnstructuredGrid* full = svc ? svc->getVtkUnstructuredGrid() : nullptr;
-    if (!full) return;
-    const auto keys = PickManager::instance().getIdList(kPickDomain, kPickUuid, PickMode::Face);
-    int meshDim = 0;
-    for (vtkIdType cid = 0; cid < full->GetNumberOfCells(); ++cid)
-        if (vtkCell* cell = full->GetCell(cid)) meshDim = qMax(meshDim, cell->GetCellDimension());
-    QSet<qint64> now;
-    for (vtkIdType k : keys) now.insert(static_cast<qint64>(k));
-
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    if (ui->tabGroupingInfo->currentWidget() == ui->tabBoundary) return;
-    if (!m_advancedCellMode &&
-        (ui->tabGroupingInfo->currentWidget() == ui->tabMaterial
-         || ui->tabGroupingInfo->currentWidget() == ui->tabLayer))
-    {
-        const QString field = groupFieldForTab(tab);
-        const MshPickMap map = svc->mshPickMapSolid();
-        QTableWidget* table = ui->tabGroupingInfo->currentWidget() == ui->tabMaterial
-            ? ui->tblMatypeGroups : ui->tblLayerGroups;
-        QSet<int> hitGroups;
-        for (vtkIdType key : keys)
-        {
-            if (m_lastFaceKeys.contains(static_cast<qint64>(key))) continue;
-            const vtkIdType cid = key >> 4;
-            if (cid < 0 || cid >= full->GetNumberOfCells()) continue;
-            vtkCell* cell = full->GetCell(cid);
-            if (!cell || cell->GetCellDimension() != meshDim || meshDim < 2) continue;
-            int groupId = 0;
-            for (const MeshTagKey& tagKey : map.cellIdToDomainTags.value(cid))
-                if (tagKey.dim == meshDim && tagKey.category.compare(field, Qt::CaseInsensitive) == 0)
-                { groupId = tagKey.id; break; }
-            if (groupId != 0)
-                hitGroups.insert(groupId);
-        }
-        if (!hitGroups.isEmpty() && table && table->selectionModel())
-        {
-            const Qt::KeyboardModifiers mods = QGuiApplication::keyboardModifiers();
-            const bool multiMod = mods.testFlag(Qt::ControlModifier) || mods.testFlag(Qt::ShiftModifier);
-            const bool boxMultiple = hitGroups.size() > 1;
-            if (!multiMod && !boxMultiple)
-                table->clearSelection();
-
-            for (int row = 0; row < table->rowCount(); ++row)
-            {
-                const auto* item = table->item(row, 0);
-                if (!item) continue;
-                const int rowGroupId = item->text().toInt();
-                if (!hitGroups.contains(rowGroupId)) continue;
-                const QModelIndex rowIdx = table->model()->index(row, 0);
-                if (mods.testFlag(Qt::ControlModifier) && !boxMultiple &&
-                    table->selectionModel()->isRowSelected(row, QModelIndex()))
-                {
-                    table->selectionModel()->select(
-                        rowIdx, QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
-                }
-                else
-                {
-                    table->selectionModel()->select(
-                        rowIdx, QItemSelectionModel::Select | QItemSelectionModel::Rows);
-                }
-            }
-            m_ignoreFaceSignal = true;
-            PickManager::instance().clearSelection(kPickDomain, kPickUuid, PickMode::Face);
-            m_ignoreFaceSignal = false;
-            m_lastFaceKeys.clear();
-            return;
-        }
-        m_lastFaceKeys = now;
-        return;
-    }
-    // Face IDs are packed as (full-grid cell id << 4) | face local id.
-    // Compare with the PREVIOUS face selection instead of rebuilding the
-    // selected cell set, so a group selection can be edited with more clicks.
-    const QSet<qint64> additions = now - m_lastFaceKeys;
-    const QSet<qint64> removals = m_lastFaceKeys - now;
-    for (qint64 key : additions)
-    {
-        const vtkIdType cid = static_cast<vtkIdType>(key >> 4);
-        vtkCell* c = cid >= 0 && cid < full->GetNumberOfCells() ? full->GetCell(cid) : nullptr;
-        if (c && c->GetCellDimension() == meshDim && meshDim >= 2)
-            m_manualCellIds.insert(cid);
-    }
-    for (qint64 key : removals)
-    {
-        const vtkIdType cid = static_cast<vtkIdType>(key >> 4);
-        m_manualCellIds.remove(cid);
-    }
-    m_lastFaceKeys = now;
-    updateManualSelectionPreview();
-}
-
-void MeshGroupingWidget::clearManualSelection()
-{
-    m_manualCellIds.clear();
-    m_lastFaceKeys.clear();
-    m_ignoreFaceSignal = true;
-    PickManager::instance().clearSelection(kPickDomain, kPickUuid, PickMode::Face);
-    m_ignoreFaceSignal = false;
-    updateManualSelectionPreview();
-}
-
-void MeshGroupingWidget::applyManualGrouping()
-{
-    const int tab = ui->tabGroupingInfo->currentIndex();
-    if ((ui->tabGroupingInfo->currentWidget() != ui->tabMaterial
-        && ui->tabGroupingInfo->currentWidget() != ui->tabLayer) || !m_advancedCellMode)
-        return;
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc || m_manualCellIds.isEmpty())
-    {
-        QMessageBox::information(this, QStringLiteral("网格分组"), QStringLiteral("请先选择网格单元。"));
-        return;
-    }
-    QVector<MeshIdType> ids;
-    ids.reserve(m_manualCellIds.size());
-    for (MeshIdType id : m_manualCellIds) ids.push_back(id);
-    const QString field = groupFieldForTab(tab);
-    const int target = m_mergeTargetId->value();
-    const QString consequence = field == QStringLiteral("MATYPE")
-        ? QStringLiteral("这会修改所选单元的材料编号，请核对相应材料参数关联。")
-        : field == QStringLiteral("LAYER")
-            ? QStringLiteral("这会修改所选单元的施工层号，请核对已有开挖/填筑工况。")
-            : QStringLiteral("这会修改原始网格区域分组，不会更改 MATYPE/LAYER；请核对已配置的区域引用。");
-    if (QMessageBox::question(this, QStringLiteral("确认调整分组"),
-          QStringLiteral("将 %1 个单元设为 %2=%3？\n\n%4\n另一套 MATYPE/LAYER 属性保持不变。")
-              .arg(ids.size()).arg(field).arg(target).arg(consequence),
-          QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-        return;
-    QString error;
-    if (!svc->assignSelectedCellsToGroup(ids, field, target,
-                                          m_mergeTargetName->text().trimmed(), &error))
-    {
-        QMessageBox::warning(this, QStringLiteral("重新分组失败"), error);
-        return;
-    }
-    clearManualSelection();
-    refreshGroupList();
-}
-
-void MeshGroupingWidget::refreshSelectionSets()
-{
-    if (!m_selectionSetsTable) return;
-    m_selectionSetsTable->setRowCount(0);
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc) return;
-    const MshPickMap map = svc->mshPickMapSolid();
-    QList<MeshTagSet> sets;
-    for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
-        if (it.key().category == QStringLiteral("Selection") && it.key().dim >= 2)
-            sets.push_back(it.value());
-    std::sort(sets.begin(), sets.end(), [](const MeshTagSet& a, const MeshTagSet& b) {
-        return a.key.id < b.key.id;
-    });
-    m_selectionSetsTable->setRowCount(sets.size());
-    for (int i=0; i<sets.size(); ++i)
-    {
-        m_selectionSetsTable->setItem(i,0,new QTableWidgetItem(QString::number(sets[i].key.id)));
-        m_selectionSetsTable->setItem(i,1,new QTableWidgetItem(sets[i].name));
-        m_selectionSetsTable->setItem(i,2,new QTableWidgetItem(QString::number(sets[i].cellIds.size())));
-    }
-}
-
-void MeshGroupingWidget::writeSelectionSet(const QString& action)
-{
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    vtkUnstructuredGrid* grid = svc ? svc->getVtkUnstructuredGrid() : nullptr;
-    if (!svc || !grid || m_manualCellIds.isEmpty())
-    {
-        QMessageBox::information(this, QStringLiteral("选择集"), QStringLiteral("请先选择网格单元。"));
-        return;
-    }
-    MshPickMap map = svc->mshPickMapSolid();
-    int dim = qMax(2, map.meshDim);
-    int id = selectedGroupId();
-    if (action == "create")
-    {
-        id = 1;
-        while (map.tagSets.contains({QStringLiteral("Selection"), dim, id})) ++id;
-    }
-    if (id <= 0) return;
-    MeshTagKey key{QStringLiteral("Selection"), dim, id};
-    if (action != "create" && !map.tagSets.contains(key))
-    {
-        QMessageBox::warning(this, QStringLiteral("选择集"), QStringLiteral("请先选择已有选择集。"));
-        return;
-    }
-    MeshTagSet set = map.tagSets.value(key);
-    if (action == "create")
-    {
-        set.key = key;
-        set.source = QStringLiteral("Manual");
-        set.name = m_mergeTargetName ? m_mergeTargetName->text().trimmed() : QString();
-        if (set.name.isEmpty()) set.name = QStringLiteral("选择集%1").arg(id);
-    }
-    QSet<MeshIdType> members;
-    for (MeshIdType cid : set.cellIds) members.insert(cid);
-    for (MeshIdType cid : m_manualCellIds)
-    {
-        if (cid < 0 || cid >= grid->GetNumberOfCells()) continue;
-        vtkCell* cell = grid->GetCell(static_cast<vtkIdType>(cid));
-        if (!cell || cell->GetCellDimension() != dim) continue;
-        if (action == "remove") members.remove(cid);
-        else members.insert(cid);
-    }
-    set.cellIds.clear();
-    set.cellIds.reserve(members.size());
-    for (MeshIdType cid : members) set.cellIds.push_back(cid);
-    std::sort(set.cellIds.begin(), set.cellIds.end());
-    map.tagSets.insert(key, set);
-    svc->setMshPickMapSolid(map);
-    refreshSelectionSets();
-}
-
-void MeshGroupingWidget::deleteSelectionSet()
-{
-    if (!isSelectionTab() || selectedGroupId() <= 0) return;
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!svc) return;
-    MshPickMap map = svc->mshPickMapSolid();
-    map.tagSets.remove({QStringLiteral("Selection"), qMax(2,map.meshDim), selectedGroupId()});
-    svc->setMshPickMapSolid(map);
-    refreshSelectionSets();
-}
-
-void MeshGroupingWidget::updateManualSelectionPreview()
-{
-    updateManualCount();
-    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
-    if (!visual) return;
-    visual->removeProp(kManualPreviewPropId, false);
-    m_manualPreviewActor = nullptr;
-    auto* svc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    vtkUnstructuredGrid* grid = svc ? svc->getVtkUnstructuredGrid() : nullptr;
-    if (!grid || m_manualCellIds.isEmpty()) { visual->render(); return; }
-    vtkNew<vtkIdList> ids;
-    int shown = 0;
-    for (MeshIdType cid : m_manualCellIds)
-    {
-        if (cid >= 0 && cid < grid->GetNumberOfCells()) ids->InsertNextId(cid);
-        if (++shown >= kMaxPreviewCells) break;
-    }
-    if (ids->GetNumberOfIds() == 0) { visual->render(); return; }
-    vtkNew<vtkExtractCells> extract;
-    extract->SetInputData(grid);
-    extract->SetCellList(ids);
-    vtkNew<vtkDataSetSurfaceFilter> surface;
-    surface->SetInputConnection(extract->GetOutputPort());
-    vtkNew<vtkPolyDataMapper> mapper;
-    mapper->SetInputConnection(surface->GetOutputPort());
-    mapper->ScalarVisibilityOff();
-    // This actor overlaps the original mesh surface. Draw it slightly closer
-    // instead of producing z-fighting and a second dense orange wireframe.
-    vtkMapper::SetResolveCoincidentTopologyToPolygonOffset();
-    mapper->SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0);
-    auto actor = vtkSmartPointer<vtkActor>::New();
-    actor->SetMapper(mapper);
-    actor->PickableOff(); // Preview should not intercept further mesh picking.
-    actor->GetProperty()->SetColor(1.0,0.56,0.13);
-    actor->GetProperty()->SetOpacity(0.26);
-    actor->GetProperty()->EdgeVisibilityOff();
-    actor->GetProperty()->SetLighting(false);
-    visual->addProp(kManualPreviewPropId, actor, "网格", "选择预览", false, false);
-    m_manualPreviewActor = actor;
-    visual->render();
 }
 
 void MeshGroupingWidget::updateRangePreview(bool forceOn)
 {
-    if (!forceOn && !ui->chkShowRangeBox->isChecked())
+    if (!m_chkShowRangeBox || (!forceOn && !m_chkShowRangeBox->isChecked()))
     {
         clearRangePreview(false);
         return;
     }
-
     auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
     if (!visual)
         return;
 
-    double xmin = ui->dsXMin->value(), xmax = ui->dsXMax->value();
-    double ymin = ui->dsYMin->value(), ymax = ui->dsYMax->value();
-    double zmin = ui->dsZMin->value(), zmax = ui->dsZMax->value();
-
-    if (xmin > xmax)
-        std::swap(xmin, xmax);
-    if (ymin > ymax)
-        std::swap(ymin, ymax);
-    if (zmin > zmax)
-        std::swap(zmin, zmax);
+    double xmin = m_dsXMin->value(), xmax = m_dsXMax->value();
+    double ymin = m_dsYMin->value(), ymax = m_dsYMax->value();
+    double zmin = m_dsZMin->value(), zmax = m_dsZMax->value();
+    if (xmin > xmax) std::swap(xmin, xmax);
+    if (ymin > ymax) std::swap(ymin, ymax);
+    if (zmin > zmax) std::swap(zmin, zmax);
 
     vtkNew<vtkCubeSource> cube;
     cube->SetBounds(xmin, xmax, ymin, ymax, zmin, zmax);
-
     vtkNew<vtkOutlineFilter> outline;
     outline->SetInputConnection(cube->GetOutputPort());
-
     vtkNew<vtkPolyDataMapper> mapper;
     mapper->SetInputConnection(outline->GetOutputPort());
 
     auto actor = vtkSmartPointer<vtkActor>::New();
     actor->SetMapper(mapper);
+    actor->PickableOff();
     actor->GetProperty()->SetColor(1.0, 0.2, 0.2);
     actor->GetProperty()->SetLineWidth(2.0);
     actor->GetProperty()->LightingOff();
 
-    if (std::abs(xmax - xmin) < 1e-12 || std::abs(ymax - ymin) < 1e-12 ||
-        std::abs(zmax - zmin) < 1e-12)
-    {
-        auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-        vtkSmartPointer<vtkUnstructuredGrid> grid =
-            meshService ? meshService->getVtkUnstructuredGridSolid() : nullptr;
-        if ((!grid || grid->GetNumberOfPoints() <= 0) && meshService)
-        {
-            grid = meshService->getVtkUnstructuredGrid();
-        }
-        if (grid && grid->GetNumberOfPoints() > 0)
-        {
-            double gb[6] = {0, 0, 0, 0, 0, 0};
-            grid->GetBounds(gb);
-            const double eps = std::max({std::abs(gb[1] - gb[0]), std::abs(gb[3] - gb[2]),
-                                         std::abs(gb[5] - gb[4]), 1.0}) *
-                               1e-4;
-            if (std::abs(xmax - xmin) < 1e-12)
-            {
-                xmin -= eps;
-                xmax += eps;
-            }
-            if (std::abs(ymax - ymin) < 1e-12)
-            {
-                ymin -= eps;
-                ymax += eps;
-            }
-            if (std::abs(zmax - zmin) < 1e-12)
-            {
-                zmin -= eps;
-                zmax += eps;
-            }
-            cube->SetBounds(xmin, xmax, ymin, ymax, zmin, zmax);
-        }
-    }
-
     visual->removeProp(kRangePreviewPropId, false);
-    visual->addProp(kRangePreviewPropId, actor, "网格", "分组范围框", false, true);
+    visual->addProp(kRangePreviewPropId, actor, QStringLiteral("网格"),
+                    QStringLiteral("分组范围框"), false, true);
     m_rangePreviewActor = actor;
 }
 

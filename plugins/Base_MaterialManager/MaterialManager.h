@@ -9,9 +9,17 @@
 #include <QMap>
 #include <QSet>
 #include <QSqlDatabase>
+#include <QStringList>
 
 #include "MaterialLibraryData.h"
 #include "MaterialManagerWidget.h"
+
+struct MaterialGroupCoverageInfo
+{
+    int totalCells = 0;
+    int effectiveCells = 0;
+    QStringList overriddenByNames;
+};
 
 class MaterialManagerWidget;
 class MaterialEntryWidget;
@@ -43,6 +51,22 @@ class MaterialManager : public QObject, public MaterialManagerService
     QVector<QPair<QString, QString>> assignableMaterialEntries() const override;
     bool assignMatypesToMaterial(const QString& entryId, const QSet<int>& matypes,
                                  QString* message = nullptr) override;
+    bool assignGroupToMaterial(const QString& entryId, const DomainKey& groupKey,
+                               QString* message = nullptr) override;
+    QString assignedMaterialLabelForGroup(const DomainKey& groupKey) const override;
+    bool compileMaterialGroupsToMesh(QString* conflictSummary = nullptr);
+    bool promoteGroupPriority(const QString& entryId, const DomainKey& groupKey,
+                              QString* message = nullptr);
+    MaterialGroupCoverageInfo groupCoverageForEntry(const QString& entryId,
+                                                    const DomainKey& groupKey) const;
+    QString formatGroupCoverageSuffix(const QString& entryId, const DomainKey& groupKey) const;
+    bool removeGroupFromEntry(const QString& entryId, const DomainKey& groupKey);
+    void setSelectedGroupForEntry(const QString& entryId, const DomainKey& key);
+    void setPreviewGroupForEntry(const QString& entryId, const DomainKey& key);
+    void setPreDeleteGroupForEntry(const QString& entryId, const DomainKey& key);
+    DomainKey selectedGroupForEntry(const QString& entryId) const;
+    DomainKey previewGroupForEntry(const QString& entryId) const;
+    DomainKey preDeleteGroupForEntry(const QString& entryId) const;
     bool generateIMATFile(const QMap<int, int>& damDynamicSourceMappings = {}) override;
     bool hasConfiguredMaterials() const override;
 
@@ -124,6 +148,7 @@ class MaterialManager : public QObject, public MaterialManagerService
     // 原 highlightMatypes 扩展为 3 态输入（Selected / Preview / PreDelete）
     void highlightMatypes(const QString& entryId, const QSet<int>& matypes, int selectedMatype,
                           int previewMatype, int preDeleteMatype);
+    void refreshAllGroupEntryWidgets();
 
   private:
     MaterialManagerWidget* m_materialManagerWidget;
@@ -149,6 +174,12 @@ class MaterialManager : public QObject, public MaterialManagerService
     QHash<QString, int> m_previewMatypes;
     QHash<QString, int> m_preDeleteMatypes;
     QHash<int, QString> m_matypeOwnerById;
+    QHash<QString, DomainKey> m_selectedGroups;
+    QHash<QString, DomainKey> m_previewGroups;
+    QHash<QString, DomainKey> m_preDeleteGroups;
+    bool m_compilingMaterialGroups = false;
+    qint64 m_nextGroupOrder = 0;
+    QHash<QString, QHash<DomainKey, MaterialGroupCoverageInfo>> m_groupCoverageCache;
 
     // services
     ProjectManagerService* m_projectManagerService = nullptr;

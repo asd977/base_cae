@@ -761,7 +761,8 @@ bool replaceDirectoryTree(const QString& sourcePath, const QString& targetPath)
 
 bool patchIiinElementLayers(const QString& filePath,
                             const QHash<int, int>& layerByElementId,
-                            int forcedObjectType = 0)
+                            int forcedObjectType = 0,
+                            const QHash<int, int>& materialByElementId = {})
 {
     if (layerByElementId.isEmpty())
         return false;
@@ -828,23 +829,27 @@ bool patchIiinElementLayers(const QString& filePath,
         if (layerIt == layerByElementId.constEnd())
             continue;
 
-        const QRegularExpressionMatch& layerMatch = matches.at(layerTokenIndex);
-        QString replacement = QString::number(layerIt.value());
-        if (layerMatch.capturedLength() > replacement.size())
-        {
-            replacement = replacement.rightJustified(
-                layerMatch.capturedLength(), QLatin1Char(' '));
-        }
-        line.replace(layerMatch.capturedStart(), layerMatch.capturedLength(), replacement);
+        auto replaceValue = [&](int index, int value) {
+            const auto& match = matches.at(index);
+            if (match.captured().toInt() == value)
+                return;
+            const QString replacement = QString::number(value).rightJustified(
+                match.capturedLength(), QLatin1Char(' '));
+            line.replace(match.capturedStart(), match.capturedLength(), replacement);
+        };
+        replaceValue(layerTokenIndex, layerIt.value());
+        if (const auto material = materialByElementId.constFind(elementId);
+            material != materialByElementId.constEnd())
+            replaceValue(layerTokenIndex - 1, material.value());
         ++changed;
     }
 
-    if (changed != layerByElementId.size() ||
-        !file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+    if (changed != layerByElementId.size())
         return false;
-
-    file.write(lines.join(QStringLiteral("\n")).toLocal8Bit());
-    return true;
+    QSaveFile output(filePath);
+    const QByteArray bytes = lines.join(QLatin1Char('\n')).toLocal8Bit();
+    return output.open(QIODevice::WriteOnly | QIODevice::Text) &&
+           output.write(bytes) == bytes.size() && output.commit();
 }
 
 struct DamLayerSummary
@@ -1219,6 +1224,151 @@ bool validateSolverMaterials(const QString& iiinPath, const QString& imatPath,
     if (errorMessage)
         *errorMessage = issues.join(QLatin1Char('\n')).trimmed();
     return false;
+}
+
+QString caveExcavationMaterialError(const QDir& inputDir, vtkUnstructuredGrid* grid,
+                                    const QVector<QVector<int>>& elementsByLevel,
+                                    const QHash<int, vtkIdType>& cellsByElement,
+                                    bool reinforced)
+{
+    QVector<QVector<double>> materials;
+    QString error;
+    if (!readImatValues(inputDir.filePath(QStringLiteral("IMAT.DAT")), &materials, &error))
+        return error;
+
+    auto* materialIds = grid->GetCellData()->GetArray("MATYPE");
+    for (int level = 0; level < elementsByLevel.size(); ++level)
+    {
+        QSet<int> conflicts;
+        for (int elementId : elementsByLevel.at(level))
+        {
+            const vtkIdType cellId = cellsByElement.value(elementId);
+            const int material = materialIds ? int(materialIds->GetTuple1(cellId)) : 2;
+            const int rockClass = material > 0 && material <= materials.size()
+                ? int(materials.at(material - 1).value(99)) : 0;
+            // Staged support removes cells by both layer and excavation material.
+            // Ordinary excavation accepts ordinary rock, but handles reborn rock separately.
+            if (material == 1 || rockClass == 1 || (reinforced && rockClass != -1))
+                conflicts.insert(material);
+        }
+        if (!conflicts.isEmpty())
+        {
+            auto sorted = conflicts.values();
+            std::sort(sorted.begin(), sorted.end());
+            QStringList ids;
+            for (int material : sorted)
+                ids << QString::number(material);
+            return QStringLiteral("第 %1 级开挖的材料分区 %2 与开挖设置冲突。"
+                                  "请在材料设置中将待开挖单元设为开挖岩类，"
+                                  "或重新选择该级的开挖区域。")
+                .arg(level + 1).arg(ids.join(QStringLiteral("、")));
+        }
+    }
+    return {};
+}
+
+QString caveBoltSupportError(const QDir& inputDir, vtkUnstructuredGrid* grid,
+                             const QVector<vtkIdType>& exportedCells,
+                             const QHash<vtkIdType, int>& removalLevelByCell,
+                             int levelCount)
+{
+    const QString invalidMapping = QStringLiteral("无法读取本次计算的锚杆与围岩连接。请检查锚杆布置后重试。");
+    QFile file(inputDir.filePath(QStringLiteral("INOUSE.DAT")));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return invalidMapping;
+    QTextStream in(&file);
+    static const QRegularExpression whitespace(QStringLiteral("\\s+"));
+    const auto readFields = [&]() { return in.readLine().split(whitespace, Qt::SkipEmptyParts); };
+    // The three lists preceding NEBAR store unused nodes, unused elements and embedded nodes.
+    for (int section = 0; section < 3; ++section)
+    {
+        bool ok = false;
+        const int count = readFields().value(0).toInt(&ok);
+        if (!ok || count < 0)
+            return invalidMapping;
+        for (int row = 0; row < count; ++row)
+        {
+            if (in.readLine().isNull())
+                return invalidMapping;
+        }
+    }
+
+    bool ok = false;
+    const int count = readFields().value(0).toInt(&ok);
+    if (!ok || count < 0)
+        return invalidMapping;
+    struct Bolt
+    {
+        vtkIdType cellId;
+        int installLevel;
+        std::array<vtkIdType, 2> endpoints;
+        std::array<vtkIdType, 2> embeddedHosts;
+    };
+    QVector<Bolt> bolts;
+    QHash<vtkIdType, int> endpointLoss;
+    auto* layers = grid->GetCellData()->GetArray("LAYER");
+    auto* materialIds = grid->GetCellData()->GetArray("MATYPE");
+    auto* elementIds = grid->GetCellData()->GetArray("elem_id");
+    const int survives = levelCount + 1;
+    const auto lossLevel = [&](vtkIdType cellId) {
+        if (cellId < 0 || (materialIds && int(materialIds->GetTuple1(cellId)) == 1))
+            return 0;
+        return removalLevelByCell.value(cellId, survives);
+    };
+    for (int row = 0; row < count; ++row)
+    {
+        const auto fields = readFields();
+        const int number = fields.value(0).toInt();
+        const vtkIdType cellId = exportedCells.value(number - 1, -1);
+        auto* cell = cellId >= 0 ? grid->GetCell(cellId) : nullptr;
+        if (fields.size() < 4 || !cell || cell->GetNumberOfPoints() < 2)
+            return invalidMapping;
+        const int install = layers ? qMax(1, -int(layers->GetTuple1(cellId))) : 1;
+        if (install > levelCount || lossLevel(cellId) == 0)
+            continue;
+        const std::array<vtkIdType, 2> points{cell->GetPointId(0), cell->GetPointId(1)};
+        const std::array<vtkIdType, 2> hosts{
+            exportedCells.value(fields.at(1).toInt() - 1, -1),
+            exportedCells.value(fields.at(2).toInt() - 1, -1)};
+        bolts.push_back({cellId, install, points, hosts});
+        for (vtkIdType pointId : points)
+            endpointLoss.insert(pointId, 0);
+    }
+    if (bolts.isEmpty())
+        return {};
+
+    // Shared rod nodes can use any adjacent solid. An embedded endpoint uses
+    // the host already assigned in INOUSE, so no second spatial search is needed.
+    for (vtkIdType cellId : exportedCells)
+    {
+        auto* cell = grid->GetCell(cellId);
+        if (!cell || cell->GetCellDimension() == 1)
+            continue;
+        const int loss = lossLevel(cellId);
+        for (vtkIdType i = 0; i < cell->GetNumberOfPoints(); ++i)
+        {
+            const auto it = endpointLoss.find(cell->GetPointId(i));
+            if (it != endpointLoss.end())
+                it.value() = qMax(it.value(), loss);
+        }
+    }
+    for (const Bolt& bolt : std::as_const(bolts))
+    {
+        for (int end = 0; end < 2; ++end)
+        {
+            int loss = endpointLoss.value(bolt.endpoints[end]);
+            if (loss == 0)
+                loss = lossLevel(bolt.embeddedHosts[end]);
+            if (loss > levelCount)
+                continue;
+            const int elementId = elementIds ? int(elementIds->GetTuple1(bolt.cellId))
+                                             : int(bolt.cellId + 1);
+            return QStringLiteral("第 %1 级计算时，锚杆单元 %2 的第 %3 个端点没有与保留的围岩连接。"
+                                  "请检查锚杆端点与开挖范围。")
+                .arg(qMax(loss, bolt.installLevel)).arg(elementId).arg(end + 1);
+        }
+    }
+    return {};
 }
 
 QString workspaceKey(const QString& uuid)
@@ -2084,7 +2234,13 @@ bool Solver::loadProject()
             if (auto* bodyPage = dynamic_cast<CaveExcavationBodyPage*>(page))
             {
                 connect(bodyPage, &CaveExcavationBodyPage::excavationLayerChanged, this,
-                        [this, analysisNode](int) { syncChildNodeNames(analysisNode); });
+                        [this, analysisNode](int)
+                        {
+                            syncChildNodeNames(analysisNode);
+                            syncCavernExcavationCoverageHints(analysisNode);
+                        });
+                connect(bodyPage, &CaveExcavationBodyPage::selectionChanged, this,
+                        [this, analysisNode]() { syncCavernExcavationCoverageHints(analysisNode); });
             }
 
             if (type == "GeoStressRegressionAnalysis" || type == "CaveSupportComputation"
@@ -2169,8 +2325,15 @@ bool Solver::loadProject()
                     if (auto* bodyPage = dynamic_cast<CaveExcavationBodyPage*>(gcPage))
                     {
                         connect(bodyPage, &CaveExcavationBodyPage::excavationLayerChanged,
-                                this, [this, node](int) { syncChildNodeNames(node); });
+                                this, [this, node](int)
+                                {
+                                    syncChildNodeNames(node);
+                                    syncCavernExcavationCoverageHints(node);
+                                });
+                        connect(bodyPage, &CaveExcavationBodyPage::selectionChanged, this,
+                                [this, node]() { syncCavernExcavationCoverageHints(node); });
                     }
+                    syncCavernExcavationCoverageHints(node);
                     if (auto* cranePage = dynamic_cast<CaveCraneBeamAreaPage*>(gcPage))
                     {
                         connect(cranePage, &CaveCraneBeamAreaPage::selectionChanged, this,
@@ -3664,6 +3827,45 @@ void Solver::syncChildNodeNames(ProjectNode* parent) const
     }
 
     refreshRootOverview();
+    syncCavernExcavationCoverageHints(parent);
+}
+
+void Solver::syncCavernExcavationCoverageHints(ProjectNode* supportNode) const
+{
+    if (!supportNode)
+        return;
+
+    struct StageItem
+    {
+        ProjectNode* node = nullptr;
+        CaveExcavationBodyPage* page = nullptr;
+        int layer = -1;
+    };
+    QVector<StageItem> stages;
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (auto* bodyPage = child ? dynamic_cast<CaveExcavationBodyPage*>(child->getPage()) : nullptr)
+            stages.push_back(StageItem{child, bodyPage, bodyPage->excavationLayer()});
+    }
+    if (stages.isEmpty())
+        return;
+
+    std::stable_sort(stages.begin(), stages.end(), [](const StageItem& a, const StageItem& b)
+    {
+        return a.layer > b.layer; // -1, -2, -3...
+    });
+
+    QHash<int, QString> cumulativeOwners;
+    for (const StageItem& s : stages)
+    {
+        s.page->setEarlierStageElementOwners(cumulativeOwners);
+        const QString title = QStringLiteral("「层号 %1」").arg(s.layer);
+        for (int eid : s.page->selectedElementIds())
+        {
+            if (!cumulativeOwners.contains(eid))
+                cumulativeOwners.insert(eid, title);
+        }
+    }
 }
 
 void Solver::addFillStorageCycleNode(ProjectNode* analysisNode, bool setCurrent) const
@@ -4186,7 +4388,13 @@ void Solver::addCaveExcavationBodyNode(ProjectNode* supportNode, bool setCurrent
     setupNodeRole(node, "CaveExcavationBody");
     supportNode->addChild(node);
     connect(page, &CaveExcavationBodyPage::excavationLayerChanged, this,
-            [this, supportNode](int) { syncChildNodeNames(supportNode); });
+            [this, supportNode](int)
+            {
+                syncChildNodeNames(supportNode);
+                syncCavernExcavationCoverageHints(supportNode);
+            });
+    connect(page, &CaveExcavationBodyPage::selectionChanged, this,
+            [this, supportNode]() { syncCavernExcavationCoverageHints(supportNode); });
     supportNode->setExpanded(true);
     syncChildNodeNames(supportNode);
     if (auto* supportPage = dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage()))
@@ -4785,7 +4993,7 @@ void Solver::onComputeStressStrain(ProjectNode* analysisNode)
         }
     }
     QString parameterError;
-    if (!stressPage->validateInputs(&parameterError))
+    if (!stressPage->prepareConstructionLayers(&parameterError) || !stressPage->validateInputs(&parameterError))
     {
         solverWarning(nullptr, QStringLiteral("请完善土石坝设置"), parameterError);
         return;
@@ -5482,6 +5690,19 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
     QSet<int> assignedSourceElements;
     for (int level = 0; level < excavationBodies.size(); ++level)
     {
+        const QString bodyTitle = excavationBodies[level].node
+            ? excavationBodies[level].node->text(0)
+            : QStringLiteral("开挖体");
+        const QStringList staleGroups = excavationBodies[level].page->staleSelectedGroupNames();
+        if (!staleGroups.isEmpty())
+        {
+            solverWarning(
+                nullptr, QStringLiteral("网格组待重新确认"),
+                QStringLiteral("“%1”引用的网格组（%2）在重新划分网格后已失效，请先在「网格分组」重新圈选保存后再计算。")
+                    .arg(bodyTitle, staleGroups.join(QStringLiteral("、"))));
+            return;
+        }
+
         QVector<int> elemIds = excavationBodies[level].page->selectedElementIds();
         std::sort(elemIds.begin(), elemIds.end());
         elemIds.erase(std::unique(elemIds.begin(), elemIds.end()), elemIds.end());
@@ -5490,25 +5711,28 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
         {
             solverWarning(
                 nullptr, QStringLiteral("请检查开挖区域"),
-                QStringLiteral("“%1”尚未选择有效的实体区域。")
-                    .arg(excavationBodies[level].node
-                             ? excavationBodies[level].node->text(0)
-                             : QStringLiteral("开挖体")));
+                QStringLiteral("“%1”尚未选择有效的实体区域。").arg(bodyTitle));
             return;
         }
 
+        QVector<int> effectiveIds;
+        effectiveIds.reserve(elemIds.size());
         for (int elemId : elemIds)
         {
             if (assignedSourceElements.contains(elemId))
-            {
-                solverWarning(
-                    nullptr, QStringLiteral("请检查开挖区域"),
-                    QStringLiteral("同一网格区域被重复分配到多个开挖阶段，请删除重复选择。"));
-                return;
-            }
+                continue;
             assignedSourceElements.insert(elemId);
+            effectiveIds.push_back(elemId);
         }
-        selectedSourceElements.push_back(elemIds);
+        if (effectiveIds.isEmpty())
+        {
+            solverWarning(
+                nullptr, QStringLiteral("请检查开挖区域"),
+                QStringLiteral("“%1”所选单元已全部在更早开挖级中被移除，当前级次无有效新增开挖单元，请检查设置。")
+                    .arg(bodyTitle));
+            return;
+        }
+        selectedSourceElements.push_back(effectiveIds);
     }
 
     // ICAVE 中的 IEXCA_MAX、IEXCA_STA、IEXCA_END 与实际开挖体数量保持一致。
@@ -5797,6 +6021,7 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
             QHash<int, vtkIdType> sourceElemToCellId;
             QHash<int, int> sourceElemToCalculationElemId;
             QHash<int, vtkIdType> calculationElemToCellId;
+            QVector<vtkIdType> exportedCells;
             int targetDim = 3;
             bool keepSourceElementIds = false;
         };
@@ -5855,6 +6080,7 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
                     continue;
 
                 ++exportedElementIndex;
+                ctx.exportedCells.push_back(cellId);
 
                 // 杆/线单元会导出，但不能作为开挖单元。
                 if (cellDim != ctx.targetDim)
@@ -5927,6 +6153,7 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
 
         QHash<int, int> caveLayerByElementId;
         caveLayerByElementId.reserve(caveCtx.calculationElemToCellId.size());
+        QHash<vtkIdType, int> removalLevelByCell;
         for (auto it = caveCtx.calculationElemToCellId.constBegin();
              it != caveCtx.calculationElemToCellId.constEnd(); ++it)
         {
@@ -5935,7 +6162,34 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
         for (int level = 0; level < calculationElementsByLevel.size(); ++level)
         {
             for (int calculationElemId : calculationElementsByLevel[level])
+            {
                 caveLayerByElementId[calculationElemId] = excavationBodies[level].layer;
+                removalLevelByCell.insert(caveCtx.calculationElemToCellId.value(calculationElemId),
+                                          level + 1);
+            }
+        }
+
+        if (caveStaticActive)
+        {
+            const bool reinforced = supportPage->reinforcedTaskEnabled();
+            QString error = caveExcavationMaterialError(inputDir, caveCtx.grid,
+                calculationElementsByLevel, caveCtx.calculationElemToCellId, reinforced);
+            const bool materialConflict = !error.isEmpty();
+            if (!materialConflict && reinforced)
+                error = caveBoltSupportError(inputDir, caveCtx.grid, caveCtx.exportedCells,
+                                             removalLevelByCell, excavationBodies.size());
+            if (!error.isEmpty())
+            {
+                printSolverOutput(workspaceDir.absolutePath(), error);
+                writeAnalysisManifest(workspaceDir.absolutePath(), analysisNode->getUuid(),
+                    analysisNode->text(0).trimmed(),
+                    analysisNode->data(0, ProjectNode::RoleKind).toString(),
+                    QStringLiteral("洞室开挖"), QStringLiteral("failed"));
+                clearSolverRunDirectory();
+                solverWarning(nullptr, materialConflict ? QStringLiteral("请检查开挖材料")
+                                                        : QStringLiteral("请检查锚杆连接"), error);
+                return;
+            }
         }
 
         if (!patchIiinElementLayers(inputDir.filePath(QStringLiteral("IIIN.DAT")),
@@ -8471,12 +8725,13 @@ bool Solver::beginCommonCompute(
     }
 
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    bool sourceIsDat = false;
     if (meshSvc)
     {
         const QString targetIiin = inputDir.filePath(QStringLiteral("IIIN.DAT"));
         const QString sourceMeshPath = meshSvc->sourceMeshFilePath();
         const QFileInfo sourceInfo(sourceMeshPath);
-        const bool sourceIsDat = sourceInfo.exists() && sourceInfo.suffix().compare("dat", Qt::CaseInsensitive) == 0;
+        sourceIsDat = sourceInfo.exists() && sourceInfo.suffix().compare("dat", Qt::CaseInsensitive) == 0;
 
         if (sourceIsDat)
         {
@@ -8552,6 +8807,36 @@ bool Solver::beginCommonCompute(
         solverWarning(
             nullptr, QStringLiteral("材料设置未更新"),
             QStringLiteral("部分材料设置暂未更新，本次计算将使用上次保存的材料参数。"));
+    }
+
+    if (sourceIsDat)
+    {
+        auto grid = meshSvc->getVtkUnstructuredGrid();
+        auto* cellData = grid ? grid->GetCellData() : nullptr;
+        auto* ids = cellData ? cellData->GetArray("elem_id") : nullptr;
+        auto* materials = cellData ? cellData->GetArray("MATYPE") : nullptr;
+        auto* layers = cellData ? cellData->GetArray("LAYER") : nullptr;
+        const vtkIdType count = grid ? grid->GetNumberOfCells() : 0;
+        if (count > 0 && ids && ids->GetNumberOfTuples() == count &&
+            materials && materials->GetNumberOfTuples() == count && layers && layers->GetNumberOfTuples() == count)
+        {
+            // Keep the imported DAT's element IDs and connectivity, while
+            // applying the current material and construction layer attributes.
+            QHash<int, int> layerById;
+            QHash<int, int> materialById;
+            for (vtkIdType cid = 0; cid < count; ++cid)
+            {
+                const int id = static_cast<int>(ids->GetTuple1(cid));
+                layerById.insert(id, static_cast<int>(layers->GetTuple1(cid)));
+                materialById.insert(id, static_cast<int>(materials->GetTuple1(cid)));
+            }
+            if (!patchIiinElementLayers(inputDir.filePath(QStringLiteral("IIIN.DAT")), layerById, 0, materialById))
+            {
+                solverWarning(nullptr, QStringLiteral("请检查网格"),
+                    QStringLiteral("当前网格的材料和施工层无法写入导入的 DAT，请重新导出网格后重试。"));
+                return fail();
+            }
+        }
     }
 
     QString materialError;

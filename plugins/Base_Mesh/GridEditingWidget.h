@@ -41,7 +41,8 @@ class GridEditingWidget : public BasePage
         Matype = 2,
         Layer = 3,
         Topology = 4,
-        Region = 5
+        Region = 5,
+        Selection = 6
     };
 
     explicit GridEditingWidget(QWidget* parent = nullptr);
@@ -95,6 +96,7 @@ class GridEditingWidget : public BasePage
     void applyFilterFromTree();
     QSet<int> checkedValuesForCategory(const QString& category) const;
     QString displayTextForFilterValue(const QString& category, int value) const;
+    void updateMaterialFilterLabels();
 
     void updateContextPresentation();
     void applyColorMode();
@@ -119,13 +121,17 @@ class GridEditingWidget : public BasePage
     QSet<int> m_allMatypes;
     QSet<int> m_allLayers;
     QSet<int> m_allRegions;
+    QSet<int> m_allSelections;
     QMap<int, QString> m_regionNames;
+    QMap<int, QString> m_selectionNames;
+    QHash<vtkIdType, QVector<int>> m_cellSelectionIds;
 
     QSet<int> m_filterTopologies; // 当前勾选保留的真实 VTK 拓扑类型
     QSet<int> m_filterKetypes;    // 当前勾选保留的求解器 KETYPE
     QSet<int> m_filterMatypes;    // 当前勾选保留的 MATYPE
     QSet<int> m_filterLayers;     // 当前勾选保留的 LAYER
     QSet<int> m_filterRegions;
+    QSet<int> m_filterSelections;
 
     ColorMode m_colorMode = ColorMode::None;
 

@@ -40,7 +40,9 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QPointer>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
 
@@ -52,6 +54,7 @@
 namespace
 {
 constexpr int kElemTypeHex8FromTet = 4;
+QPointer<QThread> activeMeshThread;
 
 std::set<int> parseEntityIdSet(const QString& text)
 {
@@ -100,6 +103,7 @@ MeshGlobalWorker::MeshGlobalWorker(Params p, QObject* parent)
 void MeshGlobalWorker::run()
 {
     SmeshMeshingRequest request;
+    request.cancelled = cancelled;
     request.inputGeometryPath = m_p.inputGeometryPath;
     request.workflow = m_p.workflow;
     request.allGeometry = m_p.allGeometry;
@@ -189,7 +193,7 @@ void MeshGlobalWorker::run()
                      .arg(result.volumeElementCount)
                      .arg(result.regionCount));
     }
-    emit finishedOK(m_tempVtkPath, m_tempNasPath);
+    emit finishedOK(m_tempVtkPath, m_tempNasPath, std::move(result.grid));
 }
 
 MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
@@ -197,6 +201,15 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
 {
     Q_UNUSED(parent);
     ui->setupUi(this);
+    m_cancelButton = new QPushButton(tr("取消生成"), this);
+    m_cancelButton->setObjectName(QStringLiteral("cancelMeshGeneration"));
+    m_cancelButton->setEnabled(false);
+    ui->horizontalLayout->addWidget(m_cancelButton);
+    connect(m_cancelButton, &QPushButton::clicked, this, [this] {
+        SmeshMeshGenerator::requestCancellation(m_cancelled);
+        m_cancelButton->setEnabled(false);
+        appendLog(tr("正在取消网格生成…"));
+    });
     setupGeometryScope();
 
     ui->labelFactor->setText(tr("精细度"));
@@ -271,13 +284,7 @@ MeshGlobalMeshingWidget::~MeshGlobalMeshingWidget()
 {
     stopGeometryPick();
     m_selectionPresentation.leave();
-    if (m_thread)
-    {
-        m_thread->quit();
-        m_thread->wait();
-        delete m_thread;
-        m_thread = nullptr;
-    }
+    SmeshMeshGenerator::requestCancellation(m_cancelled);
     delete ui;
 }
 
@@ -317,6 +324,7 @@ void MeshGlobalMeshingWidget::setupGeometryScope()
     for (auto* button : {m_pickGeometry, refresh, all, clear}) actions->addWidget(button);
     content->addLayout(actions);
     m_geometryStatus = new QLabel(group);
+    m_geometryStatus->setWordWrap(true);
     content->addWidget(m_geometryStatus);
     m_autoPartition = new QCheckBox(tr("统一共享拓扑（Partition）"), group);
     m_autoPartition->setObjectName("globalAutoPartition");
@@ -343,8 +351,10 @@ void MeshGlobalMeshingWidget::setupGeometryScope()
         ids.clear();
         for (int i = 0; i < m_geometryList->count(); ++i) {
             auto* item = m_geometryList->item(i);
-            item->setCheckState(state);
-            if (state == Qt::Checked) ids.append(item->data(Qt::UserRole).toInt());
+            const int id = item->data(Qt::UserRole).toInt();
+            const bool selected = state == Qt::Checked && m_availableGeometryIds.contains(id);
+            item->setCheckState(selected ? Qt::Checked : Qt::Unchecked);
+            if (selected) ids.append(id);
         }
         updateGeometryScope();
     };
@@ -369,22 +379,51 @@ void MeshGlobalMeshingWidget::refreshGeometryScope()
     m_refreshingGeometry = true;
     m_geometryList->clear();
     const int dimension = meshingDimension();
-    QList<int> ids;
+    m_availableGeometryIds.clear();
+    m_hasSurfaceMeshingFallback = false;
     if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>())
+    {
         for (const auto& text : geometry->listEntityIds(dimension)) {
             bool ok = false; const int id = text.toInt(&ok);
-            if (ok && id > 0 && !ids.contains(id)) ids.append(id);
+            if (ok && id > 0) m_availableGeometryIds.insert(id);
         }
+        if (dimension == 2 && m_availableGeometryIds.isEmpty())
+            m_hasSurfaceMeshingFallback = geometry->hasSurfaceMeshingFallback();
+    }
+    QList<int> ids = m_availableGeometryIds.values();
     for (int id : m_geometryIds[dimension]) if (!ids.contains(id)) ids.append(id);
     std::sort(ids.begin(), ids.end());
     for (int id : ids) {
-        auto* item = new QListWidgetItem(dimension == 3 ? tr("体 %1").arg(id) : tr("面 %1").arg(id), m_geometryList);
+        QString name = dimension == 3 ? tr("体 %1").arg(id) : tr("面 %1").arg(id);
+        if (!m_availableGeometryIds.contains(id))
+            name = tr("%1（已失效）").arg(name);
+        auto* item = new QListWidgetItem(name, m_geometryList);
         item->setData(Qt::UserRole, id);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(m_geometryIds[dimension].contains(id) ? Qt::Checked : Qt::Unchecked);
     }
     m_refreshingGeometry = false;
+    m_geometryList->setVisible(!ids.isEmpty());
     updateGeometryScope();
+}
+
+QString MeshGlobalMeshingWidget::geometryScopeError() const
+{
+    if (usesAllGeometry() && m_hasSurfaceMeshingFallback)
+        return {};
+    if (m_availableGeometryIds.isEmpty())
+        return meshingDimension() == 3
+            ? tr("当前没有可划分的实体。请先创建或导入实体几何。")
+            : tr("当前没有可划分的面。请先创建、导入或构建面几何。");
+    if (usesAllGeometry())
+        return {};
+    const auto& selected = m_geometryIds[meshingDimension()];
+    if (selected.isEmpty())
+        return tr("请至少选择一个几何对象。");
+    for (int id : selected)
+        if (!m_availableGeometryIds.contains(id))
+            return tr("选取的几何有变化，请取消勾选已失效项或重新选取。");
+    return {};
 }
 
 void MeshGlobalMeshingWidget::updateGeometryScope()
@@ -392,10 +431,17 @@ void MeshGlobalMeshingWidget::updateGeometryScope()
     if (!m_scopeMode) return;
     const bool all = m_scopeMode->currentIndex() == 0;
     m_geometryList->setEnabled(!all);
-    m_geometryStatus->setText(all ? tr("全部几何：%1 项").arg(m_geometryList->count())
-        : tr("已选 %1 / %2 项").arg(m_geometryIds[meshingDimension()].size()).arg(m_geometryList->count()));
-    QList<int> ids = m_geometryIds[meshingDimension()];
-    if (all) { ids.clear(); for (int i = 0; i < m_geometryList->count(); ++i) ids.append(m_geometryList->item(i)->data(Qt::UserRole).toInt()); }
+    m_pickGeometry->setEnabled(!m_availableGeometryIds.isEmpty());
+    const QString error = geometryScopeError();
+    const QString count = all && m_hasSurfaceMeshingFallback ? tr("使用工程中已构建的二维面")
+        : all ? tr("全部几何：%1 项").arg(m_availableGeometryIds.size())
+        : tr("已选 %1 / %2 项").arg(m_geometryIds[meshingDimension()].size()).arg(m_availableGeometryIds.size());
+    m_geometryStatus->setText(error.isEmpty() ? count : error);
+    ui->generateButton->setToolTip(error);
+    ui->generateButton->setEnabled(!m_thread && error.isEmpty());
+    QList<int> ids = all ? m_availableGeometryIds.values() : m_geometryIds[meshingDimension()];
+    ids.removeIf([this](int id) { return !m_availableGeometryIds.contains(id); });
+    std::sort(ids.begin(), ids.end());
     m_selectionPresentation.setSelectedEntities(meshingDimension(), ids);
     updateAutomaticSize();
 }
@@ -535,32 +581,21 @@ void MeshGlobalMeshingWidget::updateAutomaticSize()
 {
     if (!m_automaticMax || !m_automaticMax->isChecked() || !m_fineness)
         return;
-    auto* bridge=dynamic_cast<QObject*>(ServiceRegistry::instance().getService<PreProcessingService>());
-    if (!bridge || bridge->metaObject()->indexOfMethod("meshingGeometryBounds(int,QVariantList)")<0)
-        return;
-    QVariantList ids,bounds;
+    auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>();
+    QVariantList ids;
     if (m_scopeMode && m_scopeMode->currentIndex()!=0)
     {
         for (int id:m_geometryIds[meshingDimension()])ids.append(id);
         if (ids.isEmpty())return;
     }
-    if (!QMetaObject::invokeMethod(bridge,"meshingGeometryBounds",Qt::DirectConnection,
-            Q_RETURN_ARG(QVariantList,bounds),Q_ARG(int,meshingDimension()),Q_ARG(QVariantList,ids)) || bounds.size()!=6)
+    const double span = MeshAutoSizing::geometrySpan(geometry, meshingDimension(), ids);
+    if (span <= 0.0)
         return;
-    double span=0.0;
-    for (int axis=0;axis<3;++axis)
-    {
-        const double low=bounds[axis*2].toDouble(),high=bounds[axis*2+1].toDouble();
-        if (!std::isfinite(low)||!std::isfinite(high)||high<low)return;
-        span=std::max(span,high-low);
-    }
-    if (span<=0.0)return;
-    constexpr double divisions[]{12.,18.,25.,35.,50.,25.};
     const int level=std::clamp(m_fineness->currentData().toInt(),0,5);
-    double autoMax = span / divisions[level];
-    if (auto* pre = ServiceRegistry::instance().getService<PreProcessingService>())
+    const double autoMax = MeshAutoSizingFormula::maximumFromSpan(span, level);
+    if (geometry)
     {
-        if (auto snap = pre->nativeCadSnapshot())
+        if (auto snap = geometry->nativeCadSnapshot())
         {
             QVector<int> scopeSolids;
             if (m_scopeMode && m_scopeMode->currentIndex() != 0 && meshingDimension() == 3)
@@ -589,17 +624,25 @@ QString MeshGlobalMeshingWidget::tempDirPath() const
 
 QString MeshGlobalMeshingWidget::tempVtkPath() const
 {
-    return QDir(tempDirPath()).filePath(QStringLiteral("mesh.vtk"));
+    return QDir(m_completedOutput ? m_completedOutput->path() : tempDirPath())
+        .filePath(QStringLiteral("mesh.vtk"));
 }
 
 QString MeshGlobalMeshingWidget::tempNasPath() const
 {
-    return QDir(tempDirPath()).filePath(QStringLiteral("mesh.nas"));
+    return QDir(m_completedOutput ? m_completedOutput->path() : tempDirPath())
+        .filePath(QStringLiteral("mesh.nas"));
 }
 
 void MeshGlobalMeshingWidget::onGenerate()
 {
-    if(m_thread&&m_thread->isRunning())return;
+    if (m_thread)
+        return;
+    if (activeMeshThread && !activeMeshThread->isFinished())
+    {
+        appendLog(tr("上一项网格任务仍在结束，请稍候。"));
+        return;
+    }
     auto* preService = ServiceRegistry::instance().getService<PreProcessingService>();
     if (!preService)
     {
@@ -608,19 +651,20 @@ void MeshGlobalMeshingWidget::onGenerate()
         return;
     }
 
-    updateAutomaticSize();
+    refreshGeometryScope();
+    if (const QString error = geometryScopeError(); !error.isEmpty())
+    {
+        appendLog(error);
+        return;
+    }
     Params p = collectParams();
     p.allGeometry = m_scopeMode->currentIndex() == 0;
     p.autoPartition = m_autoPartition->isChecked();
     if (!p.allGeometry) {
         for (int id : m_geometryIds[p.dimension]) {
             SmeshEntityReference ref; ref.dimension = p.dimension; ref.entityId = id;
-            if (!preService->listEntityIds(p.dimension).contains(QString::number(id))) {
-                QMessageBox::warning(this, tr("几何范围"), tr("所选几何编号已失效，请重新选择。")); return;
-            }
             p.geometryScope.append(ref);
         }
-        if (p.geometryScope.isEmpty()) { QMessageBox::warning(this, tr("几何范围"), tr("请至少选择一个几何对象。")); return; }
     }
     stopGeometryPick();
     QString geometryPath;
@@ -748,24 +792,32 @@ void MeshGlobalMeshingWidget::onGenerate()
     if (!MeshWorkingPaths::prepare() || !dir.mkpath(tempDirPath())) {
         QMessageBox::warning(this,tr("网格生成"),tr("无法创建当前工程的网格临时目录。"));return;
     }
-    QFile::remove(tempVtkPath());
-    QFile::remove(tempNasPath());
-
-    if (m_thread)
+    auto output = std::make_shared<QTemporaryDir>(dir.filePath(QStringLiteral("job-XXXXXX")));
+    if (!output->isValid())
     {
-        m_thread->quit();
-        m_thread->wait();
-        delete m_thread;
-        m_thread = nullptr;
+        QMessageBox::warning(this, tr("网格生成"), tr("无法创建网格任务的输出目录。"));
+        return;
     }
 
-    m_thread = new QThread(this);
+    m_thread = new QThread;
+    activeMeshThread = m_thread;
+    m_cancelled = std::make_shared<std::atomic_bool>(false);
+    const auto cancelled = m_cancelled;
     auto* worker = new MeshGlobalWorker(p);
-    worker->m_tempVtkPath = tempVtkPath();
-    worker->m_tempNasPath = tempNasPath();
+    worker->cancelled = cancelled;
+    worker->output = output;
+    worker->m_tempVtkPath = QDir(output->path()).filePath(QStringLiteral("mesh.vtk"));
+    worker->m_tempNasPath = QDir(output->path()).filePath(QStringLiteral("mesh.nas"));
     worker->moveToThread(m_thread);
 
     connect(m_thread, &QThread::started, worker, &MeshGlobalWorker::run);
+    connect(worker, &MeshGlobalWorker::finishedOK, m_thread, &QThread::quit, Qt::DirectConnection);
+    connect(worker, &MeshGlobalWorker::finishedFail, m_thread, &QThread::quit, Qt::DirectConnection);
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, m_thread,
+            [thread = m_thread, cancelled] {
+                SmeshMeshGenerator::requestCancellation(cancelled);
+                thread->wait();
+            });
     connect(worker, &MeshGlobalWorker::log, this,
             [this](const QString& s)
             {
@@ -773,8 +825,12 @@ void MeshGlobalMeshingWidget::onGenerate()
             });
 
     connect(worker, &MeshGlobalWorker::finishedOK, this,
-            [this](const QString& vtk, const QString& nas)
+            [this, cancelled, output](const QString& vtk, const QString& nas,
+                                      vtkSmartPointer<vtkUnstructuredGrid> grid)
             {
+                if (cancelled->load())
+                    return;
+                m_completedOutput = output;
                 appendLog(QStringLiteral("网格生成完成。"));
                 emit meshGenerated(vtk, nas);
 
@@ -783,7 +839,11 @@ void MeshGlobalMeshingWidget::onGenerate()
                 if (service)
                 {
                     QString err;
-                    if (!service->importGeneratedSmeshMesh(vtk, &err))
+                    auto* controller = dynamic_cast<MeshModuleController*>(service);
+                    const bool imported = controller
+                        ? controller->importGeneratedSmeshGrid(std::move(grid), vtk, &err)
+                        : service->importGeneratedSmeshMesh(vtk, &err);
+                    if (!imported)
                     {
                         appendLog(QStringLiteral("生成的网格导入失败：%1").arg(err));
                         QMessageBox::warning(
@@ -791,23 +851,31 @@ void MeshGlobalMeshingWidget::onGenerate()
                             QStringLiteral("网格已经生成，但未能导入：%1").arg(err));
                     }
                 }
-
-                if (m_thread)
-                    m_thread->quit();
             });
 
     connect(worker, &MeshGlobalWorker::finishedFail, this,
-            [this](const QString& err)
+            [this, cancelled](const QString& err)
             {
+                if (cancelled->load())
+                    return;
                 appendLog(QStringLiteral("网格生成失败：%1").arg(err));
                 QString message=err;
                 message.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
                 QMessageBox::critical(this, QStringLiteral("网格生成失败"), message);
-                if (m_thread)
-                    m_thread->quit();
             });
 
     connect(m_thread, &QThread::finished, worker, &QObject::deleteLater);
+    connect(m_thread, &QThread::finished, this, [this, cancelled] {
+        m_thread = nullptr;
+        m_cancelled.reset();
+        updateGeometryScope();
+        m_cancelButton->setEnabled(false);
+        if (cancelled->load())
+            appendLog(tr("网格生成已取消。"));
+    });
+    connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
+    ui->generateButton->setEnabled(false);
+    m_cancelButton->setEnabled(true);
     m_thread->start();
 }
 
@@ -866,7 +934,8 @@ void MeshGlobalMeshingWidget::onExportAs()
 
 void MeshGlobalMeshingWidget::onOpenTempDir()
 {
-    QDesktopServices::openUrl(QUrl::fromLocalFile(tempDirPath()));
+    QDesktopServices::openUrl(QUrl::fromLocalFile(m_completedOutput
+        ? m_completedOutput->path() : tempDirPath()));
 }
 
 void MeshGlobalMeshingWidget::on_generateButton_clicked()

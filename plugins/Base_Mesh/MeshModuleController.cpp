@@ -40,6 +40,7 @@
 #include <vtkCellArray.h>
 #include <vtkCellData.h>
 #include <vtkCellType.h>
+#include <vtkCharArray.h>
 #include <vtkDataSetMapper.h>
 #include <vtkDataArray.h>
 #include <vtkDataSet.h>
@@ -637,6 +638,7 @@ static bool normalizeGridAttributeTupleCounts(vtkUnstructuredGrid* grid,
 static bool isGridCellDataDomainTag(const MeshTagKey& key)
 {
     return key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0
+           || key.category == QLatin1String(kOriginalMatypeCategory)
            || key.category.compare(QStringLiteral("LAYER"), Qt::CaseInsensitive) == 0
            || key.category.compare(QStringLiteral("REGION"), Qt::CaseInsensitive) == 0;
 }
@@ -660,8 +662,34 @@ static vtkSmartPointer<vtkUnstructuredGrid> readVtkUnstructuredGrid(const QStrin
     if (errMsg)
         errMsg->clear();
 
+    QFile file(fileName);
     auto reader = vtkSmartPointer<vtkUnstructuredGridReader>::New();
-    reader->SetFileName(QFile::encodeName(fileName).constData());
+#ifdef Q_OS_WIN
+    // VTK's legacy reader opens narrow paths. QFile opens Unicode paths and
+    // the mapped buffer avoids making another copy of a large mesh file.
+    if (std::any_of(fileName.cbegin(), fileName.cend(), [](QChar ch) { return ch.unicode() > 127; }))
+    {
+        if (!file.open(QIODevice::ReadOnly) || file.size() <= 0)
+        {
+            if (errMsg)
+                *errMsg = QStringLiteral("无法打开 VTK 网格：%1").arg(fileName);
+            return nullptr;
+        }
+        auto* bytes = file.map(0, file.size(), QFileDevice::MapPrivateOption);
+        if (!bytes)
+        {
+            if (errMsg)
+                *errMsg = QStringLiteral("无法读取 VTK 网格：%1").arg(file.errorString());
+            return nullptr;
+        }
+        vtkNew<vtkCharArray> data;
+        data->SetArray(reinterpret_cast<char*>(bytes), static_cast<vtkIdType>(file.size()), 1);
+        reader->SetInputArray(data);
+        reader->ReadFromInputStringOn();
+    }
+    else
+#endif
+        reader->SetFileName(QFile::encodeName(fileName).constData());
     reader->Update();
 
     auto* output = reader->GetOutput();
@@ -672,8 +700,7 @@ static vtkSmartPointer<vtkUnstructuredGrid> readVtkUnstructuredGrid(const QStrin
         return nullptr;
     }
 
-    auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
-    grid->DeepCopy(output);
+    vtkSmartPointer<vtkUnstructuredGrid> grid = output;
     MeshGridIO::setVerticalAxis(grid, 2);
     return grid;
 }
@@ -1045,6 +1072,17 @@ static QJsonObject meshTagSetToJson(const MeshTagSet& set)
     obj["cell_ids"] = meshIdVectorToJson(set.cellIds);
     obj["edge_keys"] = meshIdVectorToJson(set.edgeKeys);
     obj["face_keys"] = meshIdVectorToJson(set.faceKeys);
+    if (!set.colorHex.trimmed().isEmpty())
+        obj["color_hex"] = set.colorHex.trimmed();
+    if (set.stale)
+        obj["stale"] = true;
+    if (set.hasRefBounds)
+    {
+        QJsonArray boundsArr;
+        for (double v : set.refBounds)
+            boundsArr.append(v);
+        obj["ref_bounds"] = boundsArr;
+    }
 
     return obj;
 }
@@ -1060,6 +1098,15 @@ static MeshTagSet jsonToMeshTagSet(const QJsonObject& obj)
     set.cellIds = jsonToMeshIdVector(obj.value("cell_ids").toArray());
     set.edgeKeys = jsonToMeshIdVector(obj.value("edge_keys").toArray());
     set.faceKeys = jsonToMeshIdVector(obj.value("face_keys").toArray());
+    set.colorHex = obj.value("color_hex").toString().trimmed();
+    set.stale = obj.value("stale").toBool(false);
+    const QJsonArray boundsArr = obj.value("ref_bounds").toArray();
+    if (boundsArr.size() == 6)
+    {
+        for (int i = 0; i < 6; ++i)
+            set.refBounds[i] = boundsArr.at(i).toDouble();
+        set.hasRefBounds = true;
+    }
 
     return set;
 }
@@ -1513,7 +1560,52 @@ static bool saveMeshMapJson(const QString& filePath,
                             QString* errMsg)
 {
     QJsonObject root;
-    Q_UNUSED(grid);
+    const auto* cellData = grid ? grid->GetCellData() : nullptr;
+    if (cellData)
+    {
+        auto* original = grid->GetCellData()->GetArray(kOriginalMatypeCategory);
+        auto* current = grid->GetCellData()->GetArray("MATYPE");
+        if (original && current && original->GetNumberOfTuples() == grid->GetNumberOfCells() &&
+            current->GetNumberOfTuples() == grid->GetNumberOfCells())
+        {
+            // IIIN omits auxiliary arrays and lower-dimensional faces. Use
+            // the order of its element rows and store only overridden values.
+            QJsonArray runs;
+            qint64 snapshotCell = 0;
+            qint64 start = 0;
+            qint64 length = 0;
+            int material = 0;
+            auto flush = [&]() {
+                if (length > 0)
+                    runs.append(QJsonArray{start, length, material});
+                length = 0;
+            };
+            for (vtkIdType cid = 0; cid < grid->GetNumberOfCells(); ++cid)
+            {
+                const int dim = grid->GetCell(cid)->GetCellDimension();
+                if (dim != pick.meshDim && dim != 1)
+                    continue;
+                const int baseline = static_cast<int>(original->GetTuple1(cid));
+                if (dim == pick.meshDim && baseline != static_cast<int>(current->GetTuple1(cid)))
+                {
+                    if (length > 0 && material != baseline)
+                        flush();
+                    if (length == 0)
+                    {
+                        start = snapshotCell;
+                        material = baseline;
+                    }
+                    ++length;
+                }
+                else
+                    flush();
+                ++snapshotCell;
+            }
+            flush();
+            root["original_material_cell_count"] = snapshotCell;
+            root["original_material_runs"] = runs;
+        }
+    }
 
     root["mesh_dim"] = pick.meshDim;
     root["material_group_category"] = pick.materialGroupCategory;
@@ -1574,6 +1666,44 @@ static bool loadMeshMapJson(const QString& filePath,
 
     const QJsonObject root = QJsonDocument::fromJson(bytes).object();
 
+    auto* cellData = grid ? grid->GetCellData() : nullptr;
+    if (cellData && !cellData->GetArray(kOriginalMatypeCategory) &&
+        root.value("original_material_cell_count").toInteger(-1) == grid->GetNumberOfCells())
+    {
+        auto* current = vtkIntArray::SafeDownCast(cellData->GetArray("MATYPE"));
+        if (current && current->GetNumberOfTuples() == grid->GetNumberOfCells())
+        {
+            vtkNew<vtkIntArray> original;
+            original->DeepCopy(current);
+            original->SetName(kOriginalMatypeCategory);
+            qint64 previousEnd = 0;
+            bool valid = true;
+            for (const QJsonValue& value : root.value("original_material_runs").toArray())
+            {
+                const QJsonArray run = value.toArray();
+                if (run.size() != 3)
+                {
+                    valid = false;
+                    break;
+                }
+                const qint64 start = run.at(0).toInteger(-1);
+                const qint64 count = run.at(1).toInteger(-1);
+                const int material = run.at(2).toInt(-1);
+                if (start < previousEnd || start >= grid->GetNumberOfCells() || count <= 0 ||
+                    count > grid->GetNumberOfCells() - start || material < 0)
+                {
+                    valid = false;
+                    break;
+                }
+                previousEnd = start + count;
+                for (qint64 cid = start; cid < previousEnd; ++cid)
+                    original->SetValue(cid, material);
+            }
+            if (valid)
+                cellData->AddArray(original);
+        }
+    }
+
     MshPickMap pick;
 
     pick.meshDim = root.value("mesh_dim").toInt();
@@ -1595,7 +1725,8 @@ static bool loadMeshMapJson(const QString& filePath,
     {
         const QJsonObject obj = v.toObject();
         const MeshTagKey key = jsonToMeshTagKey(obj.value("key").toObject());
-        const bool isMatype = key.category.compare("MATYPE", Qt::CaseInsensitive) == 0;
+        const bool isMatype = key.category.compare("MATYPE", Qt::CaseInsensitive) == 0 ||
+                              key.category == QLatin1String(kOriginalMatypeCategory);
         const bool isLayer = key.category.compare("LAYER", Qt::CaseInsensitive) == 0;
         const bool isRegion = key.category.compare("REGION", Qt::CaseInsensitive) == 0;
         if (isMatype || isLayer || (isRegion && grid && grid->GetCellData() && grid->GetCellData()->GetArray("src_part")))
@@ -1815,6 +1946,7 @@ static const QString kMeshDisplayFilterKetypeKey = QStringLiteral("mesh.display.
 static const QString kMeshDisplayFilterMatypeKey = QStringLiteral("mesh.display.filter.matype.checked");
 static const QString kMeshDisplayFilterLayerKey = QStringLiteral("mesh.display.filter.layer.checked");
 static const QString kMeshDisplayFilterRegionKey = QStringLiteral("mesh.display.filter.region.checked");
+static const QString kMeshDisplayFilterSelectionKey = QStringLiteral("mesh.display.filter.selection.checked");
 static const QString kMeshDisplayColorModeKey = QStringLiteral("mesh.display.color.mode");
 
 static void meshDisplayPreferSourceColors(vtkUnstructuredGrid* grid)
@@ -2273,13 +2405,31 @@ static void meshDisplayAddSurfaceFace(vtkPolyData* out,
     }
 }
 
+static QHash<vtkIdType, QVector<int>> meshDisplayBuildCellSelectionMap()
+{
+    QHash<vtkIdType, QVector<int>> out;
+    const MshPickMap& map = MeshGridIO::instance().getMeshMapRef();
+    for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
+    {
+        const MeshTagSet& set = it.value();
+        if (set.key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) != 0 ||
+            set.stale || set.cellIds.isEmpty())
+            continue;
+        for (MeshIdType cid : set.cellIds)
+            out[static_cast<vtkIdType>(cid)].push_back(set.key.id);
+    }
+    return out;
+}
+
 static bool meshDisplayCellPassesDisplayFilter(vtkUnstructuredGrid* grid,
                                                vtkIdType cellId,
                                                bool customFilter,
                                                const QSet<int>& ketypes,
                                                const QSet<int>& matypes,
                                                const QSet<int>& layers,
-                                               const QSet<int>* regions = nullptr)
+                                               const QSet<int>* regions = nullptr,
+                                               const QSet<int>* selections = nullptr,
+                                               const QHash<vtkIdType, QVector<int>>* cellSelections = nullptr)
 {
     if (!customFilter)
         return true;
@@ -2297,6 +2447,29 @@ static bool meshDisplayCellPassesDisplayFilter(vtkUnstructuredGrid* grid,
     if (regionArray && regions)
     {
         if (!regions->contains(meshDisplayDomainValue(grid, cellId, "src_part")))
+            return false;
+    }
+
+    if (selections && cellSelections && !cellSelections->isEmpty())
+    {
+        const QVector<int> cellGroups = cellSelections->value(cellId);
+        bool matched = false;
+        if (cellGroups.isEmpty())
+        {
+            matched = selections->contains(0);
+        }
+        else
+        {
+            for (int gid : cellGroups)
+            {
+                if (selections->contains(gid))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched)
             return false;
     }
 
@@ -2319,6 +2492,13 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
         PublicVariables::instance().get(kMeshDisplayFilterRegionKey).toString());
     const QSet<int>* regionFilter = PublicVariables::instance().contains(kMeshDisplayFilterRegionKey)
         ? &regions : nullptr;
+    const QSet<int> selections = meshDisplayIntSetFromString(
+        PublicVariables::instance().get(kMeshDisplayFilterSelectionKey).toString());
+    const QSet<int>* selectionFilter = PublicVariables::instance().contains(kMeshDisplayFilterSelectionKey)
+        ? &selections : nullptr;
+    const QHash<vtkIdType, QVector<int>> cellSelections =
+        (customFilter && selectionFilter) ? meshDisplayBuildCellSelectionMap()
+                                          : QHash<vtkIdType, QVector<int>>();
 
            // 无论默认显示还是自定义筛选，都保留原有完整 mapped-surface 语义：
            // 外表面 + MATYPE/LAYER 内部分界面都生成。性能通过缓存解决，不能通过删显示面解决。
@@ -2370,7 +2550,8 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
     const vtkIdType nCells = grid->GetNumberOfCells();
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
-        if (!meshDisplayCellPassesDisplayFilter(grid, cid, customFilter, ketypes, matypes, layers, regionFilter))
+        if (!meshDisplayCellPassesDisplayFilter(grid, cid, customFilter, ketypes, matypes, layers,
+                                                regionFilter, selectionFilter, &cellSelections))
             continue;
 
         const int dim = meshDisplayCellDimensionFast(grid, cid);
@@ -2589,11 +2770,19 @@ static vtkSmartPointer<vtkUnstructuredGrid> meshDisplayBuildLineGrid(vtkUnstruct
         PublicVariables::instance().get(kMeshDisplayFilterRegionKey).toString());
     const QSet<int>* regionFilter = PublicVariables::instance().contains(kMeshDisplayFilterRegionKey)
         ? &regions : nullptr;
+    const QSet<int> selections = meshDisplayIntSetFromString(
+        PublicVariables::instance().get(kMeshDisplayFilterSelectionKey).toString());
+    const QSet<int>* selectionFilter = PublicVariables::instance().contains(kMeshDisplayFilterSelectionKey)
+        ? &selections : nullptr;
+    const QHash<vtkIdType, QVector<int>> cellSelections =
+        (customFilter && selectionFilter) ? meshDisplayBuildCellSelectionMap()
+                                          : QHash<vtkIdType, QVector<int>>();
 
     const vtkIdType nCells = fullGrid->GetNumberOfCells();
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
-        if (!meshDisplayCellPassesDisplayFilter(fullGrid, cid, customFilter, ketypes, matypes, layers, regionFilter))
+        if (!meshDisplayCellPassesDisplayFilter(fullGrid, cid, customFilter, ketypes, matypes, layers,
+                                                regionFilter, selectionFilter, &cellSelections))
             continue;
         if (meshDisplayCellDimensionFast(fullGrid, cid) == 1)
             lineIds->InsertNextId(cid);
@@ -2685,6 +2874,9 @@ static void meshDisplayApplyGlobalState(vtkUnstructuredGrid* fullGrid,
         break;
     case 5:
         arrayName = "src_part";
+        break;
+    case 6:
+        arrayName = "SELECTION_GROUP";
         break;
     default:
         break;
@@ -3270,8 +3462,10 @@ bool MeshModuleController::loadProject()
         const QString lineCachePath = QDir(projectDir).filePath(lineCacheName);
         if (!QFileInfo::exists(snapshotPath))
         {
-            snapshotPath = QDir(projectDir).filePath(
-                QString::fromUtf8(PublicConstants::kMeshSnapshotFileName));
+            const QFileInfo currentSnapshot(
+                QDir(projectDir).filePath(QString::fromUtf8(PublicConstants::kMeshSnapshotFileName)));
+            const auto relocatedSnapshot = currentSnapshot.dir().filePath(QFileInfo(snapshotName).fileName());
+            snapshotPath = QFileInfo::exists(relocatedSnapshot) ? relocatedSnapshot : currentSnapshot.filePath();
         }
         if (!QFileInfo::exists(meshMapPath))
         {
@@ -3280,6 +3474,7 @@ bool MeshModuleController::loadProject()
         }
 
         QString err;
+        const bool legacyVtk = QFileInfo(snapshotPath).suffix().compare(QStringLiteral("vtk"), Qt::CaseInsensitive) == 0;
         // 优先读取二进制 VTU，但它只是缓存，不能覆盖 IIIN 的权威拓扑。
         // 旧版本曾把部分可正常恢复的退化单元缓存为“异常/Polyhedron”；
         // 即使 MeshGridIO 的识别规则已经修好，只要继续命中旧 VTU，1099 号这类
@@ -3290,7 +3485,8 @@ bool MeshModuleController::loadProject()
         if (meshCacheIsFresh(binaryCachePath, snapshotPath))
         {
             auto cachedGrid = readMeshGridCache(binaryCachePath);
-            if (meshGridHasCurrentIiinTopologySchema(cachedGrid))
+            if (cachedGrid && cachedGrid->GetNumberOfCells() > 0 &&
+                (legacyVtk || meshGridHasCurrentIiinTopologySchema(cachedGrid)))
             {
                 grid = cachedGrid;
             }
@@ -3303,7 +3499,8 @@ bool MeshModuleController::loadProject()
         }
         if (!grid || grid->GetNumberOfCells() <= 0)
         {
-            grid = MeshGridIO::instance().loadIiinFile(snapshotPath, &err);
+            grid = legacyVtk ? readVtkUnstructuredGrid(snapshotPath, &err)
+                             : MeshGridIO::instance().loadIiinFile(snapshotPath, &err);
             if (grid && grid->GetNumberOfCells() > 0)
             {
                 rebuiltTopologyCache = true;
@@ -3551,11 +3748,7 @@ bool MeshModuleController::loadProject()
             return new MeshGroupingWidget();
 
         if (kind == "BarElementPlacement")
-        {
-            auto* page = new BarElementPlacementWidget();
-            m_barElementWidget = page;
-            return page;
-        }
+            return createBarPlacementPage();
 
         if (kind == "MeshQualityCheck")
         {
@@ -3927,6 +4120,9 @@ QVector<MeshIdType> MeshModuleController::cellIdsOfTag(const MeshTagKey& key) co
         return {};
 
     const MshPickMap& map = MeshGridIO::instance().getMeshMapRef();
+    if (key.category == QLatin1String(kOriginalMatypeCategory) &&
+        m_importedGrid && !m_importedGrid->GetCellData()->GetArray(kOriginalMatypeCategory))
+        return cellIdsOfTag({QStringLiteral("MATYPE"), key.dim, key.id});
     if (map.tagSets.contains(key))
     {
         QVector<MeshIdType> ids = map.tagSets.value(key).cellIds;
@@ -3960,6 +4156,17 @@ QString MeshModuleController::displayTextOfTag(const MeshTagKey& key) const
 
     if (map.tagSets.contains(key))
     {
+        if (key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0)
+        {
+            const QString rawName = map.tagSets.value(key).name.trimmed();
+            return rawName.isEmpty() ? QStringLiteral("网格组 %1").arg(key.id) : rawName;
+        }
+        const QString category = key.category == QLatin1String(kOriginalMatypeCategory)
+            ? QStringLiteral("MATYPE") : key.category;
+        const QString displayName = map.groupDisplayNames.value(
+            QStringLiteral("%1/%2/%3").arg(category).arg(key.dim).arg(key.id));
+        if (!displayName.isEmpty())
+            return displayName;
         const QString name = normalizePhysicalUiName(key.dim, key.id, map.tagSets.value(key).name);
         if (key.category == QStringLiteral("Physical") ||
             key.category.compare(QStringLiteral("REGION"), Qt::CaseInsensitive) == 0 ||
@@ -4209,6 +4416,11 @@ void MeshModuleController::initAction()
         {
             onBarElements();
         });
+    reg(PublicConstants::kActionPreprocessOpenBarElements,
+        [this]
+        {
+            openBarElements();
+        });
     reg(PublicConstants::kActionPreprocessMeshGrouping,
         [this]
         {
@@ -4371,18 +4583,45 @@ void MeshModuleController::importGridFile(const QString& fileName)
 
 bool MeshModuleController::importGeneratedSmeshMesh(const QString& vtkPath, QString* errMsg)
 {
-    QString err;
-    auto grid = readVtkUnstructuredGrid(vtkPath, &err);
+    auto grid = readVtkUnstructuredGrid(vtkPath, errMsg);
+    return grid && importGeneratedSmeshGrid(std::move(grid), vtkPath, errMsg);
+}
+
+bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> grid,
+                                                     const QString& vtkPath, QString* errMsg)
+{
     if (!grid || grid->GetNumberOfCells() == 0)
     {
         if (errMsg)
-            *errMsg = err.isEmpty() ? QStringLiteral("生成的网格文件为空。") : err;
+            *errMsg = QStringLiteral("生成的网格数据为空。");
         return false;
     }
 
-    m_importedGrid = grid;
+    MeshGridIO::setVerticalAxis(grid, 2);
+    m_importedGrid = std::move(grid);
     m_hasGrid = true;
     m_sourceFileName = vtkPath;
+
+    // Snapshot custom Selection groups before resetting the map so remeshing
+    // preserves their identity, metadata, and spatial reference bounds while
+    // safely marking them stale until the user re-selects members.
+    QVector<MeshTagSet> preservedSelections;
+    {
+        const MshPickMap prevMap = MeshGridIO::instance().getMeshMap();
+        for (auto it = prevMap.tagSets.constBegin(); it != prevMap.tagSets.constEnd(); ++it)
+        {
+            const MeshTagSet& prevSet = it.value();
+            if (prevSet.key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) != 0)
+                continue;
+            MeshTagSet staleSet = prevSet;
+            staleSet.cellIds.clear();
+            staleSet.pointIds.clear();
+            staleSet.edgeKeys.clear();
+            staleSet.faceKeys.clear();
+            staleSet.stale = true;
+            preservedSelections.push_back(staleSet);
+        }
+    }
 
     // A generated SMESH VTK is a new mesh, not a reload of the previous
     // previous imported mesh. Keeping the old map here left stale Physical ids,
@@ -4399,11 +4638,23 @@ bool MeshModuleController::importGeneratedSmeshMesh(const QString& vtkPath, QStr
     }
 
     syncPickMapGroupingFromGrid(m_importedGrid);
+    if (!preservedSelections.isEmpty())
+    {
+        MshPickMap updatedMap = MeshGridIO::instance().getMeshMap();
+        const int targetDim = qMax(2, updatedMap.meshDim);
+        for (MeshTagSet staleSet : preservedSelections)
+        {
+            staleSet.key.dim = targetDim;
+            updatedMap.tagSets.insert(staleSet.key, staleSet);
+        }
+        MeshGridIO::instance().setMeshMap(updatedMap);
+    }
     meshDisplayPreferSourceColors(m_importedGrid);
     displayCurrentGrid(true);
     openGridDisplayControlPage();
     updateQualityCheckContext(true);
     PickManager::instance().resetProjectState();
+    EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
     return true;
 }
 MshPickMap MeshModuleController::mshPickMapSolid()
@@ -5203,7 +5454,6 @@ void MeshModuleController::onMeshGrouping()
     {
         if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
             pm->setCurrentItem(existed);
-        QMessageBox::information(nullptr, "网格分组", "网格分组节点已存在。", QMessageBox::Ok);
         return;
     }
 
@@ -5295,6 +5545,39 @@ void MeshModuleController::showGridDisplayControlPanel()
         uiFrame->setWidgetVisible(m_gridEditingWidget, true);
 }
 
+BarElementPlacementWidget* MeshModuleController::createBarPlacementPage()
+{
+    auto* page = new BarElementPlacementWidget();
+    connect(page, &BarElementPlacementWidget::placementOpened, this, [this, page] {
+        m_barElementWidget = page;
+    });
+    return page;
+}
+
+void MeshModuleController::openBarElements()
+{
+    if (!m_gridNode)
+        return;
+    ProjectNode* placement = nullptr;
+    for (int i = m_gridNode->childCount() - 1; i >= 0; --i)
+    {
+        auto* node = dynamic_cast<ProjectNode*>(m_gridNode->child(i));
+        if (!node || node->data(0, ProjectNode::RoleKind).toString() != QStringLiteral("BarElementPlacement"))
+            continue;
+        if (!placement || node->getPage() == m_barElementWidget)
+            placement = node;
+        if (node->getPage() == m_barElementWidget)
+            break;
+    }
+    if (!placement)
+    {
+        onBarElements();
+        return;
+    }
+    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+        pm->setCurrentItem(placement);
+}
+
 void MeshModuleController::onBarElements()
 {
     if (!m_gridNode)
@@ -5318,7 +5601,7 @@ void MeshModuleController::onBarElements()
     while (existingTitles.contains(QStringLiteral("锚杆布置 %1").arg(placementIndex)))
         ++placementIndex;
 
-    auto* page = new BarElementPlacementWidget();
+    auto* page = createBarPlacementPage();
     m_barElementWidget = page;
     const QString uuid = QUuid::createUuid().toString();
     auto* node = new ProjectNode(QStringLiteral("锚杆布置 %1").arg(placementIndex),
@@ -5997,7 +6280,8 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
         const MeshTagKey& key = it.key();
 
         const bool isMatype =
-            key.category.compare("MATYPE", Qt::CaseInsensitive) == 0;
+            key.category.compare("MATYPE", Qt::CaseInsensitive) == 0 ||
+            key.category == QLatin1String(kOriginalMatypeCategory);
 
         const bool isLayer =
             key.category.compare("LAYER", Qt::CaseInsensitive) == 0;
@@ -6021,6 +6305,7 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
 
     auto* matArr =
         vtkIntArray::SafeDownCast(grid->GetCellData()->GetArray("MATYPE"));
+    auto* originalMatArr = grid->GetCellData()->GetArray(kOriginalMatypeCategory);
 
     auto* layArr =
         vtkIntArray::SafeDownCast(grid->GetCellData()->GetArray("LAYER"));
@@ -6033,6 +6318,7 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
     QHash<quint64, MeshTagKey> matTagCache;
     QHash<quint64, MeshTagKey> layTagCache;
     QHash<quint64, MeshTagKey> regTagCache;
+    QHash<quint64, MeshTagKey> originalMatTagCache;
 
     auto getOrCreateTag = [&](const QString& category, int dim, int id, QHash<quint64, MeshTagKey>& cache, vtkIdType cid) -> const MeshTagKey&
     {
@@ -6055,7 +6341,9 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
                     cid < groupNameArr->GetNumberOfValues()
                 ? QString::fromStdString(groupNameArr->GetValue(cid)).trimmed()
                 : QString();
-            const QString labelKey = QStringLiteral("%1/%2/%3").arg(category).arg(dim).arg(id);
+            const QString labelCategory = category == QLatin1String(kOriginalMatypeCategory)
+                ? QStringLiteral("MATYPE") : category;
+            const QString labelKey = QStringLiteral("%1/%2/%3").arg(labelCategory).arg(dim).arg(id);
             const QString savedLabel = pick.groupDisplayNames.value(labelKey).trimmed();
             set.name = !savedLabel.isEmpty() ? savedLabel
                 : (groupName.isEmpty() ? QString("%1=%2").arg(category).arg(id) : groupName);
@@ -6096,6 +6384,17 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
             pick.tagSets[key].cellIds.push_back(static_cast<MeshIdType>(cid));
             tags.push_back(key);
         }
+        if (originalMatArr && cellDim == meshDim && cid < originalMatArr->GetNumberOfTuples())
+        {
+            const int original = static_cast<int>(originalMatArr->GetTuple1(cid));
+            if (original > 0)
+            {
+                const auto& key = getOrCreateTag(QLatin1String(kOriginalMatypeCategory), cellDim,
+                                                 original, originalMatTagCache, cid);
+                pick.tagSets[key].cellIds.push_back(cid);
+                tags.push_back(key);
+            }
+        }
         if (lay != 0)
         {
             const auto& key = getOrCreateTag(QStringLiteral("LAYER"), cellDim, lay, layTagCache, cid);
@@ -6110,17 +6409,23 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
         }
     }
 
-           // 保留并重建已有 Physical 域标签的 cellId -> tags 反查。
-           // MATYPE/LAYER 已按单元真实维度重建；Physical 仍按原导入标签保留。
+    // 保留并重建已有 Physical / Selection 域标签的 cellId -> tags 反查，
+    // 同时刷新 transient SELECTION_GROUP 单元标量数组供“按自定义网格组”着色使用。
+    vtkNew<vtkIntArray> selectionScalarArr;
+    selectionScalarArr->SetName("SELECTION_GROUP");
+    selectionScalarArr->SetNumberOfTuples(nCells);
+    selectionScalarArr->FillValue(0);
+
     for (auto it = pick.tagSets.constBegin(); it != pick.tagSets.constEnd(); ++it)
     {
         const MeshTagSet& set = it.value();
 
-        if (set.cellIds.isEmpty())
+        if (set.stale || set.cellIds.isEmpty())
             continue;
 
         const bool isMatype =
-            set.key.category.compare("MATYPE", Qt::CaseInsensitive) == 0;
+            set.key.category.compare("MATYPE", Qt::CaseInsensitive) == 0 ||
+            set.key.category == QLatin1String(kOriginalMatypeCategory);
         const bool isLayer =
             set.key.category.compare("LAYER", Qt::CaseInsensitive) == 0;
         const bool isRegion =
@@ -6132,13 +6437,25 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
         if (set.key.dim != pick.meshDim)
             continue;
 
+        const bool isSelection =
+            set.key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0;
         const MeshTagKey key = set.key;
         for (MeshIdType cid : set.cellIds)
         {
+            if (cid < 0 || cid >= nCells)
+                continue;
             auto& tags = pick.cellIdToDomainTags[cid];
             if (!tags.contains(key))
                 tags.push_back(key);
+            if (isSelection && set.key.id > selectionScalarArr->GetValue(cid))
+                selectionScalarArr->SetValue(cid, set.key.id);
         }
+    }
+
+    if (grid->GetCellData())
+    {
+        grid->GetCellData()->RemoveArray("SELECTION_GROUP");
+        grid->GetCellData()->AddArray(selectionScalarArr);
     }
 
     // Restore SMESH's native point/edge/face boundary regions carried by VTK.
@@ -6291,6 +6608,8 @@ bool MeshModuleController::autoGroupingBySpatialBins(int binCount, const QString
               });
 
     const int n = centers.size();
+    auto* original = targetArrayName.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0
+        ? m_importedGrid->GetCellData()->GetArray(kOriginalMatypeCategory) : nullptr;
     for (int i = 0; i < n; ++i)
     {
         int bin = (i * binCount) / n;
@@ -6302,6 +6621,8 @@ bool MeshModuleController::autoGroupingBySpatialBins(int binCount, const QString
         const int targetValue = startValue + bin;
         const vtkIdType cid = centers[i].cid;
         if (targetArr) targetArr->SetValue(cid, targetValue);
+        if (original && cid < original->GetNumberOfTuples())
+            original->SetTuple1(cid, targetValue);
     }
 
     if (targetArr)
@@ -6417,6 +6738,7 @@ bool MeshModuleController::groupByCoordinateRange(double xmin, double xmax, doub
             highestDimension = qMax(highestDimension, c->GetCellDimension());
     int changed = 0;
     QVector<MeshIdType> matchedIds;
+    auto* original = targetIsMatype ? m_importedGrid->GetCellData()->GetArray(kOriginalMatypeCategory) : nullptr;
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
         auto* cell = m_importedGrid->GetCell(cid);
@@ -6430,6 +6752,8 @@ bool MeshModuleController::groupByCoordinateRange(double xmin, double xmax, doub
         if (cx >= xmin && cx <= xmax && cy >= ymin && cy <= ymax && cz >= zmin && cz <= zmax)
         {
             if (targetArr) targetArr->SetValue(cid, value);
+            if (original && cid < original->GetNumberOfTuples())
+                original->SetTuple1(cid, value);
             matchedIds.push_back(cid);
             ++changed;
         }
@@ -6591,8 +6915,13 @@ bool MeshModuleController::assignSelectedCellsToGroup(
     }
     if (!target)
         return fail(QStringLiteral("无法创建目标单元属性。"));
+    auto* original = field == QStringLiteral("MATYPE") ? cd->GetArray(kOriginalMatypeCategory) : nullptr;
     for (vtkIdType cid : uniqueIds)
+    {
         target->SetValue(cid, groupId);
+        if (original && cid < original->GetNumberOfTuples())
+            original->SetTuple1(cid, groupId);
+    }
     target->Modified();
     cd->Modified();
     m_importedGrid->Modified();
@@ -6625,6 +6954,380 @@ bool MeshModuleController::assignSelectedCellsToGroup(
         PublicVariables::instance().set(QStringLiteral("mesh.display.color.mode"), mode, QStringLiteral("project_dir"));
     }
     displayCurrentGrid();
+    return true;
+}
+
+QVector<MeshTagSet> MeshModuleController::selectionTagSets(bool includeStale) const
+{
+    QVector<MeshTagSet> out;
+    const MshPickMap& map = MeshGridIO::instance().getMeshMapRef();
+    for (auto it = map.tagSets.constBegin(); it != map.tagSets.constEnd(); ++it)
+    {
+        const MeshTagSet& set = it.value();
+        if (set.key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) != 0)
+            continue;
+        if (!includeStale && (set.stale || set.cellIds.isEmpty()))
+            continue;
+        out.push_back(set);
+    }
+    std::sort(out.begin(), out.end(), [](const MeshTagSet& a, const MeshTagSet& b)
+    {
+        if (a.key.id != b.key.id)
+            return a.key.id < b.key.id;
+        return a.key.dim < b.key.dim;
+    });
+    return out;
+}
+
+bool MeshModuleController::saveSelectionGroup(int id, const QString& name,
+                                              const QVector<MeshIdType>& cellIds,
+                                              const QString& colorHex,
+                                              bool carveFromSourceRegion,
+                                              int* outId,
+                                              QString* errMsg)
+{
+    const auto fail = [&](const QString& message)
+    {
+        if (errMsg)
+            *errMsg = message;
+        return false;
+    };
+    if (!m_importedGrid || m_importedGrid->GetNumberOfCells() <= 0)
+        return fail(QStringLiteral("请先导入或生成网格。"));
+    const QString trimmedName = name.trimmed();
+    if (trimmedName.isEmpty())
+        return fail(QStringLiteral("请输入网格组名称。"));
+    if (cellIds.isEmpty())
+        return fail(QStringLiteral("请先在视图中选择网格单元。"));
+
+    const vtkIdType nCells = m_importedGrid->GetNumberOfCells();
+    int meshDim = 0;
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+        if (vtkCell* c = m_importedGrid->GetCell(cid))
+            meshDim = qMax(meshDim, c->GetCellDimension());
+    if (meshDim < 2)
+        return fail(QStringLiteral("当前网格不包含可分组的二维/三维单元。"));
+
+    QVector<MeshIdType> cleanIds;
+    cleanIds.reserve(cellIds.size());
+    QSet<vtkIdType> uniqueIds;
+    double bounds[6] = {
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()
+    };
+    bool hasBounds = false;
+    for (MeshIdType raw : cellIds)
+    {
+        if (raw < 0 || raw >= nCells)
+            return fail(QStringLiteral("选区包含过期单元编号，请重新选择。"));
+        const vtkIdType cid = static_cast<vtkIdType>(raw);
+        vtkCell* cell = m_importedGrid->GetCell(cid);
+        if (!cell || cell->GetCellDimension() != meshDim)
+            return fail(QStringLiteral("选区包含杆单元或非最高维单元，请改选实体/面单元。"));
+        if (uniqueIds.contains(cid))
+            continue;
+        uniqueIds.insert(cid);
+        cleanIds.push_back(raw);
+        double cb[6] = {0, 0, 0, 0, 0, 0};
+        cell->GetBounds(cb);
+        bounds[0] = std::min(bounds[0], cb[0]);
+        bounds[1] = std::max(bounds[1], cb[1]);
+        bounds[2] = std::min(bounds[2], cb[2]);
+        bounds[3] = std::max(bounds[3], cb[3]);
+        bounds[4] = std::min(bounds[4], cb[4]);
+        bounds[5] = std::max(bounds[5], cb[5]);
+        hasBounds = true;
+    }
+    if (cleanIds.isEmpty())
+        return fail(QStringLiteral("请先在视图中选择网格单元。"));
+    std::sort(cleanIds.begin(), cleanIds.end());
+
+    if (carveFromSourceRegion)
+    {
+        const QString sourceCat = domainCategoryForUse(MeshDomainUse::MaterialRegion);
+        if (sourceCat.compare(QStringLiteral("REGION"), Qt::CaseInsensitive) == 0 ||
+            sourceCat.compare(QStringLiteral("Physical"), Qt::CaseInsensitive) == 0)
+        {
+            const MshPickMap currentMap = MeshGridIO::instance().getMeshMap();
+            QSet<int> usedSourceIds;
+            for (auto it = currentMap.tagSets.constBegin(); it != currentMap.tagSets.constEnd(); ++it)
+            {
+                if (it.key().category.compare(sourceCat, Qt::CaseInsensitive) == 0 &&
+                    it.key().dim == meshDim && !it.value().cellIds.isEmpty())
+                    usedSourceIds.insert(it.key().id);
+            }
+            int nextSourceId = 1;
+            while (usedSourceIds.contains(nextSourceId))
+                ++nextSourceId;
+            if (!assignSelectedCellsToGroup(cleanIds, sourceCat, nextSourceId, trimmedName, errMsg))
+                return false;
+        }
+    }
+
+    MshPickMap pick = MeshGridIO::instance().getMeshMap();
+    const int dim = qMax(2, meshDim);
+    int finalId = id;
+    if (finalId <= 0)
+    {
+        finalId = 1;
+        while (pick.tagSets.contains(MeshTagKey{QStringLiteral("Selection"), dim, finalId}))
+            ++finalId;
+    }
+    else
+    {
+        // Remove any stale or old-dimension entry with the same Selection ID.
+        for (int d = 2; d <= 3; ++d)
+        {
+            if (d != dim)
+                pick.tagSets.remove(MeshTagKey{QStringLiteral("Selection"), d, finalId});
+        }
+    }
+
+    static const QStringList kPalette = {
+        QStringLiteral("#E07A2B"), QStringLiteral("#2D87C8"), QStringLiteral("#3B9E62"),
+        QStringLiteral("#9B59B6"), QStringLiteral("#D94F4F"), QStringLiteral("#16A085"),
+        QStringLiteral("#C08221"), QStringLiteral("#5C6BC0")
+    };
+    const QString resolvedColor = !colorHex.trimmed().isEmpty()
+        ? colorHex.trimmed()
+        : kPalette.at((finalId - 1) % kPalette.size());
+
+    const MeshTagKey key{QStringLiteral("Selection"), dim, finalId};
+    MeshTagSet set;
+    set.key = key;
+    set.name = trimmedName;
+    set.source = QStringLiteral("Manual");
+    set.cellIds = cleanIds;
+    set.colorHex = resolvedColor;
+    set.stale = false;
+    set.hasRefBounds = hasBounds;
+    if (hasBounds)
+    {
+        for (int i = 0; i < 6; ++i)
+            set.refBounds[i] = bounds[i];
+    }
+
+    pick.tagSets.insert(key, set);
+    MeshGridIO::instance().setMeshMap(pick);
+    syncPickMapGroupingFromGrid(m_importedGrid);
+
+    if (PublicVariables::instance().get(kMeshDisplayFilterCustomKey).toBool() &&
+        PublicVariables::instance().contains(kMeshDisplayFilterSelectionKey))
+    {
+        QString cur = PublicVariables::instance().get(kMeshDisplayFilterSelectionKey).toString();
+        QStringList parts = cur.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        if (!parts.contains(QString::number(finalId)))
+        {
+            parts << QString::number(finalId);
+            PublicVariables::instance().set(kMeshDisplayFilterSelectionKey, parts.join(QLatin1Char(',')),
+                                            QStringLiteral("project_dir"));
+        }
+    }
+
+    if (outId)
+        *outId = finalId;
+
+    displayCurrentGrid(false);
+    return true;
+}
+
+bool MeshModuleController::renameSelectionGroup(int id, const QString& newName, QString* errMsg)
+{
+    const QString trimmed = newName.trimmed();
+    if (id <= 0 || trimmed.isEmpty())
+    {
+        if (errMsg)
+            *errMsg = QStringLiteral("网格组名称不能为空。");
+        return false;
+    }
+    MshPickMap pick = MeshGridIO::instance().getMeshMap();
+    bool found = false;
+    for (int d = 2; d <= 3; ++d)
+    {
+        const MeshTagKey key{QStringLiteral("Selection"), d, id};
+        if (pick.tagSets.contains(key))
+        {
+            pick.tagSets[key].name = trimmed;
+            found = true;
+        }
+    }
+    if (!found)
+    {
+        if (errMsg)
+            *errMsg = QStringLiteral("未找到目标网格组。");
+        return false;
+    }
+    MeshGridIO::instance().setMeshMap(pick);
+    if (m_importedGrid)
+        syncPickMapGroupingFromGrid(m_importedGrid);
+    EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
+    return true;
+}
+
+bool MeshModuleController::renameSourceMeshGroup(const DomainKey& key, const QString& newName,
+                                                QString* errMsg)
+{
+    const QString name = newName.trimmed();
+    MshPickMap pick = MeshGridIO::instance().getMeshMap();
+    auto tag = pick.tagSets.find({key.category, key.dim, key.id});
+    if (name.isEmpty() || key.dim != pick.meshDim || key.category == QStringLiteral("Selection") ||
+        tag == pick.tagSets.end() || tag->stale || tag->cellIds.isEmpty())
+    {
+        if (errMsg)
+            *errMsg = QStringLiteral("请为有效的原始网格组填写名称。");
+        return false;
+    }
+    const QString category = key.category == QLatin1String(kOriginalMatypeCategory)
+        ? QStringLiteral("MATYPE") : key.category;
+    tag->name = name;
+    pick.groupDisplayNames.insert(QStringLiteral("%1/%2/%3").arg(category).arg(key.dim).arg(key.id), name);
+    MeshGridIO::instance().setMeshMap(pick);
+    EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
+    return true;
+}
+
+bool MeshModuleController::deleteSelectionGroup(int id, QString* errMsg)
+{
+    if (id <= 0)
+    {
+        if (errMsg)
+            *errMsg = QStringLiteral("无效的网格组编号。");
+        return false;
+    }
+    MshPickMap pick = MeshGridIO::instance().getMeshMap();
+    bool removed = false;
+    for (int d = 2; d <= 3; ++d)
+    {
+        if (pick.tagSets.remove(MeshTagKey{QStringLiteral("Selection"), d, id}) > 0)
+            removed = true;
+    }
+    if (!removed)
+    {
+        if (errMsg)
+            *errMsg = QStringLiteral("未找到要删除的网格组。");
+        return false;
+    }
+    MeshGridIO::instance().setMeshMap(pick);
+    if (m_importedGrid)
+    {
+        syncPickMapGroupingFromGrid(m_importedGrid);
+        displayCurrentGrid(false);
+    }
+    else
+    {
+        EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
+    }
+    return true;
+}
+
+bool MeshModuleController::applyCompiledMatypesToSolidCells(const QHash<MeshIdType, int>& cellMatypes,
+                                                            QString* errMsg)
+{
+    const auto fail = [&](const QString& message)
+    {
+        if (errMsg)
+            *errMsg = message;
+        return false;
+    };
+    if (!m_importedGrid || m_importedGrid->GetNumberOfCells() <= 0)
+        return fail(QStringLiteral("当前无有效网格。"));
+    const vtkIdType nCells = m_importedGrid->GetNumberOfCells();
+    auto* cd = m_importedGrid->GetCellData();
+    if (!cd)
+        return fail(QStringLiteral("网格缺少单元属性表。"));
+    auto* original = cd->GetArray(kOriginalMatypeCategory);
+    if (cellMatypes.isEmpty() && !original)
+        return true;
+    int meshDim = 0;
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+        if (vtkCell* c = m_importedGrid->GetCell(cid))
+            meshDim = qMax(meshDim, c->GetCellDimension());
+    if (meshDim < 2)
+        return fail(QStringLiteral("当前网格不包含可赋材料的面/体单元。"));
+
+    for (auto it = cellMatypes.constBegin(); it != cellMatypes.constEnd(); ++it)
+    {
+        const vtkIdType cid = static_cast<vtkIdType>(it.key());
+        const int matype = it.value();
+        if (cid < 0 || cid >= nCells)
+            return fail(QStringLiteral("材料映射包含无效单元编号。"));
+        vtkCell* cell = m_importedGrid->GetCell(cid);
+        if (!cell || cell->GetCellDimension() != meshDim)
+            continue;
+        if (matype < 3 || matype > MAX_SOLVER_MATYPE)
+            return fail(QStringLiteral("编译材料编号 %1 超出允许范围 (3..300)。").arg(matype));
+    }
+
+    vtkDataArray* existing = cd->GetArray("MATYPE");
+    auto* target = vtkIntArray::SafeDownCast(existing);
+    if (!target || target->GetNumberOfTuples() != nCells)
+    {
+        vtkNew<vtkIntArray> converted;
+        converted->SetName("MATYPE");
+        converted->SetNumberOfTuples(nCells);
+        for (vtkIdType cid = 0; cid < nCells; ++cid)
+        {
+            converted->SetValue(cid, existing && cid < existing->GetNumberOfTuples()
+                                         ? static_cast<int>(existing->GetTuple1(cid))
+                                         : 0);
+        }
+        cd->RemoveArray("MATYPE");
+        cd->AddArray(converted);
+        target = vtkIntArray::SafeDownCast(cd->GetArray("MATYPE"));
+    }
+    if (!target)
+        return fail(QStringLiteral("无法更新网格 MATYPE 属性。"));
+
+    const bool createdOriginal = !original || original->GetNumberOfTuples() != nCells;
+    if (createdOriginal)
+    {
+        vtkNew<vtkIntArray> snapshot;
+        snapshot->DeepCopy(target);
+        snapshot->SetName(kOriginalMatypeCategory);
+        cd->AddArray(snapshot);
+        original = snapshot;
+    }
+    bool changed = false;
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+    {
+        if (meshDisplayCellDimensionFast(m_importedGrid, cid) != meshDim)
+            continue;
+        const int matype = cellMatypes.value(cid, static_cast<int>(original->GetTuple1(cid)));
+        if (target->GetValue(cid) != matype)
+        {
+            target->SetValue(cid, matype);
+            changed = true;
+        }
+    }
+    if (!changed && !createdOriginal)
+        return true;
+
+    target->Modified();
+    cd->Modified();
+    m_importedGrid->Modified();
+    syncPickMapGroupingFromGrid(m_importedGrid);
+    displayCurrentGrid(false);
+    return true;
+}
+
+bool MeshModuleController::openMeshGroupingForNewGroup()
+{
+    if (!m_gridNode)
+        return false;
+    ProjectNode* node = findDirectChildByKind(m_gridNode, QStringLiteral("MeshGrouping"));
+    if (!node)
+    {
+        auto* w = new MeshGroupingWidget();
+        node = new ProjectNode(QStringLiteral("网格分组"), QUuid::createUuid().toString(), w);
+        node->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
+        node->setData(0, ProjectNode::RoleKind, QStringLiteral("MeshGrouping"));
+        m_gridNode->addChild(node);
+    }
+    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+        pm->setCurrentItem(node);
+    if (auto* w = qobject_cast<MeshGroupingWidget*>(node->getPage()))
+        QMetaObject::invokeMethod(w, "startNewGroupSelection", Qt::QueuedConnection);
     return true;
 }
 
@@ -6797,10 +7500,25 @@ bool MeshModuleController::assignDamConstructionLayers(
         layerArray = newLayerArray;
     }
 
+    bool changed = false;
     for (vtkIdType cid : std::as_const(foundation))
-        layerArray->SetValue(cid, 1);
+    {
+        if (layerArray->GetValue(cid) != 1)
+        {
+            layerArray->SetValue(cid, 1);
+            changed = true;
+        }
+    }
     for (auto it = plannedLayers.constBegin(); it != plannedLayers.constEnd(); ++it)
-        layerArray->SetValue(it.key(), it.value());
+    {
+        if (layerArray->GetValue(it.key()) != it.value())
+        {
+            layerArray->SetValue(it.key(), it.value());
+            changed = true;
+        }
+    }
+    if (!changed)
+        return true;
 
     layerArray->Modified();
     m_importedGrid->GetCellData()->Modified();

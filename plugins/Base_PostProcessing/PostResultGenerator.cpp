@@ -448,6 +448,7 @@ struct ExcavationVisibility
 {
     bool enabled = false;
     bool fullyExcavated = false;
+    bool reinforced = false;
     int completedLevel = 0;
 };
 
@@ -463,6 +464,7 @@ ExcavationVisibility excavationVisibility(const QDir& resultDir)
     {
         visibility.enabled = true;
         visibility.fullyExcavated = true;
+        visibility.reinforced = leaf.at(fullMatch.capturedStart()) == QLatin1Char('J');
         return visibility;
     }
 
@@ -473,6 +475,7 @@ ExcavationVisibility excavationVisibility(const QDir& resultDir)
         (match.capturedStart() == 0 || leaf.startsWith(QStringLiteral("CASE"))))
     {
         visibility.enabled = true;
+        visibility.reinforced = leaf.at(match.capturedStart()) == QLatin1Char('J');
         visibility.completedLevel = match.captured(1).toInt();
     }
     return visibility;
@@ -488,16 +491,26 @@ bool isVisibleAtExcavationStage(const Element& element,
     return -element.layer > visibility.completedLevel;
 }
 
-QVector<Element> expandElements(const Mesh& mesh, const QDir& resultDir,
+QVector<Element> expandElements(const Mesh& mesh, const ExcavationVisibility& visibility,
+                                const QSet<int>* activeBars,
                                 bool includeExcavated = false)
 {
     QVector<Element> expanded;
     expanded.reserve(mesh.elements.size());
-    const ExcavationVisibility visibility = excavationVisibility(resultDir);
     for (const Element& element : mesh.elements)
     {
-        if (element.material != 1 &&
-            (includeExcavated || isVisibleAtExcavationStage(element, visibility)))
+        if (element.material == 1)
+            continue;
+        if (element.type == 1 && visibility.enabled)
+        {
+            // A negative layer installs a bolt, whereas it removes a rock element.
+            const bool active = activeBars ? activeBars->contains(element.id)
+                : visibility.reinforced &&
+                      (visibility.fullyExcavated || element.layer >= -visibility.completedLevel);
+            if (active)
+                appendExpanded(element, expanded);
+        }
+        else if (includeExcavated || isVisibleAtExcavationStage(element, visibility))
             appendExpanded(element, expanded);
     }
     return expanded;
@@ -2169,6 +2182,8 @@ PostResultGenerator::Result PostResultGenerator::generate(const Options& options
     // 开挖材料归并到围岩材料。地应力结果仍按完整岩体显示，但显示元数据必须
     // 来自原始计算输入，否则开挖体会在云图中与围岩融为一体。
     QString meshPath;
+    const ExcavationVisibility visibility = excavationVisibility(resultDir);
+    const QString stageMeshPath = existingFile(resultDir, QStringLiteral("IIIN.TXT"));
     const bool geoStressResult =
         QFileInfo(resultDir.absolutePath()).fileName().compare(
             QStringLiteral("GEOSTR"), Qt::CaseInsensitive) == 0;
@@ -2177,13 +2192,13 @@ PostResultGenerator::Result PostResultGenerator::generate(const Options& options
         meshPath = findInOriginalInput(resultDir, options.projectDir,
                                        QStringLiteral("IIIN.DAT"));
     }
-    else if (excavationVisibility(resultDir).enabled)
+    else if (visibility.enabled)
     {
         meshPath = findInResultOrInput(resultDir, options.projectDir,
                                        QStringLiteral("IIIN.DAT"));
     }
     if (meshPath.isEmpty())
-        meshPath = existingFile(resultDir, QStringLiteral("IIIN.TXT"));
+        meshPath = stageMeshPath;
     if (meshPath.isEmpty())
         meshPath = existingFile(resultDir, QStringLiteral("IIIN.DAT"));
     if (meshPath.isEmpty())
@@ -2200,8 +2215,37 @@ PostResultGenerator::Result PostResultGenerator::generate(const Options& options
         return result;
     }
 
-    const QVector<Element> expanded = expandElements(mesh, resultDir);
-    const QVector<Element> expandedWithExcavated = expandElements(mesh, resultDir, true);
+    QSet<int> activeBars;
+    bool haveBarState = false;
+    if (visibility.enabled && !stageMeshPath.isEmpty() &&
+        std::any_of(mesh.elements.cbegin(), mesh.elements.cend(),
+                    [](const Element& element) { return element.type == 1; }))
+    {
+        const auto collectActiveBars = [&activeBars](const Mesh& stageMesh) {
+            for (const Element& element : stageMesh.elements)
+            {
+                if (element.type == 1 && element.material != 1)
+                    activeBars.insert(element.id);
+            }
+        };
+        if (meshPath == stageMeshPath)
+        {
+            collectActiveBars(mesh);
+            haveBarState = true;
+        }
+        else
+        {
+            Mesh stageMesh;
+            if (parseMesh(stageMeshPath, stageMesh, nullptr))
+            {
+                collectActiveBars(stageMesh);
+                haveBarState = true;
+            }
+        }
+    }
+    const QSet<int>* stageBars = haveBarState ? &activeBars : nullptr;
+    const QVector<Element> expanded = expandElements(mesh, visibility, stageBars);
+    const QVector<Element> expandedWithExcavated = expandElements(mesh, visibility, stageBars, true);
     const QVector<Element>* optionalExpandedWithExcavated =
         expandedWithExcavated.size() > expanded.size() ? &expandedWithExcavated : nullptr;
     const QVector<ZoneGroup> groups = loadZoneGroups(

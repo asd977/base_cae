@@ -134,6 +134,40 @@ void fixture(int dimension, bool hasFun)
         }), "Legacy SL output lost");
     }
 }
+
+void stagedBoltFixture()
+{
+    QTemporaryDir temporary;
+    require(temporary.isValid(), "Temporary staged bolt directory");
+    const QDir project(temporary.path());
+    const QByteArray rock =
+        "8 3 2 8 3\n6 3\n0 0 0 1\n1 0 0 2\n1 1 0 3\n0 1 0 4\n"
+        "0 0 1 5\n1 0 1 6\n1 1 1 7\n0 1 1 8\n"
+        "1 1 2 3 4 5 6 7 8 6 3 1\n";
+    const QByteArray installed = "2 1 2 0 0 0 0 0 0 1 4 -2\n";
+    const QByteArray inactive = "2 1 2 0 0 0 0 0 0 1 1 -2\n";
+    QByteArray displacements = "1 8 3\nDisplacements\nJD UX UY UZ\n";
+    for (int id = 1; id <= 8; ++id)
+        displacements += QByteArray::number(id) + " 0.01 0 0\n";
+
+    for (const QString stage : {"J01", "J02", "E02"})
+    {
+        const bool showBolt = stage == "J02";
+        const QDir source(project.filePath(stage));
+        write(source.filePath("IIIN.DAT"), rock + installed);
+        write(source.filePath("IIIN.TXT"), rock + (showBolt ? installed : inactive));
+        write(source.filePath("IIDISP.TXT"), displacements);
+        const auto files = PostResultAutoPrepare::resultFiles(project.path(), source.path(), false);
+        const auto displacement = std::find_if(files.cbegin(), files.cend(), [](const auto& file) {
+            return file.kind == QStringLiteral("displacement");
+        });
+        require(displacement != files.cend(), "Missing staged displacement result");
+        QString error;
+        const auto grid = PostTecplotUtils::readGrid(displacement->filePath, &error);
+        require(grid && grid->GetNumberOfCells() == (showBolt ? 2 : 1),
+                QStringLiteral("Wrong bolt visibility in %1: %2").arg(stage, error));
+    }
+}
 }
 
 int main(int argc, char** argv)
@@ -208,6 +242,7 @@ int main(int argc, char** argv)
             fixture(2, true);
             fixture(3, true);
             fixture(2, false);
+            stagedBoltFixture();
             require(!ResultDisplayNames::isInternalField("FUN"), "FUN hidden from field selector");
             require(ResultDisplayNames::displayName("FUN").contains("FUN"), "FUN field label");
             require(ResultDisplayNames::scalarBarName("FUN") == "FUN", "FUN legend label");

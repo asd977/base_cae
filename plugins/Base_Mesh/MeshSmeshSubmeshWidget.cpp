@@ -1,5 +1,6 @@
 #include <CompactDoubleSpinBox.h>
 #include "MeshSmeshSubmeshWidget.h"
+#include "core/MeshAutoSizing.h"
 #include <ServiceRegistry.h>
 #include <services/PreProcessingService.h>
 #include <QCheckBox>
@@ -12,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -46,7 +48,17 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
     auto* group=new QGroupBox(tr("网格参数"),this);
     auto* form=new QFormLayout(group);
     form->setSpacing(7);
-    m_max=sizeEditor(this,"submeshMaxSize"); form->addRow(tr("最大尺寸"),m_max);
+    m_max=sizeEditor(this,"submeshMaxSize");
+    m_recommendSize=new QPushButton(tr("按区域推荐"),this);
+    m_recommendSize->setObjectName("submeshRecommendSize");
+    m_recommendSize->setToolTip(dimension>=2
+        ? tr("根据已选几何推荐最大尺寸，继承的最小尺寸改为自动。")
+        : tr("根据已选几何推荐最大尺寸。"));
+    auto* sizeRow=new QHBoxLayout;
+    sizeRow->addWidget(m_max,1);
+    sizeRow->addWidget(m_recommendSize);
+    form->addRow(tr("最大尺寸"),sizeRow);
+    connect(m_recommendSize,&QPushButton::clicked,this,&MeshSmeshSubmeshWidget::recommendSize);
     m_minMode=new QComboBox(this); m_minMode->setObjectName("submeshMinimumMode");
     m_minMode->addItem(tr("继承父级"),-1); m_minMode->addItem(tr("自动"),0); m_minMode->addItem(tr("指定尺寸"),1);
     m_min=sizeEditor(this,"submeshMinSize",.1); m_min->setSpecialValueText(QString()); m_min->setMinimum(1.e-8);
@@ -73,7 +85,8 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
         m_segments->setSpecialValueText(tr("按尺寸继承 / 计算")); form->addRow(tr("固定分段数"),m_segments);
         m_bias=new CompactDoubleSpinBox(this); m_bias->setObjectName("submeshEdgeBias"); m_bias->setRange(.001,1000); m_bias->setValue(1);
         form->addRow(tr("分段比例"),m_bias); m_bias->setEnabled(false);
-        connect(m_segments,QOverload<int>::of(&QSpinBox::valueChanged),this,[this](int value){m_bias->setEnabled(value>0);m_max->setEnabled(value==0);});
+        connect(m_segments,QOverload<int>::of(&QSpinBox::valueChanged),this,
+                &MeshSmeshSubmeshWidget::updateSizeRecommendationControls);
     }
     layout->addWidget(group);
     auto* entitiesGroup=new QGroupBox(tr("几何范围"),this);
@@ -107,6 +120,7 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
     layout->addWidget(compute);
     connect(compute,&QPushButton::clicked,this,[this]{emit computeRequested(getUuid());});
     connect(m_name,&QLineEdit::textChanged,this,&MeshSmeshSubmeshWidget::configurationChanged);
+    updateSizeRecommendationControls();
 }
 
 void MeshSmeshSubmeshWidget::beforeLoad(){refreshEntities();}
@@ -141,6 +155,7 @@ void MeshSmeshSubmeshWidget::refreshEntities()
     }
     // Geometry IDs which have vanished remain in the selection to fail
     // validation explicitly; only sweep ownership causes automatic release.
+    updateSizeRecommendationControls();
     if(changed) emit configurationChanged();
 }
 void MeshSmeshSubmeshWidget::updateSelection()
@@ -153,8 +168,46 @@ void MeshSmeshSubmeshWidget::updateSelection()
         }
     }
     if(auto* pre=ServiceRegistry::instance().getService<PreProcessingService>())pre->highlightEntities(m_dimension,highlight,false);
+    updateSizeRecommendationControls();
     emit configurationChanged();
 }
+
+void MeshSmeshSubmeshWidget::updateSizeRecommendationControls()
+{
+    const bool fixedSegments = m_segments && m_segments->value() > 0;
+    if (m_bias)
+        m_bias->setEnabled(fixedSegments);
+    m_max->setEnabled(!fixedSegments);
+    m_recommendSize->setEnabled(!fixedSegments && !m_selected.isEmpty());
+}
+
+void MeshSmeshSubmeshWidget::recommendSize()
+{
+    if (m_selected.isEmpty() || (m_segments && m_segments->value() > 0))
+        return;
+
+    QVariantList ids;
+    ids.reserve(m_selected.size());
+    for (int id : m_selected)
+        ids.push_back(id);
+    auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>();
+    const double span = MeshAutoSizing::geometrySpan(geometry, m_dimension, ids);
+    if (span <= 0.0)
+    {
+        QMessageBox::warning(this, tr("区域网格尺寸"), tr("无法获取所选几何的尺寸，请刷新几何范围并重新选择。"));
+        return;
+    }
+
+    const int fineness = m_fineness ? m_fineness->currentData().toInt() : -1;
+    const double recommended = MeshAutoSizingFormula::maximumFromSpan(span, fineness >= 0 ? fineness : 2);
+    const int minMode = m_minMode->currentData().toInt();
+    const double manualMin = minMode == 1 ? m_min->value() : 0.0;
+    m_max->setValue(std::max({recommended, manualMin, 1.e-8}));
+    if (m_dimension >= 2 && minMode < 0)
+        m_minMode->setCurrentIndex(m_minMode->findData(0));
+    emit configurationChanged();
+}
+
 SmeshSubmeshSettings MeshSmeshSubmeshWidget::settings() const
 {
     SmeshSubmeshSettings s;s.uuid=getUuid();s.name=m_name->text();s.dimension=m_dimension;s.entityIds=m_selected;
@@ -189,6 +242,7 @@ void MeshSmeshSubmeshWidget::loadJson(const QJsonObject& obj)
     if(m_scope)m_scope->setCurrentIndex(obj.value("surface_sizing").toBool(true)?0:1);
     if(m_segments){m_segments->setValue(obj.value("edge_segments").toInt());m_bias->setValue(obj.value("edge_bias").toDouble(1.));}
     if(m_faceCurvature)m_faceCurvature->setValue(obj.value("curvature_segments").toInt());
+    updateSizeRecommendationControls();
 }
 
 void MeshSmeshSubmeshWidget::setDisplayName(const QString& name) { m_name->setText(name); }

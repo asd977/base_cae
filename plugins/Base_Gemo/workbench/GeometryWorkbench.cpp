@@ -4,6 +4,7 @@
 #include <ContextMenuHub.h>
 #include <EventManager.h>
 #include <GeometryPickManager.h>
+#include <HighlightOverlay.h>
 #include "GeometryEntityTools.h"
 #include "GeometrySelectionVisuals.h"
 #include "GeometryViewportPickController.h"
@@ -262,6 +263,47 @@ vtkSmartPointer<vtkActor> makePartitionEdgePreviewActor(const TopoDS_Shape& shap
     prop->SetOpacity(selected ? 1.0 : 0.72);
     prop->SetRenderLinesAsTubes(0);
     return actor;
+}
+
+vtkSmartPointer<vtkPolyData> makePartitionCutPlanePolyData(const QVariantMap& plane,
+                                                           const QVector3D& bodyCenter,
+                                                           double bodyDiagonal)
+{
+    QVector3D origin = plane.value(QStringLiteral("origin")).value<QVector3D>();
+    QVector3D normal = plane.value(QStringLiteral("normal")).value<QVector3D>();
+    if (normal.lengthSquared() <= 1.0e-16f)
+        return nullptr;
+    normal.normalize();
+
+    const QVector3D center = bodyDiagonal > 0.0 ? bodyCenter : origin;
+    const double diagonal = bodyDiagonal > 0.0 ? bodyDiagonal : 10.0;
+    const float signedDistance = QVector3D::dotProduct(center - origin, normal);
+    const QVector3D planeCenter = center - normal * signedDistance;
+    const QVector3D helper = std::abs(normal.z()) < 0.85f
+        ? QVector3D(0.0f, 0.0f, 1.0f) : QVector3D(0.0f, 1.0f, 0.0f);
+    QVector3D u = QVector3D::crossProduct(normal, helper);
+    if (u.lengthSquared() <= 1.0e-16f)
+        u = QVector3D::crossProduct(normal, QVector3D(1.0f, 0.0f, 0.0f));
+    u.normalize();
+    QVector3D v = QVector3D::crossProduct(normal, u);
+    v.normalize();
+    const float half = float(std::max(1.0, diagonal * 0.72));
+
+    const QVector3D corners[4] = {
+        planeCenter - u * half - v * half,
+        planeCenter + u * half - v * half,
+        planeCenter + u * half + v * half,
+        planeCenter - u * half + v * half
+    };
+    auto points = vtkSmartPointer<vtkPoints>::New();
+    for (const QVector3D& c : corners) points->InsertNextPoint(c.x(), c.y(), c.z());
+    auto polys = vtkSmartPointer<vtkCellArray>::New();
+    polys->InsertNextCell(4);
+    for (vtkIdType i = 0; i < 4; ++i) polys->InsertCellPoint(i);
+    auto poly = vtkSmartPointer<vtkPolyData>::New();
+    poly->SetPoints(points);
+    poly->SetPolys(polys);
+    return poly;
 }
 
 vtkSmartPointer<vtkActor> makePartitionCutPlanePreviewActor(const QVariantMap& plane,
@@ -5042,6 +5084,32 @@ QString GeometryWorkbench::makeUniqueName(const QString& baseName, const QString
 }
 
 
+bool GeometryWorkbench::hasSurfaceMeshingFallback() const
+{
+    if (!m_geomNode)
+        return false;
+    QList<ProjectNode*> nodes;
+    collectGeometryLeafNodes(m_geomNode, nodes);
+    auto* manager = GeomManager::GeomManagerInstance::getInstance();
+    for (auto* node : nodes)
+    {
+        if (!node)
+            continue;
+        const auto kind = node->data(0, ProjectNode::RoleKind).toString();
+        if (kind == QStringLiteral("TerrainSurface") && !node->data(0, kRoleGeometryConsumed).toBool()
+            && geometryNodeState(node).value(QStringLiteral("generated")).toBool())
+            return true;
+        if (kind != QStringLiteral("Sketch2D"))
+            continue;
+        if (geometryNodeState(node).value(QStringLiteral("planarFaceMode")).toBool())
+            return true;
+        auto* object = manager ? manager->getGeomShapeObject(geometryNodeUuid(node)) : nullptr;
+        if (object && object->getShape() && TopExp_Explorer(*object->getShape(), TopAbs_FACE).More())
+            return true;
+    }
+    return false;
+}
+
 QStringList GeometryWorkbench::listEntityIds(int dim)
 {
     return GeometryEntityTools::listEntityIds(activeGeometryUuids(), dim);
@@ -5465,6 +5533,7 @@ bool GeometryWorkbench::ensureExternalPartitionRegions(const QVariantList& plane
         if (detail) *detail = localDetail;
         m_externalPartitionRegionShapes.clear();
         m_externalPartitionRegionOwnerVolumeIds.clear();
+        m_externalPartitionRegionPolyCache.clear();
         m_externalPartitionRegionPlanes.clear();
         m_externalPartitionRegionGeometryUuids.clear();
         return false;
@@ -5472,6 +5541,8 @@ bool GeometryWorkbench::ensureExternalPartitionRegions(const QVariantList& plane
 
     m_externalPartitionRegionShapes = std::move(regions);
     m_externalPartitionRegionOwnerVolumeIds = std::move(ownerVolumeIds);
+    m_externalPartitionRegionPolyCache.clear();
+    m_externalPartitionRegionPolyCache.resize(m_externalPartitionRegionShapes.size());
     m_externalPartitionRegionPlanes = planes;
     m_externalPartitionRegionGeometryUuids = geometryUuids;
     if (detail) *detail = localDetail;
@@ -5651,38 +5722,73 @@ bool GeometryWorkbench::highlightExternalPartitionRegion(const QVariantList& pla
 
 bool GeometryWorkbench::showExternalPartitionCutters(const QVariantList& planes)
 {
-    // Cutter-only preview is intentionally cheap: do not run OCC splitting while
-    // the user drags/edits the coordinate. Keep the original CAD visible and draw
-    // a large translucent plane over the target solid.
-    clearExternalPartitionRegionPreviewImpl(false);
+    // Reuse pooled HighlightOverlay actors + cached target bounding boxes so
+    // dragging the coordinate slider never rebuilds actors or recomputes OCC bounds.
+    auto& overlay = HighlightOverlay::instance();
+    overlay.hideUnusedKeys(QStringLiteral("partition.region"), {}, false);
     restoreExternalPartitionGeometryIsolation(false);
-    if (planes.isEmpty())
-    {
-        if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
-            visual->render();
-        return true;
-    }
 
     auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
     if (!visual) return false;
+
+    if (planes.isEmpty())
+    {
+        overlay.hideUnusedKeys(QStringLiteral("partition.cutter"), {}, true);
+        return true;
+    }
+
     const QStringList uuids = activeGeometryUuids();
+    if (m_externalPartitionBoundsUuids != uuids)
+    {
+        m_externalPartitionBoundsCache.clear();
+        m_externalPartitionBoundsUuids = uuids;
+    }
+
+    auto cachedBounds = [&](int targetId) -> QPair<QVector3D, double> {
+        if (targetId <= 0) return {QVector3D(), 0.0};
+        auto it = m_externalPartitionBoundsCache.constFind(targetId);
+        if (it != m_externalPartitionBoundsCache.constEnd()) return *it;
+        QPair<QVector3D, double> res{QVector3D(), 0.0};
+        TopoDS_Shape targetShape;
+        if (GeometryEntityTools::entityShape(uuids, 3, targetId, targetShape) && !targetShape.IsNull())
+        {
+            Bnd_Box box;
+            BRepBndLib::Add(targetShape, box);
+            if (!box.IsVoid())
+            {
+                double xmin=0.0,ymin=0.0,zmin=0.0,xmax=0.0,ymax=0.0,zmax=0.0;
+                box.Get(xmin,ymin,zmin,xmax,ymax,zmax);
+                res.first = QVector3D(float((xmin+xmax)*0.5), float((ymin+ymax)*0.5), float((zmin+zmax)*0.5));
+                const double dx=xmax-xmin, dy=ymax-ymin, dz=zmax-zmin;
+                res.second = std::max(1.0e-6, std::sqrt(dx*dx+dy*dy+dz*dz));
+            }
+        }
+        m_externalPartitionBoundsCache.insert(targetId, res);
+        return res;
+    };
+
+    QSet<QString> activeKeys;
     int shown = 0;
     for (int i = 0; i < planes.size(); ++i)
     {
         const QVariantMap plane = planes[i].toMap();
         const int targetId = plane.value(QStringLiteral("targetVolumeUiId"), -1).toInt();
-        TopoDS_Shape targetShape;
-        if (targetId > 0)
-            GeometryEntityTools::entityShape(uuids, 3, targetId, targetShape);
-        vtkSmartPointer<vtkActor> actor = makePartitionCutPlanePreviewActor(plane, targetShape);
-        if (!actor) continue;
-        const QString id = QStringLiteral("mesh.partition.cutter.%1").arg(i + 1);
-        visual->addProp(id, actor, QStringLiteral("MeshPartitionPreview"), tr("扫掠切面 %1").arg(i + 1), false, false);
-        m_externalPartitionRegionPropIds << id;
+        const auto bounds = cachedBounds(targetId);
+        vtkSmartPointer<vtkPolyData> poly = makePartitionCutPlanePolyData(plane, bounds.first, bounds.second);
+        if (!poly) continue;
+        const bool isDraft = plane.value(QStringLiteral("isDraft"), false).toBool();
+        const QString key = QString::number(i + 1);
+        overlay.setPolyData(QStringLiteral("partition.cutter"), key,
+                            QStringLiteral("MeshPartitionPreview"),
+                            tr("扫掠切面 %1").arg(i + 1),
+                            poly,
+                            isDraft ? HighlightStyle::draftCutPlane() : HighlightStyle::savedCutPlane(),
+                            false);
+        activeKeys.insert(key);
         ++shown;
     }
-    visual->setGroupVisible(QStringLiteral("MeshPartitionPreview"), true, false);
-    visual->render();
+    overlay.hideUnusedKeys(QStringLiteral("partition.cutter"), activeKeys, false);
+    overlay.render();
     return shown > 0;
 }
 
@@ -5690,11 +5796,10 @@ bool GeometryWorkbench::showExternalPartitionRegions(const QVariantList& planes,
                                                           const QVariantList& visibleRegionOrdinals,
                                                           int selectedRegionOrdinal)
 {
-    clearExternalPartitionRegionPreviewImpl(false);
-
     QString detail;
     if (!ensureExternalPartitionRegions(planes, false, &detail))
     {
+        clearExternalPartitionRegionPreviewImpl(false);
         restoreExternalPartitionGeometryIsolation(true);
         return false;
     }
@@ -5715,52 +5820,105 @@ bool GeometryWorkbench::showExternalPartitionRegions(const QVariantList& planes,
             visibleOrdinals.insert(ordinal);
     }
 
-    // 全部隐藏不保留一个“空的分块模式”，直接恢复 CAD，避免用户误以为模型丢失。
+    auto& overlay = HighlightOverlay::instance();
     if (visibleOrdinals.isEmpty())
     {
+        clearExternalPartitionRegionPreviewImpl(false);
         restoreExternalPartitionGeometryIsolation(true);
         return true;
     }
 
-    // Normal preview keeps the original CAD visible as spatial context.  Only
-    // active picking temporarily isolates CAD; otherwise the old behaviour made
-    // the model look washed-out and the user could not tell where the cutter was.
     restoreExternalPartitionGeometryIsolation(false);
 
-    // Draw enabled cutters together with the region outlines.
+    // Update cutter planes via reusable HighlightOverlay channel (cached bounds, zero actor churn).
     const QStringList uuids = activeGeometryUuids();
+    if (m_externalPartitionBoundsUuids != uuids)
+    {
+        m_externalPartitionBoundsCache.clear();
+        m_externalPartitionBoundsUuids = uuids;
+    }
+    QSet<QString> activeCutterKeys;
     for (int pi = 0; pi < planes.size(); ++pi)
     {
         const QVariantMap plane = planes[pi].toMap();
         const int targetId = plane.value(QStringLiteral("targetVolumeUiId"), -1).toInt();
-        TopoDS_Shape targetShape;
-        if (targetId > 0) GeometryEntityTools::entityShape(uuids, 3, targetId, targetShape);
-        vtkSmartPointer<vtkActor> cutter = makePartitionCutPlanePreviewActor(plane, targetShape);
-        if (!cutter) continue;
-        const QString cid = QStringLiteral("mesh.partition.visible.cutter.%1").arg(pi + 1);
-        visual->addProp(cid, cutter, QStringLiteral("MeshPartitionPreview"), tr("扫掠切面 %1").arg(pi + 1), false, false);
-        m_externalPartitionRegionPropIds << cid;
+        QPair<QVector3D, double> bounds{QVector3D(), 0.0};
+        if (targetId > 0)
+        {
+            auto it = m_externalPartitionBoundsCache.constFind(targetId);
+            if (it != m_externalPartitionBoundsCache.constEnd())
+                bounds = *it;
+            else
+            {
+                TopoDS_Shape targetShape;
+                if (GeometryEntityTools::entityShape(uuids, 3, targetId, targetShape) && !targetShape.IsNull())
+                {
+                    Bnd_Box box;
+                    BRepBndLib::Add(targetShape, box);
+                    if (!box.IsVoid())
+                    {
+                        double xmin=0.0,ymin=0.0,zmin=0.0,xmax=0.0,ymax=0.0,zmax=0.0;
+                        box.Get(xmin,ymin,zmin,xmax,ymax,zmax);
+                        bounds.first = QVector3D(float((xmin+xmax)*0.5), float((ymin+ymax)*0.5), float((zmin+zmax)*0.5));
+                        const double dx=xmax-xmin, dy=ymax-ymin, dz=zmax-zmin;
+                        bounds.second = std::max(1.0e-6, std::sqrt(dx*dx+dy*dy+dz*dz));
+                    }
+                }
+                m_externalPartitionBoundsCache.insert(targetId, bounds);
+            }
+        }
+        vtkSmartPointer<vtkPolyData> poly = makePartitionCutPlanePolyData(plane, bounds.first, bounds.second);
+        if (!poly) continue;
+        const QString key = QString::number(pi + 1);
+        overlay.setPolyData(QStringLiteral("partition.cutter"), key,
+                            QStringLiteral("MeshPartitionPreview"),
+                            tr("扫掠切面 %1").arg(pi + 1),
+                            poly,
+                            HighlightStyle::savedCutPlane(),
+                            false);
+        activeCutterKeys.insert(key);
     }
+    overlay.hideUnusedKeys(QStringLiteral("partition.cutter"), activeCutterKeys, false);
 
+    // Ensure cached OCC triangulations exist once per partition; switching selection is O(1) style-only!
+    if (m_externalPartitionRegionPolyCache.size() != m_externalPartitionRegionShapes.size())
+        m_externalPartitionRegionPolyCache.resize(m_externalPartitionRegionShapes.size());
+
+    QSet<QString> activeRegionKeys;
     for (int ordinal : std::as_const(visibleOrdinals))
     {
-        const bool selected = ordinal == selectedRegionOrdinal;
-        vtkSmartPointer<vtkActor> actor =
-            makePartitionRegionPreviewActor(m_externalPartitionRegionShapes[ordinal - 1], selected);
-        if (!actor)
+        const bool selected = (ordinal == selectedRegionOrdinal);
+        const HighlightStyle style = selected
+            ? HighlightStyle::selectedPartitionRegion()
+            : HighlightStyle::unselectedPartitionRegion();
+        const QString key = QString::number(ordinal);
+        activeRegionKeys.insert(key);
+
+        if (m_externalPartitionRegionPolyCache[ordinal - 1] &&
+            overlay.hasSlot(QStringLiteral("partition.region"), key))
+        {
+            overlay.setStyle(QStringLiteral("partition.region"), key, style, true, false);
             continue;
-        actor->PickableOff();
-        if (!selected)
-            actor->GetProperty()->SetOpacity(0.14);
+        }
 
-        const QString propId = QStringLiteral("mesh.partition.visible.region.%1").arg(ordinal);
-        visual->addProp(propId, actor, QStringLiteral("MeshPartitionPreview"),
-                        tr("分块 Region %1").arg(ordinal), false, false);
-        m_externalPartitionRegionPropIds << propId;
+        if (!m_externalPartitionRegionPolyCache[ordinal - 1])
+        {
+            const auto display = OCC::BuildDisplayPolyData(
+                m_externalPartitionRegionShapes[ordinal - 1], 0.35, 18.0, true, false);
+            if (!display.surface || display.surface->GetNumberOfPolys() <= 0)
+                continue;
+            m_externalPartitionRegionPolyCache[ordinal - 1] = display.surface;
+        }
+
+        overlay.setPolyData(QStringLiteral("partition.region"), key,
+                            QStringLiteral("MeshPartitionPreview"),
+                            tr("分块 Region %1").arg(ordinal),
+                            m_externalPartitionRegionPolyCache[ordinal - 1],
+                            style,
+                            false);
     }
-
-    visual->setGroupVisible(QStringLiteral("MeshPartitionPreview"), true, false);
-    visual->render();
+    overlay.hideUnusedKeys(QStringLiteral("partition.region"), activeRegionKeys, false);
+    overlay.render();
     return true;
 }
 
@@ -6618,6 +6776,8 @@ void GeometryWorkbench::clearExternalPartitionRegionPreviewImpl(bool renderNow)
         return;
     }
 
+    HighlightOverlay::instance().clearChannel(QStringLiteral("partition.cutter"), false);
+    HighlightOverlay::instance().clearChannel(QStringLiteral("partition.region"), false);
     for (const QString& id : std::as_const(m_externalPartitionRegionPropIds))
         visual->removeProp(id, false);
     m_externalPartitionRegionPropIds.clear();

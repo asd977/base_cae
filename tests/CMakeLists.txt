@@ -214,3 +214,18 @@ add_dependencies(TerrainDisplayChecks Base_Gemo Base_UiFrame Base_Visualization 
 cae_vtk_autoinit(TerrainDisplayChecks)
 add_test(NAME TerrainDisplayChecks COMMAND TerrainDisplayChecks)
 set_tests_properties(TerrainDisplayChecks PROPERTIES TIMEOUT 180 ENVIRONMENT "PATH=${_smesh_test_path}")
+
+add_executable(MeshGroupingWorkflowChecks MeshGroupingWorkflowChecks.cpp
+    ../plugins/Base_Solver/CaveExcavationBodyPage.cpp
+    ../plugins/Base_Solver/CaveExcavationBodyPage.h
+    ../plugins/Base_Solver/CaveExcavationBodyPage.ui
+    ../res.qrc)
+target_include_directories(MeshGroupingWorkflowChecks PRIVATE
+    "${CMAKE_SOURCE_DIR}/core"
+    "${CMAKE_SOURCE_DIR}/interfaces"
+    "${CMAKE_SOURCE_DIR}/plugins/Base_Solver")
+target_link_libraries(MeshGroupingWorkflowChecks PRIVATE core Qt6::Widgets CAE::VTK)
+cae_vtk_autoinit(MeshGroupingWorkflowChecks)
+add_dependencies(MeshGroupingWorkflowChecks Base_UiFrame Base_Visualization Base_ProjectManager Base_Output Base_Mesh Base_MaterialManager)
+add_test(NAME MeshGroupingWorkflowChecks COMMAND MeshGroupingWorkflowChecks)
+set_tests_properties(MeshGroupingWorkflowChecks PROPERTIES TIMEOUT 120 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")

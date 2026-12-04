@@ -3,8 +3,10 @@
 #include <BasePage.h>
 #include <PickManager.h>
 
+#include <QHash>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <vtkType.h>
 
 class QComboBox;
@@ -33,9 +35,12 @@ class CaveExcavationBodyPage : public BasePage
     int excavationLayer() const;
     void setExcavationLayer(int layer);
     QVector<int> selectedElementIds();
+    QStringList staleSelectedGroupNames() const;
+    void setEarlierStageElementOwners(const QHash<int, QString>& earlierStageByElem);
 
   signals:
     void excavationLayerChanged(int layer);
+    void selectionChanged();
 
   private slots:
     void onClearClicked();
@@ -50,16 +55,21 @@ class CaveExcavationBodyPage : public BasePage
     QString pickDomain() const;
     void setupGroupCombo();
     QVector<int> availableGroupIds() const;
+    QVector<DomainKey> availableDomainKeys() const;
     QString groupDisplayText(int groupId) const;
+    QString domainKeyDisplayText(const DomainKey& key) const;
     QVector<vtkIdType> groupCellIds(int groupId) const;
+    QVector<vtkIdType> domainKeyCellIds(const DomainKey& key) const;
     QVector<vtkIdType> visibleBoundaryFaceKeys(const QVector<vtkIdType>& cellIds) const;
     QVector<int> elementIdsFromCells(const QVector<vtkIdType>& cellIds) const;
     void refreshSelectedGroupList();
     void refreshGroupComboMarks();
     void updatePersistentSelectionFaces();
-    void updateGroupDomainHighlight(int previewGroup = -1);
+    void updateGroupDomainHighlight(const DomainKey& previewKey = DomainKey{});
     QSet<int> selectedLayerGroups();
+    QSet<DomainKey> selectedDomainKeys() const;
     QString selectionGroupCategory() const;
+    void onMeshGroupsChanged();
     PickMode currentPickMode() const;
     int layerDomainDim() const;
 
@@ -67,7 +77,7 @@ class CaveExcavationBodyPage : public BasePage
     Ui::CaveExcavationBodyPage* ui = nullptr;
 
     int m_lastHoveredIndex = -1;
-    int m_pendingPreviewGroup = 0;
+    DomainKey m_pendingPreviewKey;
 
     QComboBox* m_groupCombo = nullptr;
     QPushButton* m_addGroupBtn = nullptr;
@@ -76,6 +86,9 @@ class CaveExcavationBodyPage : public BasePage
     QListWidget* m_groupList = nullptr;
     QTimer* m_groupPreviewTimer = nullptr;
     QCheckBox* m_viewPickCheck = nullptr;
+    QHash<int, QString> m_earlierStageByElem;
+    QSet<DomainKey> m_savedDomains;
     bool m_viewPickEnabled = true;
+    bool m_pageActive = false;
     bool m_updatingGroupHighlight = false;
 };

@@ -13,6 +13,7 @@ class QLabel;
 class QListWidget;
 class QPushButton;
 class QSlider;
+class QTimer;
 
 class MeshSmeshPartitionWidget : public BasePage
 {
@@ -60,6 +61,7 @@ private:
     void clearRules();
     void previewPartition();
     void showSavedCutters();
+    void scheduleCuttingPlanePreview();
     void showCuttingPlanePreview();
     void showSelectedRegion();
     void restoreCad();
@@ -71,6 +73,7 @@ private:
     QComboBox* m_axis = nullptr;
     QDoubleSpinBox* m_coordinate = nullptr;
     QSlider* m_slider = nullptr;
+    QTimer* m_previewThrottleTimer = nullptr;
     QLabel* m_rangeLabel = nullptr;
     QPushButton* m_updateAxis = nullptr;
     QListWidget* m_rules = nullptr;

@@ -70,6 +70,7 @@
 
 #include "AnimationAviWidget.h"
 #include "CurveSettingsWidget.h"
+#include "CaveStageComparisonPage.h"
 #include "DerivedValueSettingWidget.h"
 #include "IsosurfaceSegmentationWidget.h"
 #include "IsosurfaceSettingsWidget.h"
@@ -102,6 +103,7 @@ const QVector<PostNodeSpec>& postNodeSpecs()
         {"等值面", PublicConstants::kPagePostProcessIsosurface},
         {"等值面分割", PublicConstants::kPagePostProcessIsosurfaceSegmentation},
         {"计算曲线", PublicConstants::kPagePostProcessCurve},
+        {"工况对比", PublicConstants::kPagePostProcessComparison},
         {"动画设置", PublicConstants::kPagePostProcessAnimation},
         {"派生值", PublicConstants::kPagePostProcessDerivative},
         {"洞室变形轮廓图", PublicConstants::kPagePostProcessContourReader},
@@ -1495,6 +1497,11 @@ void PostProcessing::initPageFactory()
     {
         return new CurveSettingsWidget(host);
     };
+    m_pageFactory[PublicConstants::kPagePostProcessComparison] =
+        [](VisualWidgetService* host)
+    {
+        return new CaveStageComparisonPage(host);
+    };
     m_pageFactory[PublicConstants::kPagePostProcessContourReader] =
         [this](VisualWidgetService* /*host*/)
     {
@@ -1834,6 +1841,12 @@ void PostProcessing::initAction()
                                              [this](const QVariantMap&)
                                              {
                                                  this->newCurveSettingWidget();
+                                             });
+    EventManager::instance().registerHandler(PublicConstants::kActionPostProcessComparison, this,
+                                             [this](const QVariantMap&)
+                                             {
+                                                 createPostNode(PublicConstants::kPagePostProcessComparison,
+                                                                QStringLiteral("工况对比"));
                                              });
     EventManager::instance().registerHandler(PublicConstants::kActionPostProcessAnimation, this,
                                              [this](const QVariantMap&)

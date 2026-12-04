@@ -188,6 +188,62 @@ struct MeshModuleControllerService
                                             const QString& attribute, int groupId,
                                             const QString& displayName,
                                             QString* errMsg = nullptr) = 0;
+
+    // Unified named mesh group ("Selection") operations and material compilation.
+    virtual QVector<MeshTagSet> selectionTagSets(bool includeStale = false) const
+    {
+        Q_UNUSED(includeStale);
+        return {};
+    }
+    virtual bool saveSelectionGroup(int id, const QString& name,
+                                    const QVector<MeshIdType>& cellIds,
+                                    const QString& colorHex = QString(),
+                                    bool carveFromSourceRegion = false,
+                                    int* outId = nullptr,
+                                    QString* errMsg = nullptr)
+    {
+        Q_UNUSED(id);
+        Q_UNUSED(name);
+        Q_UNUSED(cellIds);
+        Q_UNUSED(colorHex);
+        Q_UNUSED(carveFromSourceRegion);
+        Q_UNUSED(outId);
+        Q_UNUSED(errMsg);
+        return false;
+    }
+    virtual bool renameSelectionGroup(int id, const QString& newName,
+                                      QString* errMsg = nullptr)
+    {
+        Q_UNUSED(id);
+        Q_UNUSED(newName);
+        Q_UNUSED(errMsg);
+        return false;
+    }
+    virtual bool renameSourceMeshGroup(const DomainKey& key, const QString& newName,
+                                      QString* errMsg = nullptr)
+    {
+        Q_UNUSED(key);
+        Q_UNUSED(newName);
+        Q_UNUSED(errMsg);
+        return false;
+    }
+    virtual bool deleteSelectionGroup(int id, QString* errMsg = nullptr)
+    {
+        Q_UNUSED(id);
+        Q_UNUSED(errMsg);
+        return false;
+    }
+    virtual bool applyCompiledMatypesToSolidCells(const QHash<MeshIdType, int>& cellMatypes,
+                                                  QString* errMsg = nullptr)
+    {
+        Q_UNUSED(cellMatypes);
+        Q_UNUSED(errMsg);
+        return false;
+    }
+    virtual bool openMeshGroupingForNewGroup()
+    {
+        return false;
+    }
     virtual bool assignDamConstructionLayers(const QSet<MeshIdType>& foundationCellIds,
                                              const QSet<MeshIdType>& damCellIds,
                                              int fillLayerCount,

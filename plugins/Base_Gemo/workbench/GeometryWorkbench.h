@@ -17,6 +17,8 @@
 #include <QPair>
 #include <QTreeWidget>
 #include <QVector3D>
+#include <vtkSmartPointer.h>
+#include <vtkPolyData.h>
 #include <QVariantMap>
 #include <QVariant>
 #include <functional>
@@ -43,6 +45,7 @@ class GeometryWorkbench : public QObject, public PreProcessingService
     bool prepareMeshingGeometry(int dimension, QString& outputPath,
                                 QString& diagnostic) override;
     QStringList listEntityIds(int dim) override;
+    bool hasSurfaceMeshingFallback() const override;
     bool entityCenter(int dim, int id, QVector3D& center) override;
     bool entityMeasure(int dim, int id, double& measure) override;
     QStringList entitySubshapeIds(int parentDim, int parentId, int childDim) override;
@@ -179,6 +182,9 @@ class GeometryWorkbench : public QObject, public PreProcessingService
     QStringList m_externalPartitionRegionGeometryUuids;
     QVector<TopoDS_Shape> m_externalPartitionRegionShapes;
     QVector<int> m_externalPartitionRegionOwnerVolumeIds;
+    QVector<vtkSmartPointer<vtkPolyData>> m_externalPartitionRegionPolyCache;
+    QStringList m_externalPartitionBoundsUuids;
+    QHash<int, QPair<QVector3D, double>> m_externalPartitionBoundsCache;
 
     bool writeJsonFile(const QString& filePath, const QJsonObject& obj);
     bool readJsonFile(const QString& filePath, QJsonObject& out);

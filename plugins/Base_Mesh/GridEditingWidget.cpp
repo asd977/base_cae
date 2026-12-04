@@ -1,4 +1,5 @@
 #include "GridEditingWidget.h"
+#include <services/MaterialManagerService.h>
 #include <EventManager.h>
 
 #include "ui_GridEditingWidget.h"
@@ -73,6 +74,7 @@ static const QString kCategoryKetype = QStringLiteral("KETYPE");
 static const QString kCategoryMatype = QStringLiteral("MATYPE");
 static const QString kCategoryLayer = QStringLiteral("LAYER");
 static const QString kCategoryRegion = QStringLiteral("REGION");
+static const QString kCategorySelection = QStringLiteral("SELECTION");
 
 static const QString kGlobalFilterCustomKey = QStringLiteral("mesh.display.filter.custom");
 static const QString kGlobalFilterTopologyKey = QStringLiteral("mesh.display.filter.topology.checked");
@@ -80,6 +82,7 @@ static const QString kGlobalFilterKetypeKey = QStringLiteral("mesh.display.filte
 static const QString kGlobalFilterMatypeKey = QStringLiteral("mesh.display.filter.matype.checked");
 static const QString kGlobalFilterLayerKey = QStringLiteral("mesh.display.filter.layer.checked");
 static const QString kGlobalFilterRegionKey = QStringLiteral("mesh.display.filter.region.checked");
+static const QString kGlobalFilterSelectionKey = QStringLiteral("mesh.display.filter.selection.checked");
 static const QString kGlobalFilterProjectKey = QStringLiteral("mesh.display.filter.project");
 static const QString kGlobalColorModeKey = QStringLiteral("mesh.display.color.mode");
 
@@ -98,7 +101,7 @@ static GridEditingWidget::ColorMode globalColorMode()
 {
     const int value = PublicVariables::instance().get(kGlobalColorModeKey).toInt();
     if (value < static_cast<int>(GridEditingWidget::ColorMode::None) ||
-        value > static_cast<int>(GridEditingWidget::ColorMode::Region))
+        value > static_cast<int>(GridEditingWidget::ColorMode::Selection))
     {
         return GridEditingWidget::ColorMode::None;
     }
@@ -229,6 +232,8 @@ static QSet<int> globalCheckedValues(const QString& category)
         key = kGlobalFilterLayerKey;
     else if (category == kCategoryRegion)
         key = kGlobalFilterRegionKey;
+    else if (category == kCategorySelection)
+        key = kGlobalFilterSelectionKey;
 
     QSet<int> values = intSetFromString(PublicVariables::instance().get(key).toString());
     if (category == kCategoryTopology)
@@ -668,6 +673,7 @@ GridEditingWidget::GridEditingWidget(QWidget* parent)
         ui->comboBoxColorMode->addItem(QStringLiteral("按材料类型"), static_cast<int>(ColorMode::Matype));
         ui->comboBoxColorMode->addItem(QStringLiteral("按填筑分层"), static_cast<int>(ColorMode::Layer));
         ui->comboBoxColorMode->addItem(QStringLiteral("按几何分域"), static_cast<int>(ColorMode::Region));
+        ui->comboBoxColorMode->addItem(QStringLiteral("按自定义网格组"), static_cast<int>(ColorMode::Selection));
         const int initialIndex = ui->comboBoxColorMode->findData(
             static_cast<int>(initialMode));
         ui->comboBoxColorMode->setCurrentIndex(initialIndex >= 0 ? initialIndex : 0);
@@ -766,6 +772,7 @@ GridEditingWidget::GridEditingWidget(QWidget* parent)
         {
             if (postResultFilterActive())
                 return;
+            updateMaterialFilterLabels();
             if (m_colorMode == ColorMode::None)
             {
                 m_colorMode = ColorMode::Matype;
@@ -826,13 +833,17 @@ void GridEditingWidget::clearData()
     m_allMatypes.clear();
     m_allLayers.clear();
     m_allRegions.clear();
+    m_allSelections.clear();
     m_regionNames.clear();
+    m_selectionNames.clear();
+    m_cellSelectionIds.clear();
 
     m_filterTopologies.clear();
     m_filterKetypes.clear();
     m_filterMatypes.clear();
     m_filterLayers.clear();
     m_filterRegions.clear();
+    m_filterSelections.clear();
 
     m_colorMode = ColorMode::None;
 
@@ -1000,7 +1011,30 @@ bool GridEditingWidget::cellMatchesFilter(vtkIdType cellId) const
         return checkedValues.contains(value);
     };
 
-    return allowed(m_allTopologies, m_filterTopologies, topology) &&
+    bool selectionAllowed = true;
+    if (!m_allSelections.isEmpty())
+    {
+        const QVector<int> selIds = m_cellSelectionIds.value(cellId);
+        if (selIds.isEmpty())
+        {
+            selectionAllowed = m_filterSelections.contains(0);
+        }
+        else
+        {
+            selectionAllowed = false;
+            for (int sid : selIds)
+            {
+                if (m_filterSelections.contains(sid))
+                {
+                    selectionAllowed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    return selectionAllowed &&
+           allowed(m_allTopologies, m_filterTopologies, topology) &&
            allowed(m_allKetypes, m_filterKetypes, ketype) &&
            allowed(m_allMatypes, m_filterMatypes, matype) &&
            allowed(m_allLayers, m_filterLayers, layer) &&
@@ -1076,7 +1110,8 @@ void GridEditingWidget::cancelPendingFilter()
 QString GridEditingWidget::filterKey() const
 {
     return intSetToString(m_filterTopologies)+'/'+intSetToString(m_filterKetypes)+'/'
-        +intSetToString(m_filterMatypes)+'/'+intSetToString(m_filterLayers)+'/'+intSetToString(m_filterRegions);
+        +intSetToString(m_filterMatypes)+'/'+intSetToString(m_filterLayers)+'/'
+        +intSetToString(m_filterRegions)+'/'+intSetToString(m_filterSelections);
 }
 
 void GridEditingWidget::cacheCurrentView(const QString& key)
@@ -1085,7 +1120,8 @@ void GridEditingWidget::cacheCurrentView(const QString& key)
     for(const auto& view:m_cachedViews)if(view.key==key)return;
     m_cachedViews.append({key,m_viewSurface,m_viewLineGrid});
     const QString allKey=intSetToString(m_allTopologies)+'/'+intSetToString(m_allKetypes)+'/'
-        +intSetToString(m_allMatypes)+'/'+intSetToString(m_allLayers)+'/'+intSetToString(m_allRegions);
+        +intSetToString(m_allMatypes)+'/'+intSetToString(m_allLayers)+'/'
+        +intSetToString(m_allRegions)+'/'+intSetToString(m_allSelections);
     const auto memory=[this] { unsigned long size=0;for(const auto& view:m_cachedViews)
         size+=view.surface->GetActualMemorySize()+view.lines->GetActualMemorySize();return size; };
     while(m_cachedViews.size()>3||(!m_cachedViews.isEmpty()&&memory()>256*1024))
@@ -1118,14 +1154,16 @@ void GridEditingWidget::buildOrUpdateViewGrid()
     const auto source=m_fullGrid;
     const auto generation=m_filterGeneration;
     const auto topologies=m_filterTopologies,ketypes=m_filterKetypes,matypes=m_filterMatypes,
-        layers=m_filterLayers,regions=m_filterRegions;
+        layers=m_filterLayers,regions=m_filterRegions,selections=m_filterSelections;
+    const auto cellSelectionIds=m_cellSelectionIds;
     const bool byTopology=!m_allTopologies.isEmpty(),byKetype=!m_allKetypes.isEmpty(),
-        byMatype=!m_allMatypes.isEmpty(),byLayer=!m_allLayers.isEmpty(),byRegion=!m_allRegions.isEmpty();
+        byMatype=!m_allMatypes.isEmpty(),byLayer=!m_allLayers.isEmpty(),byRegion=!m_allRegions.isEmpty(),
+        bySelection=!m_allSelections.isEmpty();
     struct Result { vtkSmartPointer<vtkPolyData> surface;vtkSmartPointer<vtkUnstructuredGrid> lines;QString error; };
     const auto result=std::make_shared<Result>();
     const auto cancelled=std::make_shared<std::atomic_bool>(false);
-    auto* thread=QThread::create([source,result,cancelled,topologies,ketypes,matypes,layers,regions,
-        byTopology,byKetype,byMatype,byLayer,byRegion] {
+    auto* thread=QThread::create([source,result,cancelled,topologies,ketypes,matypes,layers,regions,selections,
+        cellSelectionIds,byTopology,byKetype,byMatype,byLayer,byRegion,bySelection] {
         try {
             if(cancelled->load())return;
             auto grid=vtkSmartPointer<vtkUnstructuredGrid>::New();grid->ShallowCopy(source);
@@ -1134,7 +1172,8 @@ void GridEditingWidget::buildOrUpdateViewGrid()
             auto* topology=cd->GetArray("TOPOLOGY_TYPE");auto* ketype=cd->GetArray("KETYPE");
             auto* matype=cd->GetArray("MATYPE");auto* layer=cd->GetArray("LAYER");auto* region=cd->GetArray("src_part");
             const bool empty=(byTopology&&topologies.isEmpty())||(byKetype&&ketypes.isEmpty())
-                ||(byMatype&&matypes.isEmpty())||(byLayer&&layers.isEmpty())||(byRegion&&regions.isEmpty());
+                ||(byMatype&&matypes.isEmpty())||(byLayer&&layers.isEmpty())||(byRegion&&regions.isEmpty())
+                ||(bySelection&&selections.isEmpty());
             if(!empty)for(vtkIdType cid=0;cid<grid->GetNumberOfCells();++cid) {
                 if((cid&4095)==0&&cancelled->load())return;
                 if((byTopology&&!topologies.contains(tuple1i(topology,cid,grid->GetCellType(cid))))
@@ -1142,6 +1181,12 @@ void GridEditingWidget::buildOrUpdateViewGrid()
                     ||(byMatype&&!matypes.contains(tuple1i(matype,cid)))
                     ||(byLayer&&!layers.contains(tuple1i(layer,cid)))
                     ||(byRegion&&!regions.contains(tuple1i(region,cid))))continue;
+                if(bySelection) {
+                    const QVector<int> selIds=cellSelectionIds.value(cid);
+                    bool selOk=selIds.isEmpty()?selections.contains(0):false;
+                    if(!selOk)for(int sid:selIds)if(selections.contains(sid)){selOk=true;break;}
+                    if(!selOk)continue;
+                }
                 const int dim=vtkCellTypes::GetDimension(grid->GetCellType(cid));
                 if(dim>=2)surfaceIds->InsertNextId(cid);else if(dim==1)lineIds->InsertNextId(cid);
             }
@@ -1178,17 +1223,21 @@ void GridEditingWidget::buildOrUpdateViewGrid()
 void GridEditingWidget::publishFilter()
 {
     const bool custom=!setEquals(m_allTopologies,m_filterTopologies)||!setEquals(m_allKetypes,m_filterKetypes)
-        ||!setEquals(m_allMatypes,m_filterMatypes)||!setEquals(m_allLayers,m_filterLayers)||!setEquals(m_allRegions,m_filterRegions);
+        ||!setEquals(m_allMatypes,m_filterMatypes)||!setEquals(m_allLayers,m_filterLayers)||!setEquals(m_allRegions,m_filterRegions)
+        ||!setEquals(m_allSelections,m_filterSelections);
     setGlobalValue(kGlobalFilterCustomKey,custom);
     setGlobalValue(kGlobalFilterTopologyKey,intSetToString(m_filterTopologies));
     setGlobalValue(kGlobalFilterKetypeKey,intSetToString(m_filterKetypes));
     setGlobalValue(kGlobalFilterMatypeKey,intSetToString(m_filterMatypes));
     setGlobalValue(kGlobalFilterLayerKey,intSetToString(m_filterLayers));
     setGlobalValue(kGlobalFilterRegionKey,intSetToString(m_filterRegions));
+    if(!m_allSelections.isEmpty())
+        setGlobalValue(kGlobalFilterSelectionKey,intSetToString(m_filterSelections));
     setGlobalValue(kGlobalFilterProjectKey,PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey));
     QVariantMap event{{"custom",custom},{"topology",intSetToString(m_filterTopologies)},
         {"ketype",intSetToString(m_filterKetypes)},{"matype",intSetToString(m_filterMatypes)},
-        {"layer",intSetToString(m_filterLayers)},{"region",intSetToString(m_filterRegions)}};
+        {"layer",intSetToString(m_filterLayers)},{"region",intSetToString(m_filterRegions)},
+        {"selection",intSetToString(m_filterSelections)}};
     EventManager::instance().sendEvent(QStringLiteral("mesh.display.filter.changed"),event);
 }
 
@@ -1257,6 +1306,13 @@ QSet<int> GridEditingWidget::collectVisibleCellInts(const char* arrayName) const
 
 QString GridEditingWidget::displayTextForFilterValue(const QString& category, int value) const
 {
+    if (category == kCategorySelection)
+    {
+        if (value == 0)
+            return QStringLiteral("未分组单元");
+        const QString name = m_selectionNames.value(value);
+        return name.isEmpty() ? QStringLiteral("网格组 %1").arg(value) : name;
+    }
     if (category == kCategoryRegion)
     {
         const QString name = m_regionNames.value(value);
@@ -1325,7 +1381,7 @@ QString GridEditingWidget::displayTextForFilterValue(const QString& category, in
 
     if (category == kCategoryMatype)
     {
-        const MshPickMap pickMap = MeshGridIO::instance().getMeshMap();
+        const MshPickMap& pickMap = MeshGridIO::instance().getMeshMapRef();
         QString name = pickMap.physicalName(value, 3).trimmed();
         if (name.isEmpty())
             name = pickMap.physicalName(value).trimmed();
@@ -1355,6 +1411,32 @@ static bool isDegenerateLegacyConnectivityPattern(int pattern)
     return uniqueCount < 8;
 }
 
+void GridEditingWidget::updateMaterialFilterLabels()
+{
+    auto* tree = ui ? ui->treeWidgetFilterValues : nullptr;
+    if (!tree || postResultFilterActive())
+        return;
+    auto* material = ServiceRegistry::instance().getService<MaterialManagerService>();
+    const auto labels = material ? material->calculationMaterialLabels() : QMap<int, QString>{};
+    const QSignalBlocker block(tree);
+    for (int row = 0; row < tree->topLevelItemCount(); ++row)
+    {
+        auto* group = tree->topLevelItem(row);
+        if (group->data(0, kRoleCategory).toString() != kCategoryMatype)
+            continue;
+        for (int i = 0; i < group->childCount(); ++i)
+        {
+            auto* item = group->child(i);
+            const int id = item->data(0, kRoleValue).toInt();
+            const QString label = labels.value(id);
+            const QString title = label.isEmpty() ? displayTextForFilterValue(kCategoryMatype, id) : label;
+            item->setText(0, title);
+            item->setToolTip(0, tr("%1\n材料编号 %2，单元数量 %3").arg(title).arg(id).arg(item->text(1)));
+        }
+        break;
+    }
+}
+
 void GridEditingWidget::buildFilterTreeFromGrid()
 {
     if (!ui || !ui->treeWidgetFilterValues)
@@ -1371,7 +1453,10 @@ void GridEditingWidget::buildFilterTreeFromGrid()
     QMap<int, int> matypeCounts;
     QMap<int, int> layerCounts;
     QMap<int, int> regionCounts;
+    QMap<int, int> selectionCounts;
     m_regionNames.clear();
+    m_selectionNames.clear();
+    m_cellSelectionIds.clear();
 
     if (postMode)
     {
@@ -1402,6 +1487,38 @@ void GridEditingWidget::buildFilterTreeFromGrid()
             const QString name = QString::fromStdString(names->GetValue(cid)).trimmed();
             if (!name.isEmpty())
                 m_regionNames.insert(region, name);
+        }
+
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        {
+            const QVector<MeshTagSet> selSets = meshSvc->selectionTagSets(false);
+            if (!selSets.isEmpty() && m_fullGrid)
+            {
+                const vtkIdType nCells = m_fullGrid->GetNumberOfCells();
+                for (const MeshTagSet& set : selSets)
+                {
+                    m_selectionNames.insert(set.key.id, set.name);
+                    int validCount = 0;
+                    for (MeshIdType raw : set.cellIds)
+                    {
+                        const vtkIdType cid = static_cast<vtkIdType>(raw);
+                        if (cid < 0 || cid >= nCells)
+                            continue;
+                        m_cellSelectionIds[cid].push_back(set.key.id);
+                        ++validCount;
+                    }
+                    if (validCount > 0)
+                        selectionCounts.insert(set.key.id, validCount);
+                }
+                int ungroupedCount = 0;
+                for (vtkIdType cid = 0; cid < nCells; ++cid)
+                {
+                    if (!m_cellSelectionIds.contains(cid))
+                        ++ungroupedCount;
+                }
+                if (ungroupedCount > 0)
+                    selectionCounts.insert(0, ungroupedCount);
+            }
         }
     }
 
@@ -1437,6 +1554,7 @@ void GridEditingWidget::buildFilterTreeFromGrid()
     m_allMatypes = mapKeysToSet(matypeCounts);
     m_allLayers = mapKeysToSet(layerCounts);
     m_allRegions = mapKeysToSet(regionCounts);
+    m_allSelections = mapKeysToSet(selectionCounts);
 
     if (postMode)
     {
@@ -1481,6 +1599,8 @@ void GridEditingWidget::buildFilterTreeFromGrid()
         m_filterLayers = globalCheckedValues(kCategoryLayer);
         m_filterRegions = PublicVariables::instance().contains(kGlobalFilterRegionKey)
             ? globalCheckedValues(kCategoryRegion) : m_allRegions;
+        m_filterSelections = PublicVariables::instance().contains(kGlobalFilterSelectionKey)
+            ? globalCheckedValues(kCategorySelection) : m_allSelections;
     }
     else
     {
@@ -1489,6 +1609,7 @@ void GridEditingWidget::buildFilterTreeFromGrid()
         m_filterMatypes = m_allMatypes;
         m_filterLayers = m_allLayers;
         m_filterRegions = m_allRegions;
+        m_filterSelections = m_allSelections;
     }
 
     if (!postMode && !showTopologyFilter)
@@ -1506,6 +1627,8 @@ void GridEditingWidget::buildFilterTreeFromGrid()
         group->setText(1, QString::number(counts.size()));
         if (category == kCategoryRegion)
             group->setToolTip(0, QStringLiteral("按几何区域分别显示；同一种材料可以包含多个几何分域。"));
+        else if (category == kCategorySelection)
+            group->setToolTip(0, QStringLiteral("按自定义圈选网格组分别显示或隔离。"));
         group->setData(0, kRoleCategory, category);
         group->setData(0, kRoleIsGroup, true);
         group->setFlags((group->flags() | Qt::ItemIsUserCheckable) &
@@ -1537,6 +1660,8 @@ void GridEditingWidget::buildFilterTreeFromGrid()
                 checked = m_filterLayers.contains(it.key());
             else if (category == kCategoryRegion)
                 checked = m_filterRegions.contains(it.key());
+            else if (category == kCategorySelection)
+                checked = m_filterSelections.contains(it.key());
             child->setCheckState(0, checked ? Qt::Checked : Qt::Unchecked);
         }
 
@@ -1549,11 +1674,13 @@ void GridEditingWidget::buildFilterTreeFromGrid()
             addGroup(kCategoryTopology, QStringLiteral("网格拓扑"), topologyCounts);
         addGroup(kCategoryKetype, QStringLiteral("求解器单元类型"), ketypeCounts);
         addGroup(kCategoryRegion, QStringLiteral("几何分域"), regionCounts);
+        addGroup(kCategorySelection, QStringLiteral("自定义网格组"), selectionCounts);
     }
 
     // 后处理模式只显示结果域：材料 + 分层。网格类型不参与联动。
     addGroup(kCategoryMatype, QStringLiteral("材料类型"), matypeCounts);
     addGroup(kCategoryLayer, QStringLiteral("填筑分层"), layerCounts);
+    updateMaterialFilterLabels();
 
     ui->treeWidgetFilterValues->expandAll();
     ui->treeWidgetFilterValues->resizeColumnToContents(0);
@@ -1656,6 +1783,8 @@ QSet<int> GridEditingWidget::checkedValuesForCategory(const QString& category) c
             return m_allLayers;
         if (category == kCategoryRegion)
             return m_allRegions;
+        if (category == kCategorySelection)
+            return m_allSelections;
     }
 
     return values;
@@ -1669,6 +1798,7 @@ void GridEditingWidget::applyFilterFromTree()
     m_filterMatypes = checkedValuesForCategory(kCategoryMatype);
     m_filterLayers = checkedValuesForCategory(kCategoryLayer);
     m_filterRegions = checkedValuesForCategory(kCategoryRegion);
+    m_filterSelections = checkedValuesForCategory(kCategorySelection);
 
     if (postResultFilterActive())
     {
@@ -1737,6 +1867,7 @@ void GridEditingWidget::onFilterTreeItemChanged(QTreeWidgetItem* item, int colum
     m_filterMatypes = checkedValuesForCategory(kCategoryMatype);
     m_filterLayers = checkedValuesForCategory(kCategoryLayer);
     m_filterRegions = checkedValuesForCategory(kCategoryRegion);
+    m_filterSelections = checkedValuesForCategory(kCategorySelection);
 
     cancelPendingFilter();
     if (ui->checkBoxAutoApply && ui->checkBoxAutoApply->isChecked())
@@ -1822,6 +1953,9 @@ void GridEditingWidget::applyColorMode()
         break;
     case ColorMode::Region:
         arrayName = "src_part";
+        break;
+    case ColorMode::Selection:
+        arrayName = "SELECTION_GROUP";
         break;
     case ColorMode::None:
     default:

@@ -29,7 +29,7 @@ constexpr char kLegacyPostResultRoot[] = "post";
 constexpr char kManifestName[] = "manifest.json";
 constexpr char kLegacyAnalysisManifestFileName[] = "analysis.json";
 // v28: 规范化退化三棱柱/四面体/金字塔单元的外法线朝向，消除特征线提取的内部伪轮廓。
-constexpr int kManifestVersion = 28;
+constexpr int kManifestVersion = 29;
 
 bool resultPackageExists(const QFileInfo& info)
 {

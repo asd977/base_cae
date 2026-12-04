@@ -24,6 +24,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QString>
 #include <QTextStream>
@@ -677,6 +678,21 @@ bool MaterialManager::saveProject()
                     appliedArray.append(matype);
             }
             entryObj.insert(QStringLiteral("applied_matypes"), appliedArray);
+            QJsonArray appliedGroupsArray;
+            for (const DomainKey& gk : entry.appliedGroups)
+            {
+                if (!gk.isValid())
+                    continue;
+                QJsonObject go;
+                go.insert(QStringLiteral("category"), gk.category);
+                go.insert(QStringLiteral("dim"), gk.dim);
+                go.insert(QStringLiteral("id"), gk.id);
+                go.insert(QStringLiteral("order"),
+                          static_cast<qint64>(entry.appliedGroupOrder.value(gk, 0)));
+                appliedGroupsArray.append(go);
+            }
+            if (!appliedGroupsArray.isEmpty())
+                entryObj.insert(QStringLiteral("applied_groups"), appliedGroupsArray);
             const bool hasValidTransition = isComputableMatype(entry.transitionMatype);
             entryObj.insert(QStringLiteral("transition_only"),
                             entry.transitionOnly && hasValidTransition);
@@ -852,6 +868,26 @@ bool MaterialManager::loadProject()
                     if (isComputableMatype(matype))
                         entry.appliedMatypes.insert(matype);
                 }
+                const QJsonArray appliedGroupsArr = entryObj.value(QStringLiteral("applied_groups")).toArray();
+                for (const auto& gv : appliedGroupsArr)
+                {
+                    const QJsonObject go = gv.toObject();
+                    DomainKey gk{
+                        go.value(QStringLiteral("category")).toString().trimmed(),
+                        go.value(QStringLiteral("dim")).toInt(-1),
+                        go.value(QStringLiteral("id")).toInt(0)
+                    };
+                    if (gk.isValid() && !entry.appliedGroups.contains(gk))
+                    {
+                        entry.appliedGroups.push_back(gk);
+                        qint64 order = go.value(QStringLiteral("order")).toInteger(0);
+                        if (order <= 0)
+                            order = ++m_nextGroupOrder;
+                        else
+                            m_nextGroupOrder = qMax(m_nextGroupOrder, order);
+                        entry.appliedGroupOrder.insert(gk, order);
+                    }
+                }
                 const int transitionMatype =
                     entryObj.value(QStringLiteral("transition_matype")).toInt(-1);
                 entry.transitionMatype =
@@ -955,6 +991,7 @@ bool MaterialManager::loadProject()
     }
 
     ensureEntryIds();
+    compileMaterialGroupsToMesh();
     notifyLibraryChanged();
     // 工程打开时会在后台重建条目页面，避免把条目高亮残留到初始状态。
     clearAllMatypeHighlight();
@@ -1228,6 +1265,12 @@ void MaterialManager::loadDefaultLibrary()
     m_previewMatypes.clear();
     m_preDeleteMatypes.clear();
     m_matypeOwnerById.clear();
+    m_selectedGroups.clear();
+    m_previewGroups.clear();
+    m_preDeleteGroups.clear();
+    m_compilingMaterialGroups = false;
+    m_nextGroupOrder = 0;
+    m_groupCoverageCache.clear();
     m_models = createDefaultMaterialModels();
     notifyLibraryChanged();
 }
@@ -1255,6 +1298,12 @@ void MaterialManager::newProjectForPath(const QString& workPath)
     m_previewMatypes.clear();
     m_preDeleteMatypes.clear();
     m_matypeOwnerById.clear();
+    m_selectedGroups.clear();
+    m_previewGroups.clear();
+    m_preDeleteGroups.clear();
+    m_compilingMaterialGroups = false;
+    m_nextGroupOrder = 0;
+    m_groupCoverageCache.clear();
 
     m_materialManagerWidget = new MaterialManagerWidget(this);
     loadDefaultLibrary();
@@ -1523,6 +1572,12 @@ void MaterialManager::setValueStrings(QVector<QStringList> values)
     m_previewMatypes.clear();
     m_preDeleteMatypes.clear();
     m_matypeOwnerById.clear();
+    m_selectedGroups.clear();
+    m_previewGroups.clear();
+    m_preDeleteGroups.clear();
+    m_compilingMaterialGroups = false;
+    m_nextGroupOrder = 0;
+    m_groupCoverageCache.clear();
     if (values.isEmpty())
     {
         loadDefaultLibrary();
@@ -1631,6 +1686,7 @@ void MaterialManager::setValueStrings(QVector<QStringList> values)
     }
 
     ensureEntryIds();
+    compileMaterialGroupsToMesh();
     notifyLibraryChanged();
 }
 
@@ -2153,6 +2209,9 @@ void MaterialManager::removeEntryFromProjectTree(const QString& entryId)
     }
     clearEntryProjectState(entryId);
     rebuildProjectTree();
+    QString note;
+    compileMaterialGroupsToMesh(&note);
+    refreshAllGroupEntryWidgets();
 }
 
 void MaterialManager::clearEntryProjectState(const QString& entryId)
@@ -2175,6 +2234,8 @@ void MaterialManager::clearEntryProjectState(const QString& entryId)
                 m_materialTransitions.end());
         }
         entry->appliedMatypes.clear();
+        entry->appliedGroups.clear();
+        entry->appliedGroupOrder.clear();
         entry->transitionOnly = false;
         entry->transitionMatype = -1;
         syncAutoNumberProperties(model, entry);
@@ -2187,9 +2248,16 @@ void MaterialManager::clearEntryProjectState(const QString& entryId)
             ++it;
     }
     m_addedEntryIds.remove(entryId);
+    m_groupCoverageCache.remove(entryId);
     m_selectedMatypes.remove(entryId);
     m_previewMatypes.remove(entryId);
     m_preDeleteMatypes.remove(entryId);
+    m_selectedGroups.remove(entryId);
+    m_previewGroups.remove(entryId);
+    m_preDeleteGroups.remove(entryId);
+    m_selectedGroups.remove(entryId);
+    m_previewGroups.remove(entryId);
+    m_preDeleteGroups.remove(entryId);
     clearMatypeHighlight(entryId);
 }
 
@@ -2315,11 +2383,39 @@ void MaterialManager::highlightMatypes(const QString& entryId, const QSet<int>& 
         return list.first();
     };
 
+    const bool hasOriginalMatypes =
+        service && !service->availableDomains(QLatin1String(kOriginalMatypeCategory)).isEmpty();
+    auto highlightKeyForGroup = [hasOriginalMatypes](DomainKey key) -> DomainKey
+    {
+        if (hasOriginalMatypes && key.dim >= 2 &&
+            key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+        {
+            key.category = QLatin1String(kOriginalMatypeCategory);
+        }
+        return key;
+    };
+
     QSet<DomainKey> applied;
-    for (int matype : matypes)
-        applied.unite(keysForMatype(matype));
+    MaterialEntry* currentEntry = findEntry(entryId);
+    if (currentEntry && !currentEntry->appliedGroups.isEmpty())
+    {
+        for (const DomainKey& gk : currentEntry->appliedGroups)
+        {
+            if (gk.isValid())
+                applied.insert(highlightKeyForGroup(gk));
+        }
+    }
+    else
+    {
+        for (int matype : matypes)
+            applied.unite(keysForMatype(matype));
+    }
 
     PickManager::instance().setAppliedDomains(domain, uuid, applied);
+
+    const DomainKey selectedGroup = m_selectedGroups.value(entryId);
+    const DomainKey previewGroup = m_previewGroups.value(entryId);
+    const DomainKey preDeleteGroup = m_preDeleteGroups.value(entryId);
 
     const QSet<int> multiSelected = m_selectedMatypeSets.value(entryId);
     if (multiSelected.size() > 1)
@@ -2333,6 +2429,10 @@ void MaterialManager::highlightMatypes(const QString& entryId, const QSet<int>& 
         }
         PickManager::instance().setSelectedDomains(domain, uuid, selKeys);
     }
+    else if (selectedGroup.isValid())
+    {
+        PickManager::instance().setSelectedDomain(domain, uuid, highlightKeyForGroup(selectedGroup));
+    }
     else
     {
         PickManager::instance().setSelectedDomain(
@@ -2344,12 +2444,16 @@ void MaterialManager::highlightMatypes(const QString& entryId, const QSet<int>& 
     PickManager::instance().setPreviewDomain(
         domain,
         uuid,
-        previewMatype > 0 ? preferredKeyForMatype(previewMatype) : DomainKey{});
+        previewGroup.isValid()
+            ? highlightKeyForGroup(previewGroup)
+            : (previewMatype > 0 ? preferredKeyForMatype(previewMatype) : DomainKey{}));
 
     PickManager::instance().setPreDeleteDomain(
         domain,
         uuid,
-        preDeleteMatype > 0 ? preferredKeyForMatype(preDeleteMatype) : DomainKey{});
+        preDeleteGroup.isValid()
+            ? highlightKeyForGroup(preDeleteGroup)
+            : (preDeleteMatype > 0 ? preferredKeyForMatype(preDeleteMatype) : DomainKey{}));
 }
 
 void MaterialManager::refreshMatypeHighlight(const QString& entryId)
@@ -2429,6 +2533,556 @@ bool MaterialManager::assignMatypesToMaterial(const QString& entryId, const QSet
                                               QString* message)
 {
     return applyMatypesToEntry(entryId, matypes, message);
+}
+
+bool MaterialManager::assignGroupToMaterial(const QString& entryId, const DomainKey& groupKey,
+                                            QString* message)
+{
+    auto fail = [message](const QString& text)
+    {
+        if (message)
+            *message = text;
+        return false;
+    };
+    if (!groupKey.isValid())
+        return fail(QStringLiteral("无效的网格组。"));
+    DomainKey normalizedKey = groupKey;
+    if (normalizedKey.category == QLatin1String(kOriginalMatypeCategory))
+        normalizedKey.category = QStringLiteral("MATYPE");
+    if (normalizedKey.category.compare(QStringLiteral("LAYER"), Qt::CaseInsensitive) == 0)
+        return fail(QStringLiteral("施工分层不能直接赋材料，请对自定义网格组或材料分区赋材料。"));
+
+    MaterialModel* model = nullptr;
+    MaterialEntry* entry = findEntry(entryId, &model);
+    if (!entry || !model)
+        return fail(QStringLiteral("未找到目标材料。"));
+    if (entry->transitionOnly)
+        return fail(QStringLiteral("该材料已作为计算阶段材料使用，不能直接施加到网格。"));
+
+    // Transfer ownership if another material entry currently holds this exact normalizedKey.
+    for (auto& otherModel : m_models)
+    {
+        for (auto& otherEntry : otherModel.materials)
+        {
+            if (otherEntry.id == entryId)
+                continue;
+            if (otherEntry.appliedGroups.removeAll(normalizedKey) > 0)
+            {
+                otherEntry.appliedGroupOrder.remove(normalizedKey);
+                if (MaterialEntryWidget* ow = m_entryWidgets.value(otherEntry.id, nullptr))
+                    ow->refreshAppliedMatypes(otherEntry.appliedMatypes, -1);
+                notifyEntryUpdated(otherEntry.id, false);
+            }
+        }
+    }
+
+    if (!entry->appliedGroups.contains(normalizedKey))
+        entry->appliedGroups.push_back(normalizedKey);
+    entry->appliedGroupOrder.insert(normalizedKey, ++m_nextGroupOrder);
+
+    QString overrideNote;
+    if (!compileMaterialGroupsToMesh(&overrideNote))
+    {
+        if (message && overrideNote.isEmpty())
+            *message = QStringLiteral("网格组编译到求解器材料编号失败。");
+        else if (message)
+            *message = overrideNote;
+        return false;
+    }
+
+    setSelectedGroupForEntry(entryId, normalizedKey);
+    setPreviewGroupForEntry(entryId, DomainKey{});
+    setPreDeleteGroupForEntry(entryId, DomainKey{});
+    refreshAllGroupEntryWidgets();
+    notifyEntryUpdated(entryId, false);
+    refreshMatypeHighlight(entryId);
+    EventManager::instance().sendEvent(QStringLiteral("material.assignment.changed"),
+                                       {{QStringLiteral("entryId"), entryId}});
+
+    if (message)
+    {
+        const QString matName = entry->name.trimmed().isEmpty()
+            ? QStringLiteral("未命名材料")
+            : entry->name.trimmed();
+        const MaterialGroupCoverageInfo cov = groupCoverageForEntry(entryId, normalizedKey);
+        if (cov.totalCells > 0 && cov.effectiveCells < cov.totalCells && !cov.overriddenByNames.isEmpty())
+        {
+            *message = QStringLiteral("已将网格组分配到「%1」（生效 %2/%3 单元，当前被自定义组所属材料 %4 覆盖）。")
+                           .arg(matName)
+                           .arg(cov.effectiveCells)
+                           .arg(cov.totalCells)
+                           .arg(cov.overriddenByNames.join(QStringLiteral("、")));
+        }
+        else if (!overrideNote.isEmpty())
+        {
+            *message = QStringLiteral("已将网格组分配到「%1」（生效 %2 单元）。%3")
+                           .arg(matName)
+                           .arg(cov.effectiveCells)
+                           .arg(overrideNote);
+        }
+        else
+        {
+            *message = cov.totalCells > 0
+                ? QStringLiteral("已将网格组分配到「%1」（生效 %2 单元）。").arg(matName).arg(cov.effectiveCells)
+                : QStringLiteral("已将网格组分配到「%1」。").arg(matName);
+        }
+    }
+    return true;
+}
+
+bool MaterialManager::promoteGroupPriority(const QString& entryId, const DomainKey& groupKey,
+                                          QString* message)
+{
+    MaterialModel* model = nullptr;
+    MaterialEntry* entry = findEntry(entryId, &model);
+    if (!entry || !model || !entry->appliedGroups.contains(groupKey))
+    {
+        if (message)
+            *message = QStringLiteral("未找到要置顶优先级的网格组。");
+        return false;
+    }
+
+    entry->appliedGroupOrder.insert(groupKey, ++m_nextGroupOrder);
+
+    QString note;
+    if (!compileMaterialGroupsToMesh(&note))
+    {
+        if (message)
+            *message = note;
+        return false;
+    }
+
+    setSelectedGroupForEntry(entryId, groupKey);
+    refreshAllGroupEntryWidgets();
+    notifyEntryUpdated(entryId, false);
+    refreshMatypeHighlight(entryId);
+    EventManager::instance().sendEvent(QStringLiteral("material.assignment.changed"),
+                                       {{QStringLiteral("entryId"), entryId}});
+
+    if (message)
+    {
+        const MaterialGroupCoverageInfo cov = groupCoverageForEntry(entryId, groupKey);
+        *message = QStringLiteral("已置顶优先顺序（生效 %1/%2 单元）。")
+                       .arg(cov.effectiveCells)
+                       .arg(cov.totalCells);
+    }
+    return true;
+}
+
+MaterialGroupCoverageInfo MaterialManager::groupCoverageForEntry(const QString& entryId,
+                                                                 const DomainKey& groupKey) const
+{
+    return m_groupCoverageCache.value(entryId).value(groupKey);
+}
+
+QString MaterialManager::formatGroupCoverageSuffix(const QString& entryId,
+                                                   const DomainKey& groupKey) const
+{
+    const MaterialGroupCoverageInfo info = groupCoverageForEntry(entryId, groupKey);
+    if (info.totalCells <= 0)
+        return QString();
+    if (info.effectiveCells >= info.totalCells)
+        return QStringLiteral("（%1 单元）").arg(info.totalCells);
+    if (info.overriddenByNames.isEmpty())
+        return QStringLiteral("（生效 %1/%2）").arg(info.effectiveCells).arg(info.totalCells);
+    return QStringLiteral("（生效 %1/%2，被%3覆盖）")
+        .arg(info.effectiveCells)
+        .arg(info.totalCells)
+        .arg(info.overriddenByNames.join(QStringLiteral("、")));
+}
+
+void MaterialManager::refreshAllGroupEntryWidgets()
+{
+    for (auto it = m_entryWidgets.constBegin(); it != m_entryWidgets.constEnd(); ++it)
+    {
+        MaterialEntryWidget* w = it.value();
+        if (!w)
+            continue;
+        if (MaterialEntry* e = findEntry(it.key(), nullptr))
+        {
+            if (e->appliedGroups.isEmpty() && it.key().isEmpty())
+                continue;
+            w->refreshAppliedMatypes(e->appliedMatypes, m_selectedMatypes.value(e->id, -1));
+        }
+    }
+}
+
+QString MaterialManager::assignedMaterialLabelForGroup(const DomainKey& groupKey) const
+{
+    if (!groupKey.isValid())
+        return QString();
+    for (const auto& model : m_models)
+    {
+        for (const auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id))
+                continue;
+            if (entry.appliedGroups.contains(groupKey))
+                return entry.name.trimmed().isEmpty() ? QStringLiteral("未命名材料") : entry.name.trimmed();
+        }
+    }
+    // Fallback for legacy MATYPE-only assignments when groupKey itself is MATYPE or single REGION.
+    if (groupKey.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+    {
+        for (const auto& model : m_models)
+        {
+            for (const auto& entry : model.materials)
+            {
+                if (m_addedEntryIds.contains(entry.id) && entry.appliedMatypes.contains(groupKey.id))
+                    return entry.name.trimmed().isEmpty() ? QStringLiteral("未命名材料") : entry.name.trimmed();
+            }
+        }
+    }
+    return QString();
+}
+
+bool MaterialManager::removeGroupFromEntry(const QString& entryId, const DomainKey& groupKey)
+{
+    MaterialModel* model = nullptr;
+    MaterialEntry* entry = findEntry(entryId, &model);
+    if (!entry || !model)
+        return false;
+    if (entry->appliedGroups.removeAll(groupKey) <= 0)
+        return false;
+    entry->appliedGroupOrder.remove(groupKey);
+
+    if (entry->appliedGroups.isEmpty())
+    {
+        for (int m : entry->appliedMatypes)
+        {
+            if (m_matypeOwnerById.value(m) == entryId)
+                m_matypeOwnerById.remove(m);
+        }
+        entry->appliedMatypes.clear();
+        syncAutoNumberProperties(model, entry);
+    }
+
+    QString note;
+    compileMaterialGroupsToMesh(&note);
+    refreshAllGroupEntryWidgets();
+    notifyEntryUpdated(entryId, false);
+    refreshMatypeHighlight(entryId);
+    EventManager::instance().sendEvent(QStringLiteral("material.assignment.changed"),
+                                       {{QStringLiteral("entryId"), entryId}});
+    return true;
+}
+
+bool MaterialManager::compileMaterialGroupsToMesh(QString* conflictSummary)
+{
+    if (conflictSummary)
+        conflictSummary->clear();
+    m_groupCoverageCache.clear();
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!meshSvc)
+        return true;
+
+    QList<MaterialEntry*> activeEntries;
+    QHash<MaterialEntry*, MaterialModel*> entryModelMap;
+    for (auto& model : m_models)
+    {
+        for (auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id) || entry.appliedGroups.isEmpty())
+                continue;
+            activeEntries.push_back(&entry);
+            entryModelMap.insert(&entry, &model);
+        }
+    }
+    if (activeEntries.isEmpty())
+    {
+        if (!meshSvc->getVtkUnstructuredGrid())
+            return true;
+        QScopedValueRollback<bool> guard(m_compilingMaterialGroups, true);
+        return meshSvc->applyCompiledMatypesToSolidCells({}, conflictSummary);
+    }
+
+    // Collect non-solid (dim=1) line MATYPEs so they are preserved and never reused as compiled solid IDs.
+    QSet<int> lineMatypes;
+    if (auto lineGrid = meshSvc->getVtkUnstructuredGridLine())
+    {
+        if (auto* arr = lineGrid->GetCellData() ? lineGrid->GetCellData()->GetArray("MATYPE") : nullptr)
+        {
+            const vtkIdType n = arr->GetNumberOfTuples();
+            for (vtkIdType i = 0; i < n; ++i)
+            {
+                const int m = static_cast<int>(std::llround(arr->GetTuple1(i)));
+                if (isComputableMatype(m))
+                    lineMatypes.insert(m);
+            }
+        }
+    }
+
+    QSet<int> usedMatypes = lineMatypes;
+    for (const auto& model : m_models)
+    {
+        for (const auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id))
+                continue;
+            if (entry.transitionOnly && isComputableMatype(entry.transitionMatype))
+                usedMatypes.insert(entry.transitionMatype);
+            if (entry.appliedGroups.isEmpty())
+            {
+                for (int m : entry.appliedMatypes)
+                    usedMatypes.insert(m);
+            }
+        }
+    }
+
+    QHash<MaterialEntry*, int> resolvedMatype;
+    for (MaterialEntry* entry : activeEntries)
+    {
+        int chosen = -1;
+        QList<int> existing = entry->appliedMatypes.values();
+        std::sort(existing.begin(), existing.end());
+        for (int m : existing)
+        {
+            if (m >= 3 && m <= MAX_SOLVER_MATYPE && !usedMatypes.contains(m))
+            {
+                chosen = m;
+                break;
+            }
+        }
+        if (chosen < 0)
+        {
+            for (int cand = 3; cand <= MAX_SOLVER_MATYPE; ++cand)
+            {
+                if (!usedMatypes.contains(cand))
+                {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+        if (chosen < 0)
+        {
+            if (conflictSummary)
+                *conflictSummary = QStringLiteral("可用求解器材料编号 (3..300) 已耗尽。");
+            return false;
+        }
+        usedMatypes.insert(chosen);
+        resolvedMatype.insert(entry, chosen);
+
+        // Preserve any non-solid (dim=1) MATYPEs while updating solid compiled MATYPE and owner map.
+        QSet<int> nextMatypes;
+        for (int m : entry->appliedMatypes)
+        {
+            if (lineMatypes.contains(m))
+                nextMatypes.insert(m);
+        }
+        nextMatypes.insert(chosen);
+        if (entry->appliedMatypes != nextMatypes)
+        {
+            for (int oldM : entry->appliedMatypes)
+            {
+                if (!nextMatypes.contains(oldM) && m_matypeOwnerById.value(oldM) == entry->id)
+                    m_matypeOwnerById.remove(oldM);
+            }
+            entry->appliedMatypes = nextMatypes;
+            m_matypeOwnerById.insert(chosen, entry->id);
+            syncAutoNumberProperties(entryModelMap.value(entry), entry);
+        }
+        else
+        {
+            m_matypeOwnerById.insert(chosen, entry->id);
+        }
+    }
+
+    struct GroupAssignmentItem
+    {
+        MaterialEntry* entry = nullptr;
+        DomainKey groupKey;
+        qint64 order = 0;
+        int matId = 0;
+        QString ownerName;
+        QVector<MeshIdType> cells;
+    };
+
+    QVector<GroupAssignmentItem> tier1Items;
+    QVector<GroupAssignmentItem> tier2Items;
+    for (MaterialEntry* entry : activeEntries)
+    {
+        const int matId = resolvedMatype.value(entry);
+        const QString myName = entry->name.trimmed().isEmpty()
+            ? QStringLiteral("未命名材料")
+            : entry->name.trimmed();
+        for (const DomainKey& gk : entry->appliedGroups)
+        {
+            if (!gk.isValid())
+                continue;
+            qint64 order = entry->appliedGroupOrder.value(gk, 0);
+            if (order <= 0)
+            {
+                order = ++m_nextGroupOrder;
+                entry->appliedGroupOrder.insert(gk, order);
+            }
+            GroupAssignmentItem item;
+            item.entry = entry;
+            item.groupKey = gk;
+            item.order = order;
+            item.matId = matId;
+            item.ownerName = myName;
+            if (gk.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0)
+            {
+                item.cells = meshSvc->cellIdsOfTag({gk.category, gk.dim, gk.id});
+                tier2Items.push_back(std::move(item));
+            }
+            else
+            {
+                if (gk.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+                {
+                    item.cells = meshSvc->cellIdsOfTag({QLatin1String(kOriginalMatypeCategory), gk.dim, gk.id});
+                }
+                else
+                {
+                    const QSet<MeshIdType> set = meshSvc->domainCells(gk);
+                    item.cells.reserve(set.size());
+                    for (MeshIdType cid : set)
+                        item.cells.push_back(cid);
+                }
+                tier1Items.push_back(std::move(item));
+            }
+        }
+    }
+
+    auto itemLess = [](const GroupAssignmentItem& a, const GroupAssignmentItem& b)
+    {
+        if (a.order != b.order)
+            return a.order < b.order;
+        if (a.entry->id != b.entry->id)
+            return a.entry->id < b.entry->id;
+        if (a.groupKey.category != b.groupKey.category)
+            return a.groupKey.category < b.groupKey.category;
+        if (a.groupKey.dim != b.groupKey.dim)
+            return a.groupKey.dim < b.groupKey.dim;
+        return a.groupKey.id < b.groupKey.id;
+    };
+    std::sort(tier1Items.begin(), tier1Items.end(), itemLess);
+    std::sort(tier2Items.begin(), tier2Items.end(), itemLess);
+
+    QHash<MeshIdType, int> cellMatypes;
+    QHash<MeshIdType, QString> cellOwnerEntryId;
+    QHash<MeshIdType, QString> cellOwnerName;
+    QHash<MeshIdType, bool> cellIsTier2;
+
+    // Tier 1: Background / initial source domains in priority order.
+    for (const GroupAssignmentItem& item : tier1Items)
+    {
+        for (MeshIdType cid : item.cells)
+        {
+            cellMatypes.insert(cid, item.matId);
+            cellOwnerEntryId.insert(cid, item.entry->id);
+            cellOwnerName.insert(cid, item.ownerName);
+            cellIsTier2.insert(cid, false);
+        }
+    }
+
+    // Tier 2: Custom Selection groups override background domains and earlier Selection groups.
+    int overriddenTier2Cells = 0;
+    QSet<QString> overridePairs;
+    for (const GroupAssignmentItem& item : tier2Items)
+    {
+        for (MeshIdType cid : item.cells)
+        {
+            const QString prevOwner = cellOwnerEntryId.value(cid);
+            if (cellIsTier2.value(cid, false) && !prevOwner.isEmpty() && prevOwner != item.entry->id)
+            {
+                ++overriddenTier2Cells;
+                overridePairs.insert(QStringLiteral("「%1」覆盖「%2」").arg(item.ownerName, cellOwnerName.value(cid)));
+            }
+            cellMatypes.insert(cid, item.matId);
+            cellOwnerEntryId.insert(cid, item.entry->id);
+            cellOwnerName.insert(cid, item.ownerName);
+            cellIsTier2.insert(cid, true);
+        }
+    }
+
+    const auto computeCoverage = [&](const GroupAssignmentItem& item)
+    {
+        MaterialGroupCoverageInfo info;
+        info.totalCells = item.cells.size();
+        QSet<QString> blockers;
+        for (MeshIdType cid : item.cells)
+        {
+            const QString finalOwner = cellOwnerEntryId.value(cid);
+            if (finalOwner == item.entry->id)
+                ++info.effectiveCells;
+            else if (!finalOwner.isEmpty())
+                blockers.insert(QStringLiteral("「%1」").arg(cellOwnerName.value(cid)));
+        }
+        info.overriddenByNames = blockers.values();
+        std::sort(info.overriddenByNames.begin(), info.overriddenByNames.end());
+        m_groupCoverageCache[item.entry->id].insert(item.groupKey, info);
+    };
+    for (const GroupAssignmentItem& item : tier1Items)
+        computeCoverage(item);
+    for (const GroupAssignmentItem& item : tier2Items)
+        computeCoverage(item);
+
+    if (overriddenTier2Cells > 0 && conflictSummary)
+    {
+        QStringList pairs = overridePairs.values();
+        pairs.sort();
+        *conflictSummary = QStringLiteral("重叠自定义组共 %1 个单元已按优先级顺序覆盖生效（%2）。")
+                               .arg(overriddenTier2Cells)
+                               .arg(pairs.join(QStringLiteral("、")));
+    }
+
+
+    QScopedValueRollback<bool> guard(m_compilingMaterialGroups, true);
+    QString applyErr;
+    if (!meshSvc->applyCompiledMatypesToSolidCells(cellMatypes, &applyErr))
+    {
+        if (conflictSummary && !applyErr.isEmpty())
+            *conflictSummary = applyErr;
+        return false;
+    }
+    return true;
+}
+
+void MaterialManager::setSelectedGroupForEntry(const QString& entryId, const DomainKey& key)
+{
+    if (entryId.isEmpty())
+        return;
+    if (key.isValid())
+        m_selectedGroups.insert(entryId, key);
+    else
+        m_selectedGroups.remove(entryId);
+}
+
+void MaterialManager::setPreviewGroupForEntry(const QString& entryId, const DomainKey& key)
+{
+    if (entryId.isEmpty())
+        return;
+    if (key.isValid())
+        m_previewGroups.insert(entryId, key);
+    else
+        m_previewGroups.remove(entryId);
+}
+
+void MaterialManager::setPreDeleteGroupForEntry(const QString& entryId, const DomainKey& key)
+{
+    if (entryId.isEmpty())
+        return;
+    if (key.isValid())
+        m_preDeleteGroups.insert(entryId, key);
+    else
+        m_preDeleteGroups.remove(entryId);
+}
+
+DomainKey MaterialManager::selectedGroupForEntry(const QString& entryId) const
+{
+    return m_selectedGroups.value(entryId);
+}
+
+DomainKey MaterialManager::previewGroupForEntry(const QString& entryId) const
+{
+    return m_previewGroups.value(entryId);
+}
+
+DomainKey MaterialManager::preDeleteGroupForEntry(const QString& entryId) const
+{
+    return m_preDeleteGroups.value(entryId);
 }
 
 bool MaterialManager::applyMatypesToEntry(const QString& entryId, const QSet<int>& matypes,
@@ -2625,25 +3279,92 @@ bool MaterialManager::mergeEntryIntoEntry(const QString& sourceEntryId, const QS
 
 void MaterialManager::onMeshGroupsChanged()
 {
-    const QSet<int> currentMatypes = availableMatypes();
+    if (m_compilingMaterialGroups)
+        return;
+
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    bool hasAppliedGroups = false;
+    bool hasStaleSelection = false;
+    bool prunedDeletedGroups = false;
+    QSet<int> existingSelectionIds;
+    QSet<int> staleSelectionIds;
+    if (meshSvc)
+    {
+        for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+        {
+            existingSelectionIds.insert(set.key.id);
+            if (set.stale)
+                staleSelectionIds.insert(set.key.id);
+        }
+    }
+
+    QSet<int> currentMatypes = availableMatypes();
+    if (meshSvc)
+    {
+        // A covered legacy material may be needed again when a group shrinks.
+        for (const DomainKey& key : meshSvc->availableDomains(QLatin1String(kOriginalMatypeCategory)))
+            currentMatypes.insert(key.id);
+    }
     for (auto& mdl : m_models)
     {
         for (auto& entry : mdl.materials)
         {
             if (!m_addedEntryIds.contains(entry.id))
                 continue;
-            QSet<int> validApplied;
-            for (int m : entry.appliedMatypes)
+            if (!entry.appliedGroups.isEmpty())
             {
-                if (currentMatypes.contains(m))
-                    validApplied.insert(m);
-                else if (m_matypeOwnerById.value(m) == entry.id)
-                    m_matypeOwnerById.remove(m);
+                for (auto it = entry.appliedGroups.begin(); it != entry.appliedGroups.end();)
+                {
+                    if (it->category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+                        !existingSelectionIds.contains(it->id))
+                    {
+                        entry.appliedGroupOrder.remove(*it);
+                        it = entry.appliedGroups.erase(it);
+                        prunedDeletedGroups = true;
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+                if (entry.appliedGroups.isEmpty())
+                {
+                    for (int m : entry.appliedMatypes)
+                    {
+                        if (m_matypeOwnerById.value(m) == entry.id)
+                            m_matypeOwnerById.remove(m);
+                    }
+                    entry.appliedMatypes.clear();
+                    syncAutoNumberProperties(&mdl, &entry);
+                }
+                else
+                {
+                    hasAppliedGroups = true;
+                    for (const DomainKey& gk : entry.appliedGroups)
+                    {
+                        if (gk.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+                            staleSelectionIds.contains(gk.id))
+                        {
+                            hasStaleSelection = true;
+                        }
+                    }
+                }
             }
-            if (validApplied != entry.appliedMatypes)
+            else
             {
-                entry.appliedMatypes = validApplied;
-                syncAutoNumberProperties(&mdl, &entry);
+                QSet<int> validApplied;
+                for (int m : entry.appliedMatypes)
+                {
+                    if (currentMatypes.contains(m))
+                        validApplied.insert(m);
+                    else if (m_matypeOwnerById.value(m) == entry.id)
+                        m_matypeOwnerById.remove(m);
+                }
+                if (validApplied != entry.appliedMatypes)
+                {
+                    entry.appliedMatypes = validApplied;
+                    syncAutoNumberProperties(&mdl, &entry);
+                }
             }
             if (MaterialEntryWidget* w = m_entryWidgets.value(entry.id, nullptr))
             {
@@ -2652,6 +3373,12 @@ void MaterialManager::onMeshGroupsChanged()
             }
         }
     }
+    if ((hasAppliedGroups || prunedDeletedGroups) && !hasStaleSelection)
+    {
+        QString note;
+        compileMaterialGroupsToMesh(&note);
+    }
+    refreshAllGroupEntryWidgets();
     if (!m_pickUuid.isEmpty())
         refreshMatypeHighlight(m_pickUuid);
 }
@@ -2830,6 +3557,54 @@ void MaterialManager::refreshEntryWidgetMatypes(const QString& entryId, const QS
 bool MaterialManager::generateCaculateFile(
     const QMap<int, int>& damDynamicSourceMappings)
 {
+    // Compile any group-based material assignments before exporting IMAT.DAT,
+    // blocking if any referenced Selection group became stale after remeshing
+    // or if two materials conflict on custom Selection groups.
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+    {
+        QSet<int> staleIds;
+        QHash<int, QString> staleNames;
+        for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+        {
+            if (set.stale)
+            {
+                staleIds.insert(set.key.id);
+                staleNames.insert(set.key.id, set.name);
+            }
+        }
+        bool anyGroupBased = false;
+        for (const auto& model : m_models)
+        {
+            for (const auto& entry : model.materials)
+            {
+                if (!m_addedEntryIds.contains(entry.id) || entry.appliedGroups.isEmpty())
+                    continue;
+                anyGroupBased = true;
+                for (const DomainKey& gk : entry.appliedGroups)
+                {
+                    if (gk.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+                        staleIds.contains(gk.id))
+                    {
+                        QMessageBox::warning(
+                            nullptr, QStringLiteral("网格组待确认"),
+                            QStringLiteral("材料「%1」引用的网格组「%2」在重新划分网格后已失效，请先在「网格分组」页面重新圈选保存后再计算。")
+                                .arg(entry.name, staleNames.value(gk.id)));
+                        return false;
+                    }
+                }
+            }
+        }
+        if (anyGroupBased)
+        {
+            QString errNote;
+            if (!compileMaterialGroupsToMesh(&errNote))
+            {
+                QMessageBox::warning(nullptr, QStringLiteral("材料网格组错误"), errNote);
+                return false;
+            }
+        }
+    }
+
     // ===== 1) 收集：只要“已添加到工程 + 关联了 MATYPE”的材料，并建立 matype ->
     // (model, entry) 映射 =====
     struct MatInfo
@@ -5302,6 +6077,9 @@ void MaterialManager::clearMatypeHighlight(const QString& entryId)
 
     m_previewMatypes.remove(entryId);
     m_preDeleteMatypes.remove(entryId);
+    m_selectedGroups.remove(entryId);
+    m_previewGroups.remove(entryId);
+    m_preDeleteGroups.remove(entryId);
 
     const QString domain = m_pickDomain.isEmpty() ? QStringLiteral("MaterialManager") : m_pickDomain;
     const QString uuid = m_pickUuid.isEmpty() ? entryId : m_pickUuid;
@@ -5312,6 +6090,9 @@ void MaterialManager::clearAllMatypeHighlight()
 {
     m_previewMatypes.clear();
     m_preDeleteMatypes.clear();
+    m_selectedGroups.clear();
+    m_previewGroups.clear();
+    m_preDeleteGroups.clear();
     const QString domain = m_pickDomain.isEmpty() ? QStringLiteral("MaterialManager") : m_pickDomain;
     if (m_pickUuid.isEmpty())
         PickManager::instance().clearDomainSelection(domain);

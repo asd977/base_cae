@@ -166,8 +166,17 @@ int SlopeExcavationSettings::addStage(const QJsonObject& state, bool emitSignals
     // 级次顺序由工程树子节点顺序统一决定，禁用页内重复的层号编辑框。
     if (auto* spin = page->findChild<QSpinBox*>(QStringLiteral("excavationLayerSpinBox")))
         spin->setEnabled(false);
+    connect(page, &CaveExcavationBodyPage::selectionChanged, this, [this]()
+    {
+        if (!m_loading)
+        {
+            refreshStageCoverageHints();
+            refreshSummary();
+        }
+    });
     m_stages.push_back(page);
     renumberStages();
+    refreshStageCoverageHints();
     refreshSummary();
     if (emitSignals && !m_loading)
         emit structureChanged();
@@ -186,6 +195,7 @@ bool SlopeExcavationSettings::removeStage(int index, bool emitSignals)
         delete page;
     }
     renumberStages();
+    refreshStageCoverageHints();
     refreshSummary();
     if (emitSignals && !m_loading)
         emit structureChanged();
@@ -200,6 +210,7 @@ bool SlopeExcavationSettings::moveStage(int index, int delta, bool emitSignals)
         return false;
     m_stages.swapItemsAt(index, target);
     renumberStages();
+    refreshStageCoverageHints();
     refreshSummary();
     if (emitSignals && !m_loading)
         emit structureChanged();
@@ -213,6 +224,42 @@ void SlopeExcavationSettings::renumberStages()
         if (m_stages.at(i))
             m_stages.at(i)->setExcavationLayer(-i - 1);
     }
+}
+
+void SlopeExcavationSettings::refreshStageCoverageHints()
+{
+    QHash<int, QString> cumulativeOwners;
+    for (int i = 0; i < m_stages.size(); ++i)
+    {
+        CaveExcavationBodyPage* page = m_stages.at(i);
+        if (!page)
+            continue;
+        page->setEarlierStageElementOwners(cumulativeOwners);
+        const QString stageTitle = QStringLiteral("「开挖级 %1」").arg(i + 1);
+        for (int eid : page->selectedElementIds())
+        {
+            if (!cumulativeOwners.contains(eid))
+                cumulativeOwners.insert(eid, stageTitle);
+        }
+    }
+}
+
+QString SlopeExcavationSettings::staleGroupWarning() const
+{
+    for (int i = 0; i < m_stages.size(); ++i)
+    {
+        CaveExcavationBodyPage* page = m_stages.at(i);
+        if (!page)
+            continue;
+        const QStringList staleNames = page->staleSelectedGroupNames();
+        if (!staleNames.isEmpty())
+        {
+            return QStringLiteral("开挖级 %1 引用的网格组（%2）在重新划分网格后已失效，请先在「网格分组」重新圈选保存后再计算。")
+                .arg(i + 1)
+                .arg(staleNames.join(QStringLiteral("、")));
+        }
+    }
+    return QString();
 }
 
 void SlopeExcavationSettings::refreshSummary()
@@ -244,6 +291,7 @@ void SlopeExcavationSettings::updateState()
 
 void SlopeExcavationSettings::enter()
 {
+    refreshStageCoverageHints();
     refreshSummary();
 }
 
@@ -299,6 +347,7 @@ void SlopeExcavationSettings::load(const QJsonObject& state)
         m_enabled->setChecked(state.value(QStringLiteral("enabled")).toBool(false));
 
     m_loading = false;
+    refreshStageCoverageHints();
     updateState();
     emit structureChanged();
 }

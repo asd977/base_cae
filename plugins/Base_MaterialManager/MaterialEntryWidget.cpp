@@ -712,6 +712,75 @@ void updateConditionalParameterVisibility(const QString& modelKey, const Materia
                excavationState == QStringLiteral("1"));
 }
 
+bool isLineMaterialModel(const QString& modelKey)
+{
+    return modelKey == QStringLiteral("huangjinping_bar_element") ||
+           modelKey == QStringLiteral("planar_elastic_beam");
+}
+
+QString encodeGroupKey(const DomainKey& key)
+{
+    if (!key.isValid())
+        return QString();
+    return QStringLiteral("%1|%2|%3").arg(key.category).arg(key.dim).arg(key.id);
+}
+
+DomainKey decodeGroupKey(const QVariant& data)
+{
+    if (data.typeId() != QMetaType::QString)
+        return DomainKey{};
+    const QString s = data.toString();
+    const QStringList parts = s.split(QLatin1Char('|'));
+    if (parts.size() != 3)
+        return DomainKey{};
+    bool okDim = false;
+    bool okId = false;
+    const int dim = parts[1].toInt(&okDim);
+    const int id = parts[2].toInt(&okId);
+    if (!okDim || !okId)
+        return DomainKey{};
+    DomainKey key{parts[0], dim, id};
+    return key.isValid() ? key : DomainKey{};
+}
+
+DomainKey normalizeMaterialBindingKey(DomainKey key)
+{
+    if (key.category == QLatin1String(kOriginalMatypeCategory))
+        key.category = QStringLiteral("MATYPE");
+    return key;
+}
+
+DomainKey resolveMaterialSourceLookupKey(MeshModuleControllerService& meshSvc, DomainKey key)
+{
+    if (key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0 &&
+        key.dim >= 2 &&
+        !meshSvc.availableDomains(QLatin1String(kOriginalMatypeCategory)).isEmpty())
+    {
+        key.category = QLatin1String(kOriginalMatypeCategory);
+    }
+    return key;
+}
+
+QString groupKeyDisplayText(const DomainKey& key)
+{
+    if (!key.isValid())
+        return QString();
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!meshSvc)
+        return QStringLiteral("%1=%2").arg(key.category).arg(key.id);
+
+    const DomainKey lookupKey = resolveMaterialSourceLookupKey(*meshSvc, key);
+    const QString rawName = meshSvc->domainDisplayText(lookupKey).trimmed();
+    const int count = meshSvc->domainCells(lookupKey).size();
+    const bool isSelection = key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0;
+    const QString base = rawName.isEmpty()
+        ? QStringLiteral("%1 %2").arg(isSelection ? QStringLiteral("网格组") : key.category).arg(key.id)
+        : rawName;
+    if (isSelection)
+        return QStringLiteral("[网格组] %1 (%2 单元)").arg(base).arg(count);
+    return QStringLiteral("%1 (%2 单元)").arg(base).arg(count);
+}
+
 QString matypeDisplayText(int matype, const MshPickMap* pickMap = nullptr)
 {
     if (!isComputableMatype(matype))
@@ -838,8 +907,15 @@ void MaterialEntryWidget::beforeUnload()
                &MaterialEntryWidget::onViewContextMenu);
 
     m_selectedViewMatypes.clear();
+    m_selectedViewGroups.clear();
+    m_preDeleteGroup = DomainKey{};
     if (m_materialManager)
+    {
         m_materialManager->setSelectedMatypesForEntry(m_entryId, {});
+        m_materialManager->setSelectedGroupForEntry(m_entryId, DomainKey{});
+        m_materialManager->setPreviewGroupForEntry(m_entryId, DomainKey{});
+        m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
+    }
 
     pm.setAppliedDomains(getPageType(), m_uuid, QSet<DomainKey>{});
     pm.setSelectedDomain(getPageType(), m_uuid, DomainKey{});
@@ -1336,8 +1412,20 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
                        "点击后再按“施加到网格”确认。编号 1 不参加计算；编号 2 为保留编号。"));
     m_matypeCombo->addItem(QStringLiteral("未选择"), QVariant());
     m_matypeOptionsLoaded = false;
-    for (int value : appliedList)
-        appendMatypeOption(value);
+    if (!isLineMaterialModel(m_modelKey) && entry && !entry->appliedGroups.isEmpty())
+    {
+        for (const DomainKey& gk : entry->appliedGroups)
+        {
+            const QString enc = encodeGroupKey(gk);
+            if (!enc.isEmpty() && m_matypeCombo->findData(enc) < 0)
+                m_matypeCombo->addItem(groupKeyDisplayText(gk), enc);
+        }
+    }
+    else
+    {
+        for (int value : appliedList)
+            appendMatypeOption(value);
+    }
 
     connect(m_matypeCombo, &CustomComboBox::itemHovered, this,
             &MaterialEntryWidget::onMatypeHovered);
@@ -1361,8 +1449,10 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
             &MaterialEntryWidget::onApplyMatypeClicked);
 
     assignmentForm->addRow(
-        createParameterLabel(QStringLiteral("材料编号"),
-                             QStringLiteral("对应求解器 MATYPE，用于把材料与网格区域建立关联。"),
+        createParameterLabel(!isLineMaterialModel(m_modelKey)
+                                 ? QStringLiteral("应用网格组")
+                                 : QStringLiteral("材料编号"),
+                             QStringLiteral("支持选择自定义圈选网格组或原始网格域，自动映射求解器 MATYPE。"),
                              assignmentCard),
         m_matypeCombo);
 
@@ -1404,11 +1494,57 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     m_appliedMatypesList->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_appliedMatypesList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_appliedMatypesList->setUniformItemSizes(true);
-    m_appliedMatypesList->setToolTip(QStringLiteral("当前材料已经关联的网格区域。"));
-    for (int value : appliedList)
+    m_appliedMatypesList->setToolTip(QStringLiteral("当前材料已经关联的网格组或区域；右键可置顶优先顺序或移除。"));
+    m_appliedMatypesList->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_appliedMatypesList, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos)
+            {
+                if (!m_appliedMatypesList || !m_materialManager)
+                    return;
+                QListWidgetItem* item = m_appliedMatypesList->itemAt(pos);
+                if (!item)
+                    return;
+                m_appliedMatypesList->setCurrentItem(item);
+                const DomainKey gk = decodeGroupKey(item->data(Qt::UserRole));
+                if (!gk.isValid())
+                    return;
+
+                QMenu menu(this);
+                if (gk.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0)
+                {
+                    menu.addAction(QStringLiteral("置顶优先（覆盖其他重叠组）"), this, [this, gk]()
+                    {
+                        m_materialManager->promoteGroupPriority(m_entryId, gk);
+                    });
+                }
+                menu.addAction(QStringLiteral("移除此网格组"), this, [this, gk]()
+                {
+                    m_materialManager->removeGroupFromEntry(m_entryId, gk);
+                    m_preDeleteGroup = DomainKey{};
+                    m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
+                    updateAppliedListColors();
+                    refreshMatypeHighlightSafe();
+                });
+                menu.exec(m_appliedMatypesList->viewport()->mapToGlobal(pos));
+            });
+    if (!isLineMaterialModel(m_modelKey) && entry && !entry->appliedGroups.isEmpty())
     {
-        auto* item = new QListWidgetItem(matypeDisplayText(value), m_appliedMatypesList);
-        item->setData(Qt::UserRole, value);
+        for (const DomainKey& gk : entry->appliedGroups)
+        {
+            const QString label = groupKeyDisplayText(gk) +
+                                  m_materialManager->formatGroupCoverageSuffix(m_entryId, gk);
+            auto* item = new QListWidgetItem(label, m_appliedMatypesList);
+            item->setData(Qt::UserRole, encodeGroupKey(gk));
+            item->setToolTip(label + QStringLiteral("\n右键自定义组可调整覆盖优先顺序。"));
+        }
+    }
+    else
+    {
+        for (int value : appliedList)
+        {
+            auto* item = new QListWidgetItem(matypeDisplayText(value), m_appliedMatypesList);
+            item->setData(Qt::UserRole, value);
+        }
     }
     connect(m_appliedMatypesList, &QListWidget::currentTextChanged, this,
             &MaterialEntryWidget::onAppliedMatypeSelected);
@@ -2160,12 +2296,30 @@ void MaterialEntryWidget::ensurePickInteractionReady()
     if (!m_materialManager || m_pickInteractionReady)
         return;
 
-    // 材料页直接点选可见网格域：只选择已有 MATYPE，不立即修改网格分组或材料关联。
-    // 仍由“施加到网格”按钮确认关联，避免点击时误修改求解器数据。
     auto& picker = PickManager::instance();
     picker.activate(getPageType(), m_uuid, PickMode::Domain);
     picker.setBoxSelectEnabled(getPageType(), m_uuid, m_viewPickEnabled);
-    picker.setPreferredDomainCategory(getPageType(), m_uuid, QStringLiteral("MATYPE"));
+    if (!isLineMaterialModel(m_modelKey))
+    {
+        QString pref = QStringLiteral("Selection");
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        {
+            const QString matCat = meshSvc->domainCategoryForUse(MeshDomainUse::MaterialRegion);
+            if (!matCat.isEmpty())
+            {
+                if (matCat.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+                    pref += QStringLiteral(",") + QLatin1String(kOriginalMatypeCategory);
+                else
+                    pref += QStringLiteral(",") + matCat;
+            }
+        }
+        pref += QStringLiteral(",MATYPE");
+        picker.setPreferredDomainCategory(getPageType(), m_uuid, pref);
+    }
+    else
+    {
+        picker.setPreferredDomainCategory(getPageType(), m_uuid, QStringLiteral("MATYPE"));
+    }
     picker.setClickPickEnabled(getPageType(), m_uuid, m_viewPickEnabled);
 
     connect(&picker, &PickManager::domainSelected, this,
@@ -2189,10 +2343,22 @@ void MaterialEntryWidget::invalidateMatypeOptions()
         m_matypeCombo->addItem(QStringLiteral("未选择"), QVariant());
         if (MaterialEntry* entry = lookupEntry())
         {
-            QList<int> appliedList = entry->appliedMatypes.values();
-            std::sort(appliedList.begin(), appliedList.end());
-            for (int v : appliedList)
-                appendMatypeOption(v);
+            if (!isLineMaterialModel(m_modelKey) && !entry->appliedGroups.isEmpty())
+            {
+                for (const DomainKey& gk : entry->appliedGroups)
+                {
+                    const QString enc = encodeGroupKey(gk);
+                    if (!enc.isEmpty() && m_matypeCombo->findData(enc) < 0)
+                        m_matypeCombo->addItem(groupKeyDisplayText(gk), enc);
+                }
+            }
+            else if (isLineMaterialModel(m_modelKey))
+            {
+                QList<int> appliedList = entry->appliedMatypes.values();
+                std::sort(appliedList.begin(), appliedList.end());
+                for (int v : appliedList)
+                    appendMatypeOption(v);
+            }
         }
         ensureMatypeOptionsLoaded();
         const int idx = cur.isValid() ? m_matypeCombo->findData(cur) : 0;
@@ -2223,10 +2389,60 @@ void MaterialEntryWidget::ensureMatypeOptionsLoaded()
 
     const QVariant currentValue = m_matypeCombo->currentData();
     const QSignalBlocker blocker(m_matypeCombo);
-    QList<int> matypes = m_materialManager->availableMatypes().values();
-    std::sort(matypes.begin(), matypes.end());
-    for (int value : matypes)
-        appendMatypeOption(value);
+
+    if (!isLineMaterialModel(m_modelKey))
+    {
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        {
+            for (const MeshTagSet& set : meshSvc->selectionTagSets(false))
+            {
+                const DomainKey gk{set.key.category, set.key.dim, set.key.id};
+                const QString enc = encodeGroupKey(gk);
+                if (!enc.isEmpty() && m_matypeCombo->findData(enc) < 0)
+                    m_matypeCombo->addItem(groupKeyDisplayText(gk), enc);
+            }
+            const QString matCat = meshSvc->domainCategoryForUse(MeshDomainUse::MaterialRegion);
+            if (!matCat.isEmpty())
+            {
+                QVector<MeshTagSet> sourceSets;
+                const bool useOriginalMatype =
+                    matCat.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0 &&
+                    !meshSvc->availableDomains(QLatin1String(kOriginalMatypeCategory)).isEmpty();
+                if (useOriginalMatype)
+                {
+                    for (const MeshTagSet& set : meshSvc->domainTagSets())
+                    {
+                        if (set.key.category == QLatin1String(kOriginalMatypeCategory) &&
+                            !set.cellIds.isEmpty())
+                            sourceSets.push_back(set);
+                    }
+                }
+                else
+                {
+                    sourceSets = meshSvc->domainTagSetsForUse(MeshDomainUse::MaterialRegion);
+                }
+                for (const MeshTagSet& set : sourceSets)
+                {
+                    if (set.key.dim < 2)
+                        continue;
+                    const DomainKey gk = normalizeMaterialBindingKey(
+                        DomainKey{set.key.category, set.key.dim, set.key.id});
+                    const QString enc = encodeGroupKey(gk);
+                    if (!enc.isEmpty() && m_matypeCombo->findData(enc) < 0)
+                        m_matypeCombo->addItem(groupKeyDisplayText(gk), enc);
+                }
+            }
+        }
+        if (m_matypeCombo->findData(QStringLiteral("__new_group__")) < 0)
+            m_matypeCombo->addItem(QStringLiteral("+ 去圈选新建网格组..."), QStringLiteral("__new_group__"));
+    }
+    else
+    {
+        QList<int> matypes = m_materialManager->availableMatypes().values();
+        std::sort(matypes.begin(), matypes.end());
+        for (int value : matypes)
+            appendMatypeOption(value);
+    }
 
     int currentIndex = currentValue.isValid() ? m_matypeCombo->findData(currentValue) : 0;
     if (currentIndex < 0)
@@ -2243,26 +2459,52 @@ void MaterialEntryWidget::refreshAppliedMatypes(const QSet<int>& appliedMatypes,
     m_isUpdating = true;
 
     m_appliedMatypesList->clear();
-    QList<int> appliedList = appliedMatypes.values();
-    std::sort(appliedList.begin(), appliedList.end());
-    for (int value : appliedList)
+    MaterialEntry* entry = lookupEntry();
+    const bool useGroupList = !isLineMaterialModel(m_modelKey) && entry && !entry->appliedGroups.isEmpty();
+    int rowCount = 0;
+    if (useGroupList)
     {
-        auto* item = new QListWidgetItem(matypeDisplayText(value), m_appliedMatypesList);
-        item->setData(Qt::UserRole, value);
+        for (const DomainKey& gk : entry->appliedGroups)
+        {
+            const QString label = groupKeyDisplayText(gk) +
+                                  m_materialManager->formatGroupCoverageSuffix(m_entryId, gk);
+            auto* item = new QListWidgetItem(label, m_appliedMatypesList);
+            item->setData(Qt::UserRole, encodeGroupKey(gk));
+            item->setToolTip(label + QStringLiteral("\n右键自定义组可调整覆盖优先顺序。"));
+            ++rowCount;
+        }
+        const DomainKey selGroup = m_materialManager->selectedGroupForEntry(m_entryId);
+        int comboIndex = selGroup.isValid() ? m_matypeCombo->findData(encodeGroupKey(selGroup)) : 0;
+        if (comboIndex < 0)
+            comboIndex = 0;
+        m_matypeCombo->setCurrentIndex(comboIndex);
+    }
+    else
+    {
+        QList<int> appliedList = appliedMatypes.values();
+        std::sort(appliedList.begin(), appliedList.end());
+        for (int value : appliedList)
+        {
+            auto* item = new QListWidgetItem(matypeDisplayText(value), m_appliedMatypesList);
+            item->setData(Qt::UserRole, value);
+            ++rowCount;
+        }
+        int comboIndex = (selectedMatype >= 0) ? m_matypeCombo->findData(selectedMatype) : 0;
+        if (comboIndex < 0)
+            comboIndex = 0;
+        m_matypeCombo->setCurrentIndex(comboIndex);
     }
     m_appliedMatypesList->setFixedHeight(
-        appliedList.isEmpty() ? 42 : qMin(78, 30 + appliedList.size() * 24));
-
-    int comboIndex = (selectedMatype >= 0) ? m_matypeCombo->findData(selectedMatype) : 0;
-    if (comboIndex < 0)
-        comboIndex = 0;
-    m_matypeCombo->setCurrentIndex(comboIndex);
+        rowCount == 0 ? 42 : qMin(78, 30 + rowCount * 24));
 
     // 数据刷新后，预删除/预览都清空（避免旧状态影响）
     m_preDeleteMatype = -1;
     m_previewMatype = -1;
+    m_preDeleteGroup = DomainKey{};
     m_materialManager->setPreDeleteMatypeForEntry(m_entryId, -1);
     m_materialManager->setPreviewMatypeForEntry(m_entryId, -1);
+    m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
+    m_materialManager->setPreviewGroupForEntry(m_entryId, DomainKey{});
 
     if (m_removeButton)
         m_removeButton->setEnabled(false);
@@ -2277,16 +2519,12 @@ void MaterialEntryWidget::onMatypeChanged(int)
     if (m_isUpdating || !m_matypeCombo)
         return;
 
-    // 下拉关闭时某些实现会额外发一次
-    // currentIndexChanged（并非真实提交），直接忽略。
     if (m_ignoreNextMatypeChanged)
     {
         updateAppliedListColors();
         return;
     }
 
-    // 下拉弹层可见时，currentIndexChanged 可能由“悬浮预览”触发，
-    // 不能把该值写成 Selected（否则关闭下拉后会残留预选色/选中色）。
     if (m_matypeDropdownOpen || (m_matypeCombo->view() && m_matypeCombo->view()->isVisible()))
     {
         updateAppliedListColors();
@@ -2294,10 +2532,21 @@ void MaterialEntryWidget::onMatypeChanged(int)
     }
 
     const QVariant data = m_matypeCombo->currentData();
-    const int matype = data.isValid() ? data.toInt() : -1;
+    if (data.toString() == QStringLiteral("__new_group__"))
+        return;
 
-    // 仅同步材料页下拉框当前值，不触发三维高亮刷新。
-    m_materialManager->setSelectedMatypeForEntry(m_entryId, matype);
+    const DomainKey gk = decodeGroupKey(data);
+    if (gk.isValid())
+    {
+        m_materialManager->setSelectedGroupForEntry(m_entryId, gk);
+        m_materialManager->setSelectedMatypeForEntry(m_entryId, -1);
+    }
+    else
+    {
+        const int matype = data.isValid() ? data.toInt() : -1;
+        m_materialManager->setSelectedGroupForEntry(m_entryId, DomainKey{});
+        m_materialManager->setSelectedMatypeForEntry(m_entryId, matype);
+    }
 
     updateAppliedListColors();
 }
@@ -2307,17 +2556,35 @@ void MaterialEntryWidget::onMatypeActivated(int)
     if (m_isUpdating || !m_matypeCombo)
         return;
 
-    QVariant data = m_matypeCombo->currentData();
-    int matype = data.isValid() ? data.toInt() : -1;
+    const QVariant data = m_matypeCombo->currentData();
+    if (data.toString() == QStringLiteral("__new_group__"))
+    {
+        const QSignalBlocker blocker(m_matypeCombo);
+        m_matypeCombo->setCurrentIndex(0);
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            meshSvc->openMeshGroupingForNewGroup();
+        return;
+    }
 
-    // 选中态：写入 Selected
-    m_materialManager->setSelectedMatypeForEntry(m_entryId, matype);
+    const DomainKey gk = decodeGroupKey(data);
+    if (gk.isValid())
+    {
+        m_materialManager->setSelectedGroupForEntry(m_entryId, gk);
+        m_materialManager->setSelectedMatypeForEntry(m_entryId, -1);
+    }
+    else
+    {
+        const int matype = data.isValid() ? data.toInt() : -1;
+        m_materialManager->setSelectedGroupForEntry(m_entryId, DomainKey{});
+        m_materialManager->setSelectedMatypeForEntry(m_entryId, matype);
+    }
 
-    // 改选中时通常清掉预删除（更符合直觉）
     m_preDeleteMatype = -1;
+    m_preDeleteGroup = DomainKey{};
     if (m_appliedMatypesList)
         m_appliedMatypesList->clearSelection();
     m_materialManager->setPreDeleteMatypeForEntry(m_entryId, -1);
+    m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
 
     updateAppliedListColors();
     refreshMatypeHighlightSafe();
@@ -2327,6 +2594,28 @@ void MaterialEntryWidget::onApplyMatypeClicked()
 {
     if (!m_matypeCombo || !m_materialManager)
         return;
+
+    if (!m_selectedViewGroups.isEmpty())
+    {
+        const QVector<DomainKey> batch = m_selectedViewGroups;
+        m_selectedViewGroups.clear();
+        m_selectedViewMatypes.clear();
+        m_materialManager->setSelectedMatypesForEntry(m_entryId, {});
+        if (m_applyButton)
+            m_applyButton->setText(QStringLiteral("施加到网格"));
+        QString lastMsg;
+        for (const DomainKey& gk : batch)
+        {
+            QString msg;
+            if (!m_materialManager->assignGroupToMaterial(m_entryId, gk, &msg))
+            {
+                QMessageBox::warning(this, QStringLiteral("施加材料"), msg);
+                return;
+            }
+            lastMsg = msg;
+        }
+        return;
+    }
 
     if (m_selectedViewMatypes.size() > 1)
     {
@@ -2339,13 +2628,27 @@ void MaterialEntryWidget::onApplyMatypeClicked()
         return;
     }
 
-    QVariant data = m_matypeCombo->currentData();
-    int matype = data.isValid() ? data.toInt() : -1;
+    const QVariant data = m_matypeCombo->currentData();
     m_selectedViewMatypes.clear();
+    m_selectedViewGroups.clear();
     m_materialManager->setSelectedMatypesForEntry(m_entryId, {});
     if (m_applyButton)
         m_applyButton->setText(QStringLiteral("施加到网格"));
 
+    const DomainKey gk = decodeGroupKey(data);
+    if (gk.isValid())
+    {
+        QString msg;
+        if (!m_materialManager->assignGroupToMaterial(m_entryId, gk, &msg))
+        {
+            if (!msg.isEmpty())
+                QMessageBox::warning(this, QStringLiteral("施加材料"), msg);
+            return;
+        }
+        return;
+    }
+
+    const int matype = data.isValid() ? data.toInt() : -1;
     m_materialManager->applyMatypeToEntry(m_entryId, matype);
 }
 
@@ -2361,19 +2664,34 @@ void MaterialEntryWidget::onAppliedMatypeSelected(const QString& text)
                                    (!m_assignmentWidget || m_assignmentWidget->isEnabled()));
     if (!item)
     {
-        // 清选择 => 取消预删除
         m_preDeleteMatype = -1;
+        m_preDeleteGroup = DomainKey{};
         m_materialManager->setPreDeleteMatypeForEntry(m_entryId, -1);
+        m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
         updateAppliedListColors();
         refreshMatypeHighlightSafe();
         return;
     }
+
+    const DomainKey gk = decodeGroupKey(item->data(Qt::UserRole));
+    if (gk.isValid())
+    {
+        m_preDeleteMatype = -1;
+        m_preDeleteGroup = gk;
+        m_materialManager->setPreDeleteMatypeForEntry(m_entryId, -1);
+        m_materialManager->setPreDeleteGroupForEntry(m_entryId, gk);
+        updateAppliedListColors();
+        refreshMatypeHighlightSafe();
+        return;
+    }
+
     const int matype = item->data(Qt::UserRole).toInt();
     if (!isComputableMatype(matype))
         return;
 
-    // ★ 只设置“预删除”，不改变 Selected
+    m_preDeleteGroup = DomainKey{};
     m_preDeleteMatype = matype;
+    m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
     m_materialManager->setPreDeleteMatypeForEntry(m_entryId, matype);
 
     updateAppliedListColors();
@@ -2472,20 +2790,28 @@ void MaterialEntryWidget::onMatypeHovered(int index)
         m_lastHoveredIndex = -1;
     }
 
-    // 业务：Preview matype
-    QVariant data = m_matypeCombo->itemData(index);
-    int matype = data.isValid() ? data.toInt() : -1;
-
-    m_previewMatype = matype;
-    m_materialManager->setPreviewMatypeForEntry(m_entryId, matype);
+    // 业务：Preview group or matype
+    const QVariant data = m_matypeCombo->itemData(index);
+    const DomainKey gk = decodeGroupKey(data);
+    if (gk.isValid())
+    {
+        m_previewMatype = -1;
+        m_materialManager->setPreviewMatypeForEntry(m_entryId, -1);
+        m_materialManager->setPreviewGroupForEntry(m_entryId, gk);
+    }
+    else
+    {
+        const int matype = data.isValid() ? data.toInt() : -1;
+        m_previewMatype = matype;
+        m_materialManager->setPreviewGroupForEntry(m_entryId, DomainKey{});
+        m_materialManager->setPreviewMatypeForEntry(m_entryId, matype);
+    }
     refreshMatypeHighlightSafe();
 }
 
 void MaterialEntryWidget::onDropdownClosed()
 {
     m_matypeDropdownOpen = false;
-    // 注意：CustomComboBox 在 hidePopup() 里先 emit dropdownClosed，再调用 QComboBox::hidePopup()。
-    // 因此这里必须把清理/恢复放到下一轮事件循环，避免被基类后续的 index 提交覆盖。
     m_ignoreNextMatypeChanged = true;
     QTimer::singleShot(0, this,
                        [this]()
@@ -2497,19 +2823,17 @@ void MaterialEntryWidget::onDropdownClosed()
                                m_lastHoveredIndex = -1;
                            }
 
-                           // 下拉关闭：无条件取消 Preview，避免悬浮高亮残留。
                            m_previewMatype = -1;
                            if (m_materialManager)
+                           {
                                m_materialManager->setPreviewMatypeForEntry(m_entryId, -1);
+                               m_materialManager->setPreviewGroupForEntry(m_entryId, DomainKey{});
+                           }
 
                            updateAppliedListColors();
 
-                           // 卸载过程中只做状态清理，不回刷高亮，避免离开页面后颜色被重新点亮
                            if (!m_beforeUnloadHandled)
-                           {
-                               // 下拉关闭后取消悬浮预览，并恢复当前选中域及已施加域的显示状态。
                                refreshMatypeHighlightSafe();
-                           }
 
                            m_ignoreNextMatypeChanged = false;
                        });
@@ -2524,6 +2848,17 @@ void MaterialEntryWidget::onRemoveMatypeClicked()
     if (!item)
         return;
 
+    const DomainKey gk = decodeGroupKey(item->data(Qt::UserRole));
+    if (gk.isValid())
+    {
+        m_materialManager->removeGroupFromEntry(m_entryId, gk);
+        m_preDeleteGroup = DomainKey{};
+        m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
+        updateAppliedListColors();
+        refreshMatypeHighlightSafe();
+        return;
+    }
+
     bool ok = false;
     int matype = item->data(Qt::UserRole).toInt(&ok);
     if (!ok)
@@ -2531,7 +2866,6 @@ void MaterialEntryWidget::onRemoveMatypeClicked()
 
     m_materialManager->removeMatypeFromEntry(m_entryId, matype);
 
-    // 移除后清掉预删除
     m_preDeleteMatype = -1;
     m_materialManager->setPreDeleteMatypeForEntry(m_entryId, -1);
     updateAppliedListColors();
@@ -2546,12 +2880,37 @@ void MaterialEntryWidget::onDomainPicked(const QString& domain, const QString& u
         return;
     if (m_assignmentWidget && !m_assignmentWidget->isEnabled())
         return;
+
+    ensureMatypeOptionsLoaded();
+
+    if (!isLineMaterialModel(m_modelKey) && key.dim >= 2)
+    {
+        const DomainKey normalizedKey = normalizeMaterialBindingKey(key);
+        const QString enc = encodeGroupKey(normalizedKey);
+        const int comboIndex = m_matypeCombo->findData(enc);
+        if (comboIndex >= 0)
+        {
+            if (m_appliedMatypesList)
+                m_appliedMatypesList->clearSelection();
+            m_preDeleteMatype = -1;
+            m_preDeleteGroup = DomainKey{};
+            m_materialManager->setPreDeleteMatypeForEntry(m_entryId, -1);
+            m_materialManager->setPreDeleteGroupForEntry(m_entryId, DomainKey{});
+            {
+                QSignalBlocker blocker(m_matypeCombo);
+                m_matypeCombo->setCurrentIndex(comboIndex);
+            }
+            m_materialManager->setSelectedGroupForEntry(m_entryId, normalizedKey);
+            refreshMatypeHighlightSafe();
+            updateAppliedListColors();
+            return;
+        }
+    }
+
     if (key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) != 0 ||
         !isComputableMatype(key.id))
         return;
 
-    // 选项采用延迟加载，必须先补齐，否则用户点击未曾展开下拉框的材料组会被丢弃。
-    ensureMatypeOptionsLoaded();
     const int matype = key.id;
     const int comboIndex = m_matypeCombo->findData(matype);
     if (comboIndex < 0)
@@ -2583,6 +2942,32 @@ void MaterialEntryWidget::onDomainsPicked(const QString& domain, const QString& 
         return;
 
     ensureMatypeOptionsLoaded();
+    if (!isLineMaterialModel(m_modelKey))
+    {
+        QVector<DomainKey> pickedGroups;
+        for (const DomainKey& key : keys)
+        {
+            if (key.dim < 2)
+                continue;
+            const DomainKey normalizedKey = normalizeMaterialBindingKey(key);
+            if (m_matypeCombo->findData(encodeGroupKey(normalizedKey)) >= 0 &&
+                !pickedGroups.contains(normalizedKey))
+            {
+                pickedGroups.push_back(normalizedKey);
+            }
+        }
+        m_selectedViewGroups = pickedGroups;
+        m_selectedViewMatypes.clear();
+        if (m_applyButton)
+        {
+            m_applyButton->setText(pickedGroups.size() > 1
+                                       ? QStringLiteral("批量施加(%1组)").arg(pickedGroups.size())
+                                       : QStringLiteral("施加到网格"));
+        }
+        refreshMatypeHighlightSafe();
+        return;
+    }
+
     QSet<int> matypes;
     for (const DomainKey& key : keys)
     {
@@ -2613,20 +2998,75 @@ void MaterialEntryWidget::onViewContextMenu(const QString& domain, const QString
     if (m_assignmentWidget && !m_assignmentWidget->isEnabled())
         return;
 
-    QSet<int> targets = m_selectedViewMatypes;
-    if (targets.isEmpty() && m_matypeCombo && m_matypeCombo->currentData().isValid())
+    MaterialEntry* entry = lookupEntry();
+    const QString curName = (entry && !entry->name.trimmed().isEmpty())
+                                ? entry->name.trimmed()
+                                : QStringLiteral("当前材料");
+
+    QVector<DomainKey> groupTargets = m_selectedViewGroups;
+    if (groupTargets.isEmpty() && !isLineMaterialModel(m_modelKey) && m_matypeCombo)
+    {
+        const DomainKey curGk = decodeGroupKey(m_matypeCombo->currentData());
+        if (curGk.isValid())
+            groupTargets.push_back(curGk);
+    }
+
+    QMenu menu(this);
+    if (!groupTargets.isEmpty())
+    {
+        QStringList labels;
+        for (const DomainKey& gk : groupTargets)
+            labels << groupKeyDisplayText(gk);
+        const QString summary = groupTargets.size() == 1
+            ? labels.first()
+            : QStringLiteral("%1 个网格组").arg(groupTargets.size());
+
+        menu.addAction(QStringLiteral("将「%1」赋予“%2”").arg(summary, curName), this,
+                       [this, groupTargets]()
+                       {
+                           m_selectedViewGroups.clear();
+                           if (m_applyButton)
+                               m_applyButton->setText(QStringLiteral("施加到网格"));
+                           for (const DomainKey& gk : groupTargets)
+                           {
+                               QString msg;
+                               m_materialManager->assignGroupToMaterial(m_entryId, gk, &msg);
+                           }
+                       });
+
+        const auto allEntries = m_materialManager->assignableMaterialEntries();
+        if (allEntries.size() > 1)
+        {
+            QMenu* otherMenu = menu.addMenu(QStringLiteral("赋予其他材料"));
+            for (const auto& pair : allEntries)
+            {
+                if (pair.first == m_entryId)
+                    continue;
+                otherMenu->addAction(pair.second, this, [this, entryId = pair.first, groupTargets]()
+                {
+                    m_selectedViewGroups.clear();
+                    if (m_applyButton)
+                        m_applyButton->setText(QStringLiteral("施加到网格"));
+                    for (const DomainKey& gk : groupTargets)
+                    {
+                        QString msg;
+                        m_materialManager->assignGroupToMaterial(entryId, gk, &msg);
+                    }
+                    refreshMatypeHighlightSafe();
+                });
+            }
+        }
+        menu.addSeparator();
+    }
+
+    QSet<int> targets = groupTargets.isEmpty() ? m_selectedViewMatypes : QSet<int>();
+    if (groupTargets.isEmpty() && targets.isEmpty() && m_matypeCombo && m_matypeCombo->currentData().isValid())
     {
         const int cur = m_matypeCombo->currentData().toInt();
         if (isComputableMatype(cur))
             targets.insert(cur);
     }
 
-    MaterialEntry* entry = lookupEntry();
-    const QString curName = (entry && !entry->name.trimmed().isEmpty())
-                                ? entry->name.trimmed()
-                                : QStringLiteral("当前材料");
-
-    QMenu menu(this);
     if (!targets.isEmpty())
     {
         QList<int> sorted = targets.values();
@@ -2695,8 +3135,10 @@ void MaterialEntryWidget::onViewContextMenu(const QString& domain, const QString
     menu.addAction(QStringLiteral("清空视图选择"), this, [this]()
     {
         m_selectedViewMatypes.clear();
+        m_selectedViewGroups.clear();
         m_materialManager->setSelectedMatypesForEntry(m_entryId, {});
         m_materialManager->setSelectedMatypeForEntry(m_entryId, -1);
+        m_materialManager->setSelectedGroupForEntry(m_entryId, DomainKey{});
         PickManager::instance().setSelectedDomains(getPageType(), m_uuid, {});
         if (m_applyButton)
             m_applyButton->setText(QStringLiteral("施加到网格"));
@@ -2719,6 +3161,15 @@ void MaterialEntryWidget::updateAppliedListColors()
     for (int i = 0; i < m_appliedMatypesList->count(); ++i)
     {
         auto* it = m_appliedMatypesList->item(i);
+        const DomainKey gk = decodeGroupKey(it->data(Qt::UserRole));
+        if (gk.isValid())
+        {
+            if (m_preDeleteGroup.isValid() && gk == m_preDeleteGroup)
+                it->setBackground(preDeleteColor);
+            else
+                it->setBackground(QBrush());
+            continue;
+        }
         bool ok = false;
         int v = it->data(Qt::UserRole).toInt(&ok);
         if (!ok)

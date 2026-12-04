@@ -33,6 +33,7 @@
 #include <vtkVertexGlyphFilter.h>
 #include <vtkWeakPointer.h>
 
+#include <CellAreaPickGeometry.h>
 #include <services/MeshModuleControllerService.h>
 
 #include "services/VisualWidgetService.h"
@@ -103,6 +104,19 @@ class CORE_EXPORT PickManager : public QObject
     static void OnRightButtonPress(vtkObject* caller, unsigned long, void* clientData, void*);
     static void OnRightButtonRelease(vtkObject* caller, unsigned long, void* clientData, void*);
     static void OnMouseMove(vtkObject* caller, unsigned long, void* clientData, void*);
+    static void OnKeyPress(vtkObject* caller, unsigned long, void* clientData, void*);
+
+    // ---- 3D Cell Area / Polygon / Lasso Picking ----
+    void setCellPickingConfig(const QString& domain, const QString& uuid, bool enabled,
+                              CellPickTool tool, CellPickDepth depth,
+                              CellPickContainment containment, CellPickBoolean op);
+    void clearCellPickingConfig(const QString& domain, const QString& uuid);
+    void setCellPickingOverrideActor(vtkProp* overrideProp,
+                                     bool restrictToAllowedCells = false,
+                                     const QSet<vtkIdType>& allowedCells = {});
+    void cancelActivePolygon();
+    bool undoLastPolygonVertex();
+    bool hasActivePolygon() const;
 
     // ---- face key ----
     vtkIdType packFaceKey(vtkIdType cellId, int faceLocalId) const
@@ -183,6 +197,8 @@ class CORE_EXPORT PickManager : public QObject
     void contextMenuRequested(const QString& domain, const QString& uuid, PickMode mode,
                               const QPoint& globalPos);
     void selectionChanged(const QString& domain, const QString& uuid, PickMode mode, GridKind kind);
+    void cellAreaPicked(const QString& domain, const QString& uuid,
+                        const QVector<vtkIdType>& cellIds, bool remove);
 
   private:
     explicit PickManager(QObject* parent = nullptr);
@@ -199,6 +215,11 @@ class CORE_EXPORT PickManager : public QObject
     DomainKey resolveDomainKeyForCell(GridKind kind, vtkDataSet* ds, vtkIdType cellId) const;
     bool hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselect = false);
     void updateDragRect(int x0, int y0, int x1, int y1, bool visible);
+    void updateLassoOverlay(const QPointF* cursorPos = nullptr);
+    bool cellPickingActive() const;
+    bool effectiveCellPickRemove(vtkRenderWindowInteractor* iren) const;
+    bool pickSingleTopCellAt(int x, int y, bool remove);
+    bool evaluateCellAreaPick(const QVector<QPointF>& polygon, bool remove);
     bool isBoxSelectEnabledForActive() const;
     bool isClickPickEnabledForActive() const;
 
@@ -276,6 +297,7 @@ class CORE_EXPORT PickManager : public QObject
     vtkSmartPointer<vtkCallbackCommand> m_cbRightPress;
     vtkSmartPointer<vtkCallbackCommand> m_cbRightRelease;
     vtkSmartPointer<vtkCallbackCommand> m_cbMouseMove;
+    vtkSmartPointer<vtkCallbackCommand> m_cbKeyPress;
 
     vtkSmartPointer<vtkCellPicker> m_cellPicker;
     vtkSmartPointer<vtkHardwareSelector> m_hwSelector;
@@ -284,6 +306,7 @@ class CORE_EXPORT PickManager : public QObject
     unsigned long m_rightPressTag = 0;
     unsigned long m_rightReleaseTag = 0;
     unsigned long m_mouseMoveTag = 0;
+    unsigned long m_keyPressTag = 0;
 
     bool m_leftDown = false;
     bool m_rightDown = false;
@@ -294,6 +317,29 @@ class CORE_EXPORT PickManager : public QObject
     bool m_styleDisabledByBoxSelect = false;
     int m_dragStart[2] = {0, 0};
     int m_dragEnd[2] = {0, 0};
+
+    // 3D cell area / polygon-lasso picking state
+    QString m_cellPickDomain;
+    QString m_cellPickUuid;
+    bool m_cellPickEnabled = false;
+    CellPickTool m_cellPickTool = CellPickTool::Click;
+    CellPickDepth m_cellPickDepth = CellPickDepth::Visible;
+    CellPickContainment m_cellPickContainment = CellPickContainment::Centroid;
+    CellPickBoolean m_cellPickOp = CellPickBoolean::Add;
+    bool m_cellDragBox = false;
+    bool m_cellFreehandDragging = false;
+    QVector<QPointF> m_lassoVertices;
+    qint64 m_lastPolygonClickMs = 0;
+    QPointF m_lastPolygonClickPos;
+    vtkWeakPointer<vtkProp> m_cellPickOverrideProp;
+    bool m_cellPickRestrictAllowed = false;
+    QSet<vtkIdType> m_cellPickAllowedIds;
+
+    vtkSmartPointer<vtkPoints> m_lassoPts;
+    vtkSmartPointer<vtkCellArray> m_lassoLines;
+    vtkSmartPointer<vtkPolyData> m_lassoPoly;
+    vtkSmartPointer<vtkPolyDataMapper2D> m_lassoMapper;
+    vtkSmartPointer<vtkActor2D> m_lassoActor;
     QHash<QString, QHash<QString, bool>> m_boxSelectEnabledByDomainUuid;
     QHash<QString, QHash<QString, bool>> m_clickPickEnabledByDomainUuid;
     QHash<QString, QHash<QString, QString>> m_preferredDomainCategoryByDomainUuid;

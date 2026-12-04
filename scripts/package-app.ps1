@@ -1,6 +1,9 @@
 <#
 .SYNOPSIS
 Creates an application update ZIP containing only the EXE, core.dll and plugin DLLs.
+.DESCRIPTION
+Uses the current CMake build directory, or finds the built application under the project's build directory.
+Use -SourceDir to select a specific build when more than one is available.
 .EXAMPLE
 ./scripts/package-app.ps1
 .EXAMPLE
@@ -15,17 +18,56 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$scriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$exeName = 'POWERCHINA-GEOCAE.exe'
+
+function Test-AppBuildDirectory {
+    param([string]$Path)
+
+    $cachePath = Join-Path $Path 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cachePath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $Path $exeName) -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $Path 'core.dll') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $Path 'plugins') -PathType Container)) {
+        return $false
+    }
+
+    $sourceRoot = $null
+    $binaryRoot = $null
+    switch -Regex (Get-Content -LiteralPath $cachePath -Encoding UTF8) {
+        '^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$' { $sourceRoot = [System.IO.Path]::GetFullPath($Matches[1]) }
+        '^CMAKE_CACHEFILE_DIR:INTERNAL=(.+)$' { $binaryRoot = [System.IO.Path]::GetFullPath($Matches[1]) }
+    }
+    return $sourceRoot -eq $projectRoot -and $binaryRoot -eq $Path
+}
+
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    $SourceDir = Join-Path $scriptDirectory '..\build\release'
+    $workingDirectories = @((Get-Location).ProviderPath, [System.Environment]::CurrentDirectory)
+    $SourceDir = $workingDirectories | Select-Object -Unique |
+        Where-Object { Test-AppBuildDirectory $_ } | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($SourceDir)) {
+        $buildRoot = Join-Path $projectRoot 'build'
+        $candidates = @()
+        if (Test-Path -LiteralPath $buildRoot -PathType Container) {
+            $candidates = @($buildRoot) + @(Get-ChildItem -LiteralPath $buildRoot -Directory |
+                ForEach-Object { $_.FullName })
+            $candidates = @($candidates | Where-Object { Test-AppBuildDirectory $_ })
+        }
+        if ($candidates.Count -eq 0) {
+            throw "No built application found under '$buildRoot'. Build the application or pass -SourceDir with its CMake build directory."
+        }
+        if ($candidates.Count -gt 1) {
+            throw "Multiple build directories found. Run this script from the intended build directory or pass -SourceDir.`n$($candidates -join "`n")"
+        }
+        $SourceDir = $candidates[0]
+    }
 }
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    $OutputDir = Join-Path $scriptDirectory '..\dist'
+    $OutputDir = Join-Path $projectRoot 'dist'
 }
 
 $sourcePath = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
 $pluginPath = Join-Path $sourcePath 'plugins'
-$exeName = 'POWERCHINA-GEOCAE.exe'
 $files = @()
 
 foreach ($name in @($exeName, 'core.dll')) {
@@ -87,6 +129,7 @@ finally {
 }
 
 $sizeMB = (Get-Item -LiteralPath $archivePath).Length / 1MB
+Write-Host "Source: $sourcePath"
 Write-Host ("Packaged {0} files ({1} plugins), {2:N2} MB" -f $files.Count, $plugins.Count, $sizeMB)
 Write-Host "Package: $archivePath"
 Write-Host 'Extract into an existing full installation to update the application.'

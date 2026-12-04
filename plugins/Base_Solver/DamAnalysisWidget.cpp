@@ -167,6 +167,41 @@ void DamAnalysisWidget::setupConstructionLayerUi()
     m_labelConstructionLayerStatus->setWordWrap(true);
     layout->addWidget(m_labelConstructionLayerStatus);
 
+    auto* sourceRow = new QHBoxLayout();
+    auto* sourceLabel = new QLabel(QStringLiteral("分层区域来源"), m_groupConstructionLayers);
+    m_constructionRegionSource = new QComboBox(m_groupConstructionLayers);
+    m_constructionRegionSource->setObjectName(QStringLiteral("constructionRegionSource"));
+    m_constructionRegionSource->addItem(QStringLiteral("原始区域"), 0);
+    m_constructionRegionSource->addItem(QStringLiteral("圈选网格组"), 1);
+    sourceLabel->setBuddy(m_constructionRegionSource);
+    sourceRow->addWidget(sourceLabel);
+    sourceRow->addWidget(m_constructionRegionSource, 1);
+    layout->addLayout(sourceRow);
+    connect(m_constructionRegionSource, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) {
+                m_constructionSourceMode = m_constructionRegionSource->currentData().toInt();
+                rebuildConstructionLayerPanel();
+                if (m_constructionSourceMode == 1)
+                {
+                    bool hasAssignedRole = false;
+                    for (int row = 0; row < m_constructionRegionCells.size(); ++row)
+                    {
+                        auto* purpose = qobject_cast<QComboBox*>(m_constructionRegionTable->cellWidget(row, 3));
+                        if (purpose && purpose->currentData().toInt() > 0)
+                        {
+                            hasAssignedRole = true;
+                            break;
+                        }
+                    }
+                    if (!hasAssignedRole)
+                    {
+                        m_constructionLayerUiDirty = true;
+                        return;
+                    }
+                }
+                applyConstructionLayerChanges();
+            });
+
     m_constructionRegionTable = new QTableWidget(m_groupConstructionLayers);
     m_constructionRegionTable->setObjectName(QStringLiteral("constructionRegionTable"));
     m_constructionRegionTable->setMinimumHeight(240);
@@ -198,8 +233,13 @@ void DamAnalysisWidget::setupConstructionLayerUi()
     layout->addLayout(controls);
     ui->contentLayout->insertWidget(0, m_groupConstructionLayers);
 
-    connect(m_fillLayerCount, qOverload<int>(&QSpinBox::valueChanged),
-            this, &DamAnalysisWidget::markConstructionLayerDirty);
+    connect(m_fillLayerCount, qOverload<int>(&QSpinBox::valueChanged), this, [this](int count) {
+        if (!m_constructionLayerUiUpdating)
+        {
+            m_requestedFillLayerCount = count;
+            markConstructionLayerDirty();
+        }
+    });
     connect(m_constructionRegionTable, &QTableWidget::currentCellChanged, this,
             [this]() { updateConstructionLayerHighlights(); });
 
@@ -220,7 +260,8 @@ QString DamAnalysisWidget::constructionRegionDisplayText(const MeshTagKey& key) 
     auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshService)
         return QStringLiteral("网格区域 %1").arg(key.id);
-    if (key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+    if (key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0 ||
+        key.category == QLatin1String(kOriginalMatypeCategory))
     {
         const QString materialName = meshService->matypePhysicalName(key.id, key.dim).trimmed();
         if (!materialName.isEmpty())
@@ -302,7 +343,7 @@ void DamAnalysisWidget::rebuildConstructionLayerPanel()
         QVector<RegionChoice> regions;
         for (const MeshTagSet& tag : meshService->domainTagSets())
         {
-            if (tag.key.category.compare(category, Qt::CaseInsensitive) != 0 ||
+            if (tag.stale || tag.key.category.compare(category, Qt::CaseInsensitive) != 0 ||
                 tag.key.dim != targetDim)
                 continue;
             QVector<MeshIdType> cells;
@@ -336,20 +377,25 @@ void DamAnalysisWidget::rebuildConstructionLayerPanel()
         return true;
     };
 
-    QVector<RegionChoice> regions;
     // A fill LAYER is a calculation stage, not an original foundation/dam region.
     // Keep the same source-region identity before and after assigning fill layers.
-    const QString sourceCategory =
+    QString sourceCategory =
         meshService->domainCategoryForUse(MeshDomainUse::MaterialRegion);
-    for (const QString& category : QStringList{sourceCategory})
+    if (sourceCategory == QStringLiteral("MATYPE") &&
+        !meshService->availableDomains(QLatin1String(kOriginalMatypeCategory)).isEmpty())
+        sourceCategory = QLatin1String(kOriginalMatypeCategory);
+    auto regions = collectRegions(sourceCategory);
+    if (!isExactPartition(regions))
+        regions.clear();
+    const auto selectionRegions = collectRegions(QStringLiteral("Selection"));
+    const bool useSelection = m_constructionSourceMode == 1 ||
+        (m_constructionSourceMode < 0 && regions.isEmpty() && !selectionRegions.isEmpty());
     {
-        QVector<RegionChoice> candidate = collectRegions(category);
-        if (isExactPartition(candidate))
-        {
-            regions = std::move(candidate);
-            break;
-        }
+        const QSignalBlocker blocker(m_constructionRegionSource);
+        m_constructionRegionSource->setCurrentIndex(useSelection ? 1 : 0);
     }
+    if (useSelection)
+        regions = selectionRegions;
 
     m_constructionRegionTable->setRowCount(regions.size());
     const QColor foundationColor(QStringLiteral("#2F8FB5"));
@@ -399,7 +445,7 @@ void DamAnalysisWidget::rebuildConstructionLayerPanel()
 
         const int currentDamType = damType();
         auto* purpose = new QComboBox(m_constructionRegionTable);
-        purpose->addItem(QStringLiteral("请选择"), 0);
+        purpose->addItem(useSelection ? QStringLiteral("不参与分层") : QStringLiteral("请选择"), 0);
         purpose->addItem(colorIcon(foundationColor), QStringLiteral("坝基"), 1);
         purpose->addItem(colorIcon(damColor), QStringLiteral("坝体"), 2);
         if (currentDamType == 1)
@@ -429,8 +475,12 @@ void DamAnalysisWidget::rebuildConstructionLayerPanel()
             purposeValue = 2;
         else if (nameLooksLikeFoundation && !nameLooksLikeDam)
             purposeValue = 1;
+        if (useSelection)
+            purposeValue = 0;
+        const QString persistedCategory = region.key.category == QLatin1String(kOriginalMatypeCategory)
+            ? QStringLiteral("MATYPE") : region.key.category;
         const QString roleKey = QStringLiteral("%1/%2/%3")
-            .arg(region.key.category).arg(region.key.dim).arg(region.key.id);
+            .arg(persistedCategory).arg(region.key.dim).arg(region.key.id);
         if (m_constructionRegionRoles.contains(roleKey))
             purposeValue = m_constructionRegionRoles.value(roleKey);
         const int roleIdx = purpose->findData(purposeValue);
@@ -448,7 +498,8 @@ void DamAnalysisWidget::rebuildConstructionLayerPanel()
         m_constructionRegionTable->setCellWidget(row, 3, purpose);
     }
 
-    m_fillLayerCount->setValue(m_existingConstructionLayersValid ? currentRange.second - 1 : 8);
+    m_fillLayerCount->setValue(m_requestedFillLayerCount > 0 ? m_requestedFillLayerCount
+        : (m_existingConstructionLayersValid ? currentRange.second - 1 : 8));
     if (m_existingConstructionLayersValid)
     {
         int damCellCount = 0;
@@ -478,7 +529,11 @@ void DamAnalysisWidget::rebuildConstructionLayerPanel()
     {
         m_labelConstructionLayerStatus->setText(QStringLiteral("尚未设置坝体施工分层"));
     }
-    if (regions.isEmpty())
+    if (useSelection)
+        m_labelConstructionLayerStatus->setText(regions.isEmpty()
+            ? QStringLiteral("没有可用的圈选网格组，请先创建或恢复分组。")
+            : QStringLiteral("为需要的网格组指定坝基或坝体用途，确保各组不重叠且覆盖全部计算单元。"));
+    else if (regions.isEmpty())
     {
         m_labelConstructionLayerStatus->setText(
             m_labelConstructionLayerStatus->text() +
@@ -496,20 +551,30 @@ void DamAnalysisWidget::markConstructionLayerDirty()
 {
     if (m_constructionLayerUiUpdating)
         return;
+    m_constructionSourceMode = m_constructionRegionSource->currentData().toInt();
     m_constructionLayerUiDirty = true;
     captureConstructionRegionRoles();
     updateConstructionLayerHighlights();
     applyConstructionLayerChanges();
 }
 
-void DamAnalysisWidget::applyConstructionLayerChanges()
+bool DamAnalysisWidget::applyConstructionLayerChanges(QString* errorMessage)
 {
+    auto fail = [&](const QString& error) {
+        m_constructionLayerUiDirty = true;
+        m_labelConstructionLayerStatus->setText(error);
+        if (errorMessage)
+            *errorMessage = error;
+        return false;
+    };
     auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshService || !m_fillLayerCount || m_constructionRegionCells.isEmpty())
-        return;
+        return fail(QStringLiteral("没有可用的分层区域，请检查网格组。"));
 
+    const bool useSelection = m_constructionRegionSource->currentData().toInt() == 1;
     QSet<MeshIdType> foundationCells;
     QSet<MeshIdType> damCells;
+    QSet<MeshIdType> assignedCells;
     int firstUnassignedRow = -1;
     for (int row = 0; row < m_constructionRegionCells.size(); ++row)
     {
@@ -517,22 +582,25 @@ void DamAnalysisWidget::applyConstructionLayerChanges()
         const int purposeValue = purpose ? purpose->currentData().toInt() : 0;
         if (purposeValue == 0)
         {
-            if (firstUnassignedRow < 0)
+            if (!useSelection && firstUnassignedRow < 0)
                 firstUnassignedRow = row;
             continue;
         }
         QSet<MeshIdType>& target = purposeValue >= 2 ? damCells : foundationCells;
         for (MeshIdType cellId : m_constructionRegionCells.at(row))
+        {
+            if (useSelection && assignedCells.contains(cellId))
+                return fail(QStringLiteral("参与分层的网格组包含重复单元，请调整分组或用途。"));
+            assignedCells.insert(cellId);
             target.insert(cellId);
+        }
     }
 
     if (firstUnassignedRow >= 0)
     {
         m_constructionRegionTable->setCurrentCell(firstUnassignedRow, 0);
-        m_labelConstructionLayerStatus->setText(
-            QStringLiteral("还有区域未指定用途，黄色高亮处需要选择坝基或坝体"));
         updateConstructionLayerHighlights();
-        return;
+        return fail(QStringLiteral("还有区域未指定用途，黄色高亮处需要选择坝基或坝体"));
     }
 
     clearConstructionLayerHighlights(false);
@@ -540,15 +608,30 @@ void DamAnalysisWidget::applyConstructionLayerChanges()
     if (!meshService->assignDamConstructionLayers(
             foundationCells, damCells, m_fillLayerCount->value(), &error))
     {
-        m_labelConstructionLayerStatus->setText(error);
         updateConstructionLayerHighlights();
-        return;
+        return fail(error);
     }
 
     rebuildConstructionLayerPanel();
     const QPair<int, int> range = constructionLayerRange();
     if (range.first == 2)
         emit constructionLayersChanged(range.first, range.second);
+    if (useSelection)
+        m_labelConstructionLayerStatus->setText(QStringLiteral("已按圈选网格组生成 %1 个填筑层。").arg(range.second - 1));
+    return true;
+}
+
+bool DamAnalysisWidget::prepareConstructionLayers(QString* errorMessage)
+{
+    if (dynamicOnlyEnabled())
+        return true;
+    auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    auto grid = meshService ? meshService->getVtkUnstructuredGrid() : nullptr;
+    if (grid && m_constructionPanelGridMTime != qulonglong(grid->GetMTime()))
+        rebuildConstructionLayerPanel();
+    if (m_constructionRegionSource->currentData().toInt() != 1)
+        return true;
+    return applyConstructionLayerChanges(errorMessage);
 }
 
 void DamAnalysisWidget::clearConstructionLayerHighlights(bool renderNow)
@@ -1463,7 +1546,9 @@ void DamAnalysisWidget::captureConstructionRegionRoles()
         auto* choice = qobject_cast<QComboBox*>(m_constructionRegionTable->cellWidget(row, 3));
         if (!choice) continue;
         const auto& key = m_constructionRegionKeys[row];
-        m_constructionRegionRoles[QStringLiteral("%1/%2/%3").arg(key.category).arg(key.dim).arg(key.id)]
+        const QString category = key.category == QLatin1String(kOriginalMatypeCategory)
+            ? QStringLiteral("MATYPE") : key.category;
+        m_constructionRegionRoles[QStringLiteral("%1/%2/%3").arg(category).arg(key.dim).arg(key.id)]
             = choice->currentData().toInt();
     }
 }
@@ -1481,6 +1566,7 @@ bool DamAnalysisWidget::faceDamMaterialSets(QSet<int>& plate, QSet<int>& auxilia
     {
         auto* choice = qobject_cast<QComboBox*>(m_constructionRegionTable->cellWidget(row, 3));
         const int role = choice ? choice->currentData().toInt() : 0;
+        if (role == 0 && m_constructionRegionSource->currentData().toInt() == 1) continue;
         if (role == 0) return fail(QStringLiteral("请为面板坝的每个区域指定用途。"));
         if (role != 1 && role != 2 && role != 3 && role != 4)
             return fail(QStringLiteral("面板坝区域用途包含不适用的心墙角色，请重新指定。"));
@@ -1511,6 +1597,7 @@ bool DamAnalysisWidget::coreDamMaterialSets(QSet<int>& core, QString* error) con
     {
         auto* choice = qobject_cast<QComboBox*>(m_constructionRegionTable->cellWidget(row, 3));
         const int role = choice ? choice->currentData().toInt() : 0;
+        if (role == 0 && m_constructionRegionSource->currentData().toInt() == 1) continue;
         if (role == 0) return fail(QStringLiteral("请为心墙坝的每个区域指定用途。"));
         if (role != 1 && role != 2 && role != 5)
             return fail(QStringLiteral("心墙坝区域用途包含不适用的面板/附属结构角色，请重新指定。"));
@@ -1536,6 +1623,10 @@ QJsonObject DamAnalysisWidget::saveJson()
     for (auto it = m_constructionRegionRoles.cbegin(); it != m_constructionRegionRoles.cend(); ++it)
         roles.insert(it.key(), it.value());
     obj["construction_region_roles"] = roles;
+    if (m_constructionSourceMode >= 0)
+        obj["construction_region_source"] = m_constructionSourceMode;
+    if (m_requestedFillLayerCount > 0)
+        obj["construction_fill_layer_count"] = m_requestedFillLayerCount;
     obj["quiet_boundary_selection"]=m_quietBoundarySelection?m_quietBoundarySelection->save():QJsonObject();
     QJsonArray arr;
     for (int lineNo = 1; lineNo <= 40; ++lineNo)
@@ -1562,8 +1653,14 @@ void DamAnalysisWidget::loadJson(const QJsonObject& obj)
     m_loadingSettings = true;
     m_constructionRegionRoles.clear();
     const auto roles = obj.value("construction_region_roles").toObject();
+    m_requestedFillLayerCount = obj.value("construction_fill_layer_count").toInt(0);
+    m_constructionSourceMode = obj.value("construction_region_source").toInt(-1);
     for (auto it = roles.begin(); it != roles.end(); ++it)
+    {
         m_constructionRegionRoles.insert(it.key(), it.value().toInt());
+        if (m_constructionSourceMode < 0 && it.key().startsWith(QStringLiteral("Selection/")) && it.value().toInt() > 0)
+            m_constructionSourceMode = 1;
+    }
     if(m_quietBoundarySelection)
         m_quietBoundarySelection->load(obj.value("quiet_boundary_selection").toObject(),obj.value("quiet_boundary_enabled").toBool(false));
     const QJsonArray arr = obj.value("base_values").toArray();

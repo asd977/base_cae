@@ -6,6 +6,7 @@
 #include "core/MeshControlSelectionPresentation.h"
 
 #include <QString>
+#include <QSet>
 #include <QWidget>
 
 class QThread;
@@ -15,6 +16,7 @@ class QDoubleSpinBox;
 class QListWidget;
 class QLabel;
 class QPushButton;
+class QTemporaryDir;
 
 namespace Ui
 {
@@ -57,7 +59,7 @@ class MeshGlobalWorker : public QObject
 
   signals:
     void log(const QString& s);
-    void finishedOK(const QString& vtk, const QString& nas);
+    void finishedOK(const QString& vtk, const QString& nas, vtkSmartPointer<vtkUnstructuredGrid> grid);
     void finishedFail(const QString& err);
 
   public slots:
@@ -66,6 +68,8 @@ class MeshGlobalWorker : public QObject
   public:
     QString m_tempVtkPath;
     QString m_tempNasPath;
+    std::shared_ptr<std::atomic_bool> cancelled;
+    std::shared_ptr<QTemporaryDir> output;
 
   private:
     Params m_p;
@@ -104,6 +108,7 @@ class MeshGlobalMeshingWidget : public BasePage
     void setupGeometryScope();
     void refreshGeometryScope();
     void updateGeometryScope();
+    QString geometryScopeError() const;
     void stopGeometryPick();
     void initCombos();
     void refreshAlgoCombo(int dim);
@@ -122,6 +127,9 @@ class MeshGlobalMeshingWidget : public BasePage
   private:
     Ui::MeshGlobalMeshingWidget* ui = nullptr;
     QThread* m_thread = nullptr;
+    QPushButton* m_cancelButton = nullptr;
+    std::shared_ptr<std::atomic_bool> m_cancelled;
+    std::shared_ptr<QTemporaryDir> m_completedOutput;
     QString m_computeSubmeshUuid;
     QCheckBox* m_automaticMin = nullptr;
     QCheckBox* m_automaticMax = nullptr;
@@ -135,6 +143,8 @@ class MeshGlobalMeshingWidget : public BasePage
     QPushButton* m_pickGeometry = nullptr;
     QCheckBox* m_autoPartition = nullptr;
     QList<int> m_geometryIds[4];
+    QSet<int> m_availableGeometryIds;
+    bool m_hasSurfaceMeshingFallback = false;
     bool m_refreshingGeometry = false;
     bool m_pickingGeometry = false;
     MeshControlSelectionPresentation m_selectionPresentation;

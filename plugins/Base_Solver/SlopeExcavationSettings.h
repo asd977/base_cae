@@ -22,6 +22,7 @@ class SlopeExcavationSettings : public QWidget
     bool enabled() const;
     bool reinforced() const;
     QVector<QVector<int>> selectedStages();
+    QString staleGroupWarning() const;
     int stageCount() const;
     CaveExcavationBodyPage* stagePage(int index) const;
     CaveReinforcementFieldPage* reinforcement() const;
@@ -48,6 +49,7 @@ class SlopeExcavationSettings : public QWidget
   private:
     void updateState();
     void renumberStages();
+    void refreshStageCoverageHints();
 
     QCheckBox* m_enabled = nullptr;
     QComboBox* m_support = nullptr;

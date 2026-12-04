@@ -46,6 +46,8 @@ struct PreProcessingService
     virtual void clearEntityHighlight() = 0;
     virtual std::shared_ptr<const NativeCadSnapshot> nativeCadSnapshot() { return {}; }
     virtual QJsonArray entityBindings(int dim) { Q_UNUSED(dim); return {}; }
+    // Some surface-meshing sources are rebuilt from saved sketches or terrain inputs.
+    virtual bool hasSurfaceMeshingFallback() const { return false; }
 };
 
 #endif // PREPROCESSINGSERVICE_H

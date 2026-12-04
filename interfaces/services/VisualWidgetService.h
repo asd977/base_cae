@@ -5,6 +5,7 @@
 
 template <typename T> class vtkSmartPointer;
 
+class QWidget;
 class vtkProp;
 class vtkActor;
 class vtkProp3D;
@@ -76,6 +77,22 @@ class VisualWidgetService
 
     virtual void setBrandingVisible(bool visible, bool renderNow = true) = 0;
     virtual bool isBrandingVisible() const = 0;
+
+    virtual void setContextToolbar(QWidget* widget)
+    {
+        Q_UNUSED(widget);
+    }
+
+    virtual bool isParallelProjection() const
+    {
+        return false;
+    }
+
+    virtual void setParallelProjection(bool parallel, bool renderNow = true)
+    {
+        Q_UNUSED(parallel);
+        Q_UNUSED(renderNow);
+    }
 
     // Optional sketch-mode hooks. Existing visual widgets remain source-compatible.
     virtual void setSketchModeEnabled(bool enabled, const QString& title = QString())

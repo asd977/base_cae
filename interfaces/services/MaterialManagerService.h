@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QVector>
 #include <QPair>
+#include <services/MeshModuleControllerService.h>
 class BasePage;
 
 struct MaterialManagerService
@@ -42,6 +43,19 @@ struct MaterialManagerService
         Q_UNUSED(matypes);
         Q_UNUSED(message);
         return false;
+    }
+    virtual bool assignGroupToMaterial(const QString& entryId, const DomainKey& groupKey,
+                                       QString* message = nullptr)
+    {
+        Q_UNUSED(entryId);
+        Q_UNUSED(groupKey);
+        Q_UNUSED(message);
+        return false;
+    }
+    virtual QString assignedMaterialLabelForGroup(const DomainKey& groupKey) const
+    {
+        Q_UNUSED(groupKey);
+        return QString();
     }
 };
 

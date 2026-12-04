@@ -91,6 +91,7 @@ class Solver : public QObject, public SolverService
     void syncGeoStressConditionalNodes(ProjectNode* geostressNode) const;
     void syncAnalysisNodeNames() const;
     void syncChildNodeNames(ProjectNode* parent) const;
+    void syncCavernExcavationCoverageHints(ProjectNode* supportNode) const;
     void renameNodeByUuid(const QString& uuid);
     void syncDamAnalysisMCase(ProjectNode* analysisNode) const;
     void connectDamLayerUpdates(DamAnalysisWidget* page, ProjectNode* analysisNode) const;

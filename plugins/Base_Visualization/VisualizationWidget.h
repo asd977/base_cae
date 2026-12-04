@@ -89,6 +89,9 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     void setViewToolbarVisible(bool visible) override;
     void setBrandingVisible(bool visible, bool renderNow = true) override;
     bool isBrandingVisible() const override;
+    void setContextToolbar(QWidget* widget) override;
+    bool isParallelProjection() const override;
+    void setParallelProjection(bool parallel, bool renderNow = true) override;
 
     void showOrientationMarker(bool on);
 
@@ -149,6 +152,8 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     QHash<QString, bool> m_groupVisibility;
 
     QPointer<QFrame> m_toolbar;
+    QPointer<QWidget> m_contextToolbar;
+    QPointer<QVBoxLayout> m_rootLayout;
     QPointer<QToolBar> m_actionToolbar;
     QPointer<QSlider> m_globalOpacitySlider;
     QPointer<QToolButton> m_projectionButton;

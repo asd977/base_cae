@@ -4,6 +4,7 @@
 // nothing is fragmented, healed or changed in the CAD model.
 #include "MeshAutoSizingFormula.h"
 #include <NativeCadSnapshot.h>
+#include <services/PreProcessingService.h>
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
 #include <BRep_Builder.hxx>
@@ -15,11 +16,36 @@
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Shape.hxx>
 #include <QVector>
+#include <QObject>
+#include <QVariant>
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace MeshAutoSizing {
+inline double geometrySpan(PreProcessingService* geometry, int dimension, const QVariantList& ids)
+{
+    auto* bridge = dynamic_cast<QObject*>(geometry);
+    if (!bridge || bridge->metaObject()->indexOfMethod("meshingGeometryBounds(int,QVariantList)") < 0)
+        return 0.0;
+    QVariantList bounds;
+    if (!QMetaObject::invokeMethod(bridge, "meshingGeometryBounds", Qt::DirectConnection,
+            Q_RETURN_ARG(QVariantList, bounds), Q_ARG(int, dimension), Q_ARG(QVariantList, ids)) || bounds.size() != 6)
+        return 0.0;
+
+    double span = 0.0;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const double low = bounds[axis * 2].toDouble();
+        const double high = bounds[axis * 2 + 1].toDouble();
+        const double axisSpan = high - low;
+        if (!std::isfinite(axisSpan) || axisSpan < 0.0)
+            return 0.0;
+        span = std::max(span, axisSpan);
+    }
+    return span;
+}
+
 struct Scale {
     bool valid = false;
     double extent = 0.0;        // Largest dimension of the native OCC bounding box

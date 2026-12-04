@@ -6,6 +6,12 @@ namespace MeshAutoSizingFormula {
 enum class Density { Few, Normal, Fine };
 struct Sizes { double maximum = 0.0; double minimum = 0.0; int fineness = 2; };
 
+inline double maximumFromSpan(double span, int fineness)
+{
+    constexpr double divisions[]{12., 18., 25., 35., 50., 25.};
+    return span / divisions[std::clamp(fineness, 0, 5)];
+}
+
 // Geometry scale and robust short-edge size are expressed in the same OCC
 // coordinate unit. This is a reproducible initial guess, not a cell-count target.
 inline Sizes infer(double extent, double feature, Density level)

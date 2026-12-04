@@ -4,6 +4,7 @@
 
 #include <ContextMenuHub.h>
 #include <EventManager.h>
+#include <PublicConstants.h>
 #include <QHeaderView.h>
 #include <services/UiFrameService.h>
 #include <services/VisualWidgetService.h>
@@ -225,7 +226,8 @@ void ProjectTreeWidget::ensureSceneVisibleForCurrentNode(QTreeWidgetItem* curren
     const bool section=pageType.startsWith(QStringLiteral("SlopeLimitEquilibrium"));
     const bool meshAvailable=visual->getProp("mesh.imported.surface")||visual->getProp("mesh.imported.line")
         ||visual->getProp("mesh.global.surf")||visual->getProp("mesh.global.wire");
-    const bool post=module==QLatin1String("PostProcessing");
+    const bool post=module==QLatin1String("PostProcessing") &&
+        pageType!=QLatin1String(PublicConstants::kPagePostProcessComparison);
     const bool meshVisible=meshAvailable&&module!=QLatin1String("Geometry")&&!post&&!section;
     const bool geometryVisible=!post&&!section&&(module==QLatin1String("Geometry")||!meshAvailable);
     // Module visibility is a mask. Never overwrite each object's saved choice.

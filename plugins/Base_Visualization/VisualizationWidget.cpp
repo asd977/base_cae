@@ -169,6 +169,7 @@ VisualizationWidget::VisualizationWidget(QWidget* parent) : QWidget(parent)
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
+    m_rootLayout = layout;
 
     m_stack = new QStackedWidget(this);
     m_stack->setMinimumSize(0, 0);
@@ -1149,6 +1150,51 @@ void VisualizationWidget::setViewToolbarVisible(bool visible)
         return;
 
     m_toolbar->setVisible(visible);
+}
+
+void VisualizationWidget::setContextToolbar(QWidget* widget)
+{
+    if (m_contextToolbar && m_contextToolbar != widget)
+    {
+        if (m_rootLayout)
+            m_rootLayout->removeWidget(m_contextToolbar);
+        m_contextToolbar->hide();
+        m_contextToolbar->setParent(nullptr);
+        m_contextToolbar = nullptr;
+    }
+
+    if (!widget)
+        return;
+
+    m_contextToolbar = widget;
+    if (m_rootLayout)
+    {
+        const int idx = m_toolbar ? (m_rootLayout->indexOf(m_toolbar) + 1) : 0;
+        m_rootLayout->insertWidget(qMax(0, idx), widget);
+    }
+    widget->show();
+}
+
+bool VisualizationWidget::isParallelProjection() const
+{
+    return m_isParallelProjection;
+}
+
+void VisualizationWidget::setParallelProjection(bool parallel, bool renderNow)
+{
+    if (m_isParallelProjection == parallel &&
+        (!m_renderer || !m_renderer->GetActiveCamera() ||
+         (m_renderer->GetActiveCamera()->GetParallelProjection() != 0) == parallel))
+    {
+        return;
+    }
+
+    m_isParallelProjection = parallel;
+    if (m_renderer && m_renderer->GetActiveCamera())
+        m_renderer->GetActiveCamera()->SetParallelProjection(parallel ? 1 : 0);
+    updateProjectionButtonIcon();
+    if (renderNow)
+        render();
 }
 
 void VisualizationWidget::setBrandingVisible(bool visible, bool renderNow)

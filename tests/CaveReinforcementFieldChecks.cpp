@@ -50,7 +50,24 @@ int main(int argc,char** argv)
             }
             check(imat.open(QIODevice::ReadOnly)&&imat.readAll()==input,"material parameters remain unchanged");
         }
-        std::cout<<"PASS: reinforcement export accepts small and large auxiliary-bar areas without changing material parameters\n";
+        check(QFile::remove(dir.filePath("IMAT.DAT")), "remove material fixture");
+        page.loadJson({{"mode", 0}});
+        QString error;
+        check(page.exportFieldFiles(dir.path(), grid, 3, {{0, 1}, {1, -1}}, {}, &error),
+              qPrintable(error));
+        QFile field(dir.filePath("ALFAIE.DAT"));
+        check(field.open(QIODevice::ReadOnly | QIODevice::Text), "open neutral element field");
+        QTextStream neutral(&field);
+        check(neutral.readLine().simplified().startsWith("2 3 5 "), "neutral field covers both cells");
+        neutral.readLine();
+        for (int cell = 0; cell < 2; ++cell)
+        {
+            const auto values = neutral.readLine().simplified().split(' ');
+            check(values.size() == 9 && values[4].toDouble() == 1.0, "neutral stiffness factor");
+            for (int column = 5; column < 9; ++column)
+                check(values[column].toDouble() == 0.0, "neutral reinforcement increment");
+        }
+        std::cout << "PASS: reinforcement field export and disabled-mode neutral field\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<error.what()<<'\n';return 1;

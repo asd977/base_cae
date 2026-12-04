@@ -1746,19 +1746,24 @@ void UiFrame::buildRibbonTabs()
             auto* actMeshEdit =
                 makeAction(this, ":/resources/menu/minimal/mesh-edit.svg", "&显示控制");
             auto* actBarElements =
-                makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "&杆单元布置");
+                makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "&锚杆");
+            auto* barMenu = new QMenu(this);
+            auto* actNewBarPlacement = barMenu->addAction(tr("新建锚杆布置"));
+            actBarElements->setMenu(barMenu);
+            actBarElements->setToolTip(tr("打开上次的锚杆布置；用下拉菜单新建布置。"));
             auto* actMeshGrouping =
                 makeAction(this, ":/resources/menu/minimal/mesh-edit.svg", "&网格分组");
             auto* actQuality =
                 makeAction(this, ":/resources/menu/minimal/mesh-quality.svg", "&质量检查");
 
             addActionToPanel(panel, actMeshEdit, 3);
-            addActionToPanel(panel, actBarElements, 3);
+            panel->addLargeAction(actBarElements, QToolButton::MenuButtonPopup);
             addActionToPanel(panel, actMeshGrouping, 3);
             addActionToPanel(panel, actQuality, 3);
 
             bindEvent(this, actMeshEdit, PublicConstants::kActionPreprocessMeshEdit);
-            bindEvent(this, actBarElements, PublicConstants::kActionPreprocessBarElements);
+            bindEvent(this, actBarElements, PublicConstants::kActionPreprocessOpenBarElements);
+            bindEvent(this, actNewBarPlacement, PublicConstants::kActionPreprocessBarElements);
             bindEvent(this, actMeshGrouping, PublicConstants::kActionPreprocessMeshGrouping);
             bindEvent(this, actQuality, PublicConstants::kActionPreprocessQualityStd);
         }
@@ -2050,15 +2055,19 @@ void UiFrame::buildRibbonTabs()
                            "&等值面分割");
             auto* actXY =
                 makeAction(this, ":/resources/menu/minimal/post-curve.svg", "&曲线");
+            auto* actComparison =
+                makeAction(this, ":/resources/menu/minimal/post-curve.svg", "工况对比");
 
             addActionToPanel(panel, actIso, 3);
             addActionToPanel(panel, actIsoS, 3);
             addActionToPanel(panel, actXY, 3);
+            addActionToPanel(panel, actComparison, 3);
 
             bindEvent(this, actIso, PublicConstants::kActionPostProcessIsosurface);
             bindEvent(this, actIsoS,
                       PublicConstants::kActionPostProcessIsosurfaceSegmentation);
             bindEvent(this, actXY, PublicConstants::kActionPostProcessXyPlot);
+            bindEvent(this, actComparison, PublicConstants::kActionPostProcessComparison);
         }
 
     }

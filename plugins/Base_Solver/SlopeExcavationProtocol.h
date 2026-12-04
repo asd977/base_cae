@@ -133,14 +133,15 @@ inline bool prepare(const QDir& input, vtkUnstructuredGrid* grid, int dimension,
                 return fail(
                     QStringLiteral("第 %1 级的开挖区域与当前网格不一致，请重新选择。").arg(i + 1));
             const int id = sourceToCalculation[source];
-            if (selected.contains(id))
+            if (selected.contains(id) || layers.contains(id))
                 continue;
-            if (layers.contains(id))
-                return fail(QStringLiteral("同一网格区域不能分配到多个开挖级。"));
             selected.insert(id);
             layers.insert(id, -i - 1);
             prepared.layers[cells[id]] = -i - 1;
         }
+        if (selected.isEmpty())
+            return fail(QStringLiteral("第 %1 级所选单元已全部在更早开挖级中被移除，无有效新增开挖区域。")
+                            .arg(i + 1));
         stageElements.push_back(selected);
     }
     if (layers.size() == cells.size())

@@ -1,6 +1,7 @@
 #include "CaveExcavationBodyPage.h"
 
 #include <CustomComboBox.h>
+#include <EventManager.h>
 #include <PublicConstants.h>
 #include <PublicVariables.h>
 #include <PickManager.h>
@@ -40,6 +41,34 @@
 #include <vector>
 
 #include "SolverUiLayoutHelper.h"
+
+namespace
+{
+QString encodeCavernDomainKey(const DomainKey& key)
+{
+    if (!key.isValid())
+        return QString();
+    return QStringLiteral("%1|%2|%3").arg(key.category).arg(key.dim).arg(key.id);
+}
+
+DomainKey decodeCavernDomainKey(const QVariant& data)
+{
+    if (data.typeId() != QMetaType::QString)
+        return DomainKey{};
+    const QStringList parts = data.toString().split(QLatin1Char('|'));
+    if (parts.size() != 3)
+        return DomainKey{};
+    bool okDim = false;
+    bool okId = false;
+    const int dim = parts[1].toInt(&okDim);
+    const int id = parts[2].toInt(&okId);
+    if (!okDim || !okId)
+        return DomainKey{};
+    DomainKey key{parts[0], dim, id};
+    return key.isValid() ? key : DomainKey{};
+}
+} // namespace
+
 CaveExcavationBodyPage::CaveExcavationBodyPage(QWidget* parent)
     : BasePage("CaveExcavationBody"), ui(new Ui::CaveExcavationBodyPage)
 {
@@ -73,7 +102,7 @@ CaveExcavationBodyPage::CaveExcavationBodyPage(QWidget* parent)
 
     connect(m_groupPreviewTimer, &QTimer::timeout, this, [this]()
     {
-        updateGroupDomainHighlight(m_pendingPreviewGroup);
+        updateGroupDomainHighlight(m_pendingPreviewKey);
     });
 
     connect(m_addGroupBtn, &QPushButton::clicked,
@@ -99,6 +128,10 @@ CaveExcavationBodyPage::CaveExcavationBodyPage(QWidget* parent)
 
     setupGroupCombo();
     refreshSelectedGroupList();
+
+    EventManager::instance().registerHandler(
+        QStringLiteral("mesh.groups.changed"), this,
+        [this](const QVariantMap&) { onMeshGroupsChanged(); });
 }
 
 CaveExcavationBodyPage::~CaveExcavationBodyPage()
@@ -114,6 +147,7 @@ QString CaveExcavationBodyPage::pickDomain() const
 
 void CaveExcavationBodyPage::beforeLoad()
 {
+    m_pageActive = true;
     setupGroupCombo();
 
     const PickMode mode = currentPickMode();
@@ -122,8 +156,10 @@ void CaveExcavationBodyPage::beforeLoad()
 
     // View click selects a group candidate, not the excavation operation itself.
     // Use the same preferred category as the available excavation group list.
-    PickManager::instance().setPreferredDomainCategory(pickDomain(), m_uuid,
-                                                       selectionGroupCategory());
+    const QString category = selectionGroupCategory();
+    PickManager::instance().setPreferredDomainCategory(
+        pickDomain(), m_uuid, QStringLiteral("Selection,") + category +
+            (category == QLatin1String(kOriginalMatypeCategory) ? QStringLiteral(",MATYPE") : QString()));
     PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, m_viewPickEnabled);
     PickManager::instance().setBoxSelectEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, PickMode::Face);
@@ -131,13 +167,14 @@ void CaveExcavationBodyPage::beforeLoad()
 
     refreshSelectedGroupList();
     refreshGroupComboMarks();
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
 }
 
 void CaveExcavationBodyPage::beforeUnload()
 {
+    m_pageActive = false;
     m_groupPreviewTimer->stop();
-    m_pendingPreviewGroup = 0;
+    m_pendingPreviewKey = DomainKey{};
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, PickMode::Face);
     PickManager::instance().setPreviewDomain(pickDomain(), m_uuid, DomainKey{});
     PickManager::instance().setPreDeleteDomain(pickDomain(), m_uuid, DomainKey{});
@@ -151,32 +188,39 @@ QJsonObject CaveExcavationBodyPage::saveJson()
 {
     QJsonObject obj;
 
-    QJsonArray selectedGroupsArr;
-
-    QList<int> selected = selectedLayerGroups().values();
-    std::sort(selected.begin(), selected.end());
-
-    for (int g : selected)
-        selectedGroupsArr.append(g);
-
     const QString category = selectionGroupCategory();
     const int dim = layerDomainDim();
+    const QString savedCategory = category == QLatin1String(kOriginalMatypeCategory)
+        ? QStringLiteral("MATYPE") : category;
+
+    QList<DomainKey> applied = selectedDomainKeys().values();
+    std::sort(applied.begin(), applied.end(), [](const DomainKey& a, const DomainKey& b)
+    {
+        if (a.category != b.category)
+            return a.category < b.category;
+        if (a.dim != b.dim)
+            return a.dim < b.dim;
+        return a.id < b.id;
+    });
+
+    QJsonArray selectedGroupsArr;
+    QJsonArray selectedDomainsArr;
+    for (const DomainKey& dk : applied)
+    {
+        if (dk.category.compare(category, Qt::CaseInsensitive) == 0)
+            selectedGroupsArr.append(dk.id);
+        QJsonObject domainObj;
+        domainObj["category"] = dk.category == category ? savedCategory : dk.category;
+        domainObj["dim"] = dk.dim;
+        domainObj["id"] = dk.id;
+        selectedDomainsArr.append(domainObj);
+    }
 
     obj["selected_groups"] = selectedGroupsArr;
-    obj["selected_group_category"] = category;
+    obj["selected_group_category"] = savedCategory;
     obj["selected_group_dim"] = dim;
     obj["excavation_layer"] = excavationLayer();
     obj["enable_view_pick"] = m_viewPickEnabled;
-
-    QJsonArray selectedDomainsArr;
-    for (int g : selected)
-    {
-        QJsonObject domainObj;
-        domainObj["category"] = category;
-        domainObj["dim"] = dim;
-        domainObj["id"] = g;
-        selectedDomainsArr.append(domainObj);
-    }
     obj["selected_domains"] = selectedDomainsArr;
 
     // selected_domains 保存完整分组键；selected_groups 继续保留，兼容旧工程。
@@ -196,12 +240,12 @@ void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
         const QSignalBlocker block(m_viewPickCheck);
         m_viewPickCheck->setChecked(m_viewPickEnabled);
     }
-    PickManager::instance().setPreferredDomainCategory(pickDomain(), m_uuid,
-                                                       selectionGroupCategory());
+    const QString categoryForPick = selectionGroupCategory();
+    PickManager::instance().setPreferredDomainCategory(
+        pickDomain(), m_uuid, QStringLiteral("Selection,") + categoryForPick +
+            (categoryForPick == QLatin1String(kOriginalMatypeCategory) ? QStringLiteral(",MATYPE") : QString()));
     PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, m_viewPickEnabled);
 
-    // 旧工程没有 excavation_layer。调用方会先按原树顺序设置兼容值，
-    // 因此这里只在字段实际存在时覆盖当前值。
     if (obj.contains(QStringLiteral("excavation_layer")))
         setExcavationLayer(obj.value(QStringLiteral("excavation_layer")).toInt(-1));
 
@@ -214,6 +258,13 @@ void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
     for (int gid : availableGroupIds())
         availableGroups.insert(gid);
 
+    QSet<int> availableSelectionIds;
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+    {
+        for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+            availableSelectionIds.insert(set.key.id);
+    }
+
     const QJsonArray selectedDomainsArr = obj.value("selected_domains").toArray();
     for (const QJsonValue& value : selectedDomainsArr)
     {
@@ -221,13 +272,22 @@ void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
         const QString category = domainObj.value("category").toString().trimmed();
         const int dim = domainObj.value("dim").toInt(-1);
         const int gid = domainObj.value("id").toInt(std::numeric_limits<int>::min());
-        if (category.compare(currentCategory, Qt::CaseInsensitive) != 0 || dim != currentDim ||
-            gid == std::numeric_limits<int>::min() || gid == 0)
+        if (gid == std::numeric_limits<int>::min() || gid == 0 || dim != currentDim)
+            continue;
+
+        if (category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0)
         {
+            if (availableSelectionIds.isEmpty() || availableSelectionIds.contains(gid))
+                domains.insert(DomainKey{QStringLiteral("Selection"), currentDim, gid});
             continue;
         }
-        if (availableGroups.isEmpty() || availableGroups.contains(gid))
-            domains.insert(DomainKey{currentCategory, currentDim, gid});
+        if (category.compare(currentCategory, Qt::CaseInsensitive) == 0 ||
+            (currentCategory == QLatin1String(kOriginalMatypeCategory) &&
+             category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0))
+        {
+            if (availableGroups.isEmpty() || availableGroups.contains(gid))
+                domains.insert(DomainKey{currentCategory, currentDim, gid});
+        }
     }
 
     // 兼容旧工程：旧数据只有 selected_groups，类别由当前网格明确的开挖分组用途决定。
@@ -245,9 +305,9 @@ void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
         }
     }
 
+    m_savedDomains = domains;
     PickManager::instance().setAppliedDomains(pickDomain(), m_uuid, domains);
 
-    // 清理旧版可能残留的单面选择，当前页面以分组选择为准。
     PickManager::instance().setSelectedFaceKeys(
         pickDomain(), m_uuid, GridKind::Solid, QVector<vtkIdType>{}, true);
     PickManager::instance().setSelectedEdgeKeys(
@@ -255,7 +315,97 @@ void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
 
     refreshSelectedGroupList();
     refreshGroupComboMarks();
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
+    emit selectionChanged();
+}
+
+QStringList CaveExcavationBodyPage::staleSelectedGroupNames() const
+{
+    QStringList names;
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!meshSvc)
+        return names;
+
+    QHash<int, QString> staleById;
+    for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+    {
+        if (set.stale)
+            staleById.insert(set.key.id, set.name.trimmed().isEmpty()
+                                             ? QStringLiteral("网格组 %1").arg(set.key.id)
+                                             : set.name.trimmed());
+    }
+    if (staleById.isEmpty())
+        return names;
+
+    for (const DomainKey& dk : selectedDomainKeys())
+    {
+        if (dk.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+            staleById.contains(dk.id))
+        {
+            const QString n = staleById.value(dk.id);
+            if (!names.contains(n))
+                names.push_back(n);
+        }
+    }
+    return names;
+}
+
+void CaveExcavationBodyPage::setEarlierStageElementOwners(
+    const QHash<int, QString>& earlierStageByElem)
+{
+    if (m_earlierStageByElem == earlierStageByElem)
+        return;
+    m_earlierStageByElem = earlierStageByElem;
+    refreshSelectedGroupList();
+}
+
+void CaveExcavationBodyPage::onMeshGroupsChanged()
+{
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (meshSvc)
+    {
+        QSet<int> validSelectionIds;
+        for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+            validSelectionIds.insert(set.key.id);
+
+        QSet<DomainKey> current = PickManager::instance().appliedDomains(pickDomain(), m_uuid);
+        bool changed = false;
+        if (current.isEmpty() && !m_savedDomains.isEmpty())
+        {
+            for (const DomainKey& savedKey : std::as_const(m_savedDomains))
+            {
+                if (savedKey.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+                    validSelectionIds.contains(savedKey.id))
+                {
+                    current.insert(savedKey);
+                    changed = true;
+                }
+            }
+        }
+        for (auto it = current.begin(); it != current.end();)
+        {
+            if (it->category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+                !validSelectionIds.contains(it->id))
+            {
+                it = current.erase(it);
+                changed = true;
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        m_savedDomains = current;
+        if (changed)
+            PickManager::instance().setAppliedDomains(pickDomain(), m_uuid, current);
+    }
+
+    setupGroupCombo();
+    refreshSelectedGroupList();
+    refreshGroupComboMarks();
+    if (m_pageActive)
+        updateGroupDomainHighlight();
+    emit selectionChanged();
 }
 
 int CaveExcavationBodyPage::excavationLayer() const
@@ -276,10 +426,10 @@ QVector<int> CaveExcavationBodyPage::selectedElementIds()
 {
     std::set<int> uniq;
 
-    const QSet<int> groups = selectedLayerGroups();
-    for (int g : groups)
+    const QSet<DomainKey> keys = selectedDomainKeys();
+    for (const DomainKey& key : keys)
     {
-        const QVector<int> elemIds = elementIdsFromCells(groupCellIds(g));
+        const QVector<int> elemIds = elementIdsFromCells(domainKeyCellIds(key));
         for (int ke : elemIds)
             uniq.insert(ke);
     }
@@ -297,27 +447,36 @@ void CaveExcavationBodyPage::onDomainPicked(const QString& domain, const QString
                                               const DomainKey& key)
 {
     if (!m_viewPickEnabled || m_updatingGroupHighlight || !m_groupCombo ||
-        domain != pickDomain() || uuid != m_uuid ||
-        key.category.compare(selectionGroupCategory(), Qt::CaseInsensitive) != 0 ||
-        key.dim != layerDomainDim())
+        domain != pickDomain() || uuid != m_uuid || key.dim != layerDomainDim())
         return;
 
-    const int index = m_groupCombo->findData(key.id);
+    const bool isSelection = key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0;
+    const QString category = selectionGroupCategory();
+    const bool isSource = key.category.compare(category, Qt::CaseInsensitive) == 0 ||
+        (category == QLatin1String(kOriginalMatypeCategory) && key.category == QStringLiteral("MATYPE"));
+    if (!isSelection && !isSource)
+        return;
+
+    const DomainKey normalizedKey{
+        isSelection ? QStringLiteral("Selection") : selectionGroupCategory(),
+        layerDomainDim(),
+        key.id
+    };
+    const int index = m_groupCombo->findData(encodeCavernDomainKey(normalizedKey));
     if (index < 0)
         return;
     m_groupPreviewTimer->stop();
-    m_pendingPreviewGroup = 0;
+    m_pendingPreviewKey = DomainKey{};
     {
         const QSignalBlocker blocker(m_groupCombo);
         m_groupCombo->setCurrentIndex(index);
     }
-    // A click only previews/selects a group in the combo. The existing
-    // "Add to current" button owns the final change to the excavation set.
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
 }
 
 void CaveExcavationBodyPage::onClearClicked()
 {
+    m_savedDomains.clear();
     PickManager::instance().setAppliedDomains(pickDomain(), m_uuid, {});
     PickManager::instance().setSelectedDomain(pickDomain(), m_uuid, DomainKey{});
     PickManager::instance().setPreviewDomain(pickDomain(), m_uuid, DomainKey{});
@@ -328,7 +487,8 @@ void CaveExcavationBodyPage::onClearClicked()
 
     refreshSelectedGroupList();
     refreshGroupComboMarks();
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
+    emit selectionChanged();
 }
 
 void CaveExcavationBodyPage::onAddGroupClicked()
@@ -336,20 +496,22 @@ void CaveExcavationBodyPage::onAddGroupClicked()
     if (!m_groupCombo || m_groupCombo->currentIndex() < 0)
         return;
 
-    const int gid = m_groupCombo->currentData().toInt();
-    if (gid == 0)
+    const DomainKey key = decodeCavernDomainKey(m_groupCombo->currentData());
+    if (!key.isValid())
         return;
 
     QSet<DomainKey> domains =
         PickManager::instance().appliedDomains(pickDomain(), m_uuid);
 
-    domains.insert(DomainKey{selectionGroupCategory(), layerDomainDim(), gid});
+    domains.insert(key);
 
+    m_savedDomains = domains;
     PickManager::instance().setAppliedDomains(pickDomain(), m_uuid, domains);
 
     refreshSelectedGroupList();
     refreshGroupComboMarks();
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
+    emit selectionChanged();
 }
 
 void CaveExcavationBodyPage::onRemoveSelectedGroupsClicked()
@@ -363,17 +525,18 @@ void CaveExcavationBodyPage::onRemoveSelectedGroupsClicked()
     const auto items = m_groupList->selectedItems();
     for (QListWidgetItem* item : items)
     {
-        bool ok = false;
-        const int gid = item->data(Qt::UserRole).toInt(&ok);
-        if (ok)
-            domains.remove(DomainKey{selectionGroupCategory(), layerDomainDim(), gid});
+        const DomainKey key = decodeCavernDomainKey(item->data(Qt::UserRole));
+        if (key.isValid())
+            domains.remove(key);
     }
 
+    m_savedDomains = domains;
     PickManager::instance().setAppliedDomains(pickDomain(), m_uuid, domains);
 
     refreshSelectedGroupList();
     refreshGroupComboMarks();
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
+    emit selectionChanged();
 }
 
 void CaveExcavationBodyPage::onGroupChanged(int index)
@@ -381,9 +544,18 @@ void CaveExcavationBodyPage::onGroupChanged(int index)
     if (!m_groupCombo || index < 0 || index >= m_groupCombo->count())
         return;
 
+    if (m_groupCombo->itemData(index).toString() == QStringLiteral("__new_group__"))
+    {
+        const QSignalBlocker blocker(m_groupCombo);
+        m_groupCombo->setCurrentIndex(0);
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            meshSvc->openMeshGroupingForNewGroup();
+        return;
+    }
+
     m_groupPreviewTimer->stop();
-    m_pendingPreviewGroup = 0;
-    updateGroupDomainHighlight(0);
+    m_pendingPreviewKey = DomainKey{};
+    updateGroupDomainHighlight();
 }
 
 void CaveExcavationBodyPage::onGroupHovered(int index)
@@ -401,7 +573,7 @@ void CaveExcavationBodyPage::onGroupHovered(int index)
     m_groupCombo->setItemData(index, QColor(20, 70, 160), Qt::ForegroundRole);
     m_lastHoveredIndex = index;
 
-    m_pendingPreviewGroup = m_groupCombo->itemData(index).toInt();
+    m_pendingPreviewKey = decodeCavernDomainKey(m_groupCombo->itemData(index));
     m_groupPreviewTimer->start();
 }
 
@@ -415,12 +587,12 @@ void CaveExcavationBodyPage::onGroupDropdownClosed()
 
     m_lastHoveredIndex = -1;
     m_groupPreviewTimer->stop();
-    m_pendingPreviewGroup = 0;
+    m_pendingPreviewKey = DomainKey{};
 
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, PickMode::Face);
 
     refreshGroupComboMarks();
-    updateGroupDomainHighlight(0);
+    updateGroupDomainHighlight();
 }
 
 void CaveExcavationBodyPage::setupGroupCombo()
@@ -429,26 +601,27 @@ void CaveExcavationBodyPage::setupGroupCombo()
         return;
 
     m_groupPreviewTimer->stop();
-    m_pendingPreviewGroup = 0;
+    m_pendingPreviewKey = DomainKey{};
 
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshSvc)
         return;
 
-    const QVector<int> ids = availableGroupIds();
+    const QVector<DomainKey> keys = availableDomainKeys();
     const QVariant currentGroup = m_groupCombo->currentData();
 
     m_groupCombo->blockSignals(true);
     m_groupCombo->clear();
 
-    for (int id : ids)
+    for (const DomainKey& key : keys)
     {
-        QString text = groupDisplayText(id).trimmed();
+        QString text = domainKeyDisplayText(key).trimmed();
         if (text.isEmpty())
-            text = QStringLiteral("ID %1").arg(id);
-        m_groupCombo->addItem(text, id);
+            text = QStringLiteral("ID %1").arg(key.id);
+        m_groupCombo->addItem(text, encodeCavernDomainKey(key));
         m_groupCombo->setItemData(m_groupCombo->count() - 1, text, Qt::ToolTipRole);
     }
+    m_groupCombo->addItem(QStringLiteral("+ 去圈选新建网格组..."), QStringLiteral("__new_group__"));
 
     const int restoredIndex = currentGroup.isValid() ? m_groupCombo->findData(currentGroup) : -1;
     if (restoredIndex >= 0)
@@ -457,7 +630,7 @@ void CaveExcavationBodyPage::setupGroupCombo()
     m_groupCombo->blockSignals(false);
 
     if (m_addGroupBtn)
-        m_addGroupBtn->setEnabled(!ids.isEmpty());
+        m_addGroupBtn->setEnabled(!keys.isEmpty());
 
     if (m_removeGroupBtn)
         m_removeGroupBtn->setEnabled(true);
@@ -466,6 +639,27 @@ void CaveExcavationBodyPage::setupGroupCombo()
         m_groupList->setEnabled(true);
 
     refreshGroupComboMarks();
+}
+
+QVector<DomainKey> CaveExcavationBodyPage::availableDomainKeys() const
+{
+    QVector<DomainKey> out;
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!meshSvc)
+        return out;
+
+    const int dim = layerDomainDim();
+    for (const MeshTagSet& set : meshSvc->selectionTagSets(false))
+    {
+        if (set.key.dim == dim && !set.cellIds.isEmpty())
+            out.push_back(DomainKey{QStringLiteral("Selection"), dim, set.key.id});
+    }
+
+    const QString category = selectionGroupCategory();
+    for (int gid : availableGroupIds())
+        out.push_back(DomainKey{category, dim, gid});
+
+    return out;
 }
 
 QVector<int> CaveExcavationBodyPage::availableGroupIds() const
@@ -477,7 +671,12 @@ QVector<int> CaveExcavationBodyPage::availableGroupIds() const
         return out;
 
     const QVector<MeshTagSet> sets = meshSvc->domainTagSets();
-    const QString category = selectionGroupCategory();
+    QString category = selectionGroupCategory();
+    if (category == QLatin1String(kOriginalMatypeCategory) &&
+        std::none_of(sets.cbegin(), sets.cend(), [](const MeshTagSet& set) {
+            return set.key.category == QLatin1String(kOriginalMatypeCategory);
+        }))
+        category = QStringLiteral("MATYPE");
 
     for (const MeshTagSet& set : sets)
     {
@@ -497,13 +696,31 @@ QVector<int> CaveExcavationBodyPage::availableGroupIds() const
     return out;
 }
 
+QString CaveExcavationBodyPage::domainKeyDisplayText(const DomainKey& key) const
+{
+    if (!key.isValid())
+        return QString();
+    if (key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0)
+    {
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        {
+            const QString name = meshSvc->domainDisplayText(key).trimmed();
+            return name.isEmpty()
+                ? QStringLiteral("[网格组] 网格组 %1").arg(key.id)
+                : QStringLiteral("[网格组] %1").arg(name);
+        }
+        return QStringLiteral("[网格组] 网格组 %1").arg(key.id);
+    }
+    return groupDisplayText(key.id);
+}
+
 QString CaveExcavationBodyPage::groupDisplayText(int groupId) const
 {
     if (groupId == 0)
         return QString();
 
     const QString category = selectionGroupCategory();
-    if (category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+    if (category == QLatin1String(kOriginalMatypeCategory))
     {
         if (auto* materialSvc =
                 ServiceRegistry::instance().getService<MaterialManagerService>())
@@ -532,18 +749,18 @@ QString CaveExcavationBodyPage::groupDisplayText(int groupId) const
     return QStringLiteral("%1=%2").arg(category).arg(groupId);
 }
 
-QVector<vtkIdType> CaveExcavationBodyPage::groupCellIds(int groupId) const
+QVector<vtkIdType> CaveExcavationBodyPage::domainKeyCellIds(const DomainKey& domainKey) const
 {
     QVector<vtkIdType> out;
 
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshSvc)
+    if (!meshSvc || !domainKey.isValid())
         return out;
 
     MeshTagKey key;
-    key.category = selectionGroupCategory();
-    key.dim = layerDomainDim();
-    key.id = groupId;
+    key.category = domainKey.category;
+    key.dim = domainKey.dim;
+    key.id = domainKey.id;
 
     const QVector<MeshIdType> src = meshSvc->cellIdsOfTag(key);
     if (src.isEmpty())
@@ -572,8 +789,6 @@ QVector<vtkIdType> CaveExcavationBodyPage::groupCellIds(int groupId) const
             if (!cell)
                 continue;
 
-            // 开挖体只取当前工况维度的实体/区域单元。
-            // 2D 只取面/区域单元，3D 只取体单元；杆单元/线单元不参与高亮和开挖单元输出。
             if (cell->GetCellDimension() != targetDim)
                 continue;
         }
@@ -582,6 +797,11 @@ QVector<vtkIdType> CaveExcavationBodyPage::groupCellIds(int groupId) const
     }
 
     return out;
+}
+
+QVector<vtkIdType> CaveExcavationBodyPage::groupCellIds(int groupId) const
+{
+    return domainKeyCellIds(DomainKey{selectionGroupCategory(), layerDomainDim(), groupId});
 }
 
 QVector<vtkIdType> CaveExcavationBodyPage::visibleBoundaryFaceKeys(
@@ -730,20 +950,80 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
 
     m_groupList->clear();
 
-    QList<int> ids = selectedLayerGroups().values();
-    std::sort(ids.begin(), ids.end());
-
-    for (int id : ids)
+    QSet<int> staleSelectionIds;
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
     {
-        QString text = QStringLiteral("ID %1").arg(id);
+        for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+        {
+            if (set.stale)
+                staleSelectionIds.insert(set.key.id);
+        }
+    }
+
+    QList<DomainKey> keys = selectedDomainKeys().values();
+    std::sort(keys.begin(), keys.end(), [](const DomainKey& a, const DomainKey& b)
+    {
+        if (a.category != b.category)
+            return a.category < b.category;
+        return a.id < b.id;
+    });
+
+    for (const DomainKey& key : keys)
+    {
+        QString text = domainKeyDisplayText(key).trimmed();
+        if (text.isEmpty())
+            text = QStringLiteral("ID %1").arg(key.id);
+        const QString enc = encodeCavernDomainKey(key);
         if (m_groupCombo)
         {
-            const int index = m_groupCombo->findData(id);
+            const int index = m_groupCombo->findData(enc);
             if (index >= 0)
                 text = m_groupCombo->itemText(index);
         }
+
+        if (key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
+            staleSelectionIds.contains(key.id))
+        {
+            text += QStringLiteral("（⚠️ 网格重划后已失效，请重新圈选）");
+        }
+        else
+        {
+            QVector<int> elemIds = elementIdsFromCells(domainKeyCellIds(key));
+            std::sort(elemIds.begin(), elemIds.end());
+            elemIds.erase(std::unique(elemIds.begin(), elemIds.end()), elemIds.end());
+            if (!elemIds.isEmpty())
+            {
+                int earlierCount = 0;
+                QSet<QString> earlierStages;
+                for (int eid : elemIds)
+                {
+                    const QString owner = m_earlierStageByElem.value(eid);
+                    if (!owner.isEmpty())
+                    {
+                        ++earlierCount;
+                        earlierStages.insert(owner);
+                    }
+                }
+                if (earlierCount > 0)
+                {
+                    QStringList owners = earlierStages.values();
+                    std::sort(owners.begin(), owners.end());
+                    text += QStringLiteral("（新增 %1/%2 单元，%3 单元已在%4开挖）")
+                                .arg(elemIds.size() - earlierCount)
+                                .arg(elemIds.size())
+                                .arg(earlierCount)
+                                .arg(owners.join(QStringLiteral("、")));
+                }
+                else
+                {
+                    text += QStringLiteral("（%1 单元）").arg(elemIds.size());
+                }
+            }
+        }
+
         auto* item = new QListWidgetItem(text, m_groupList);
-        item->setData(Qt::UserRole, id);
+        item->setData(Qt::UserRole, enc);
+        item->setToolTip(text);
     }
 }
 
@@ -754,10 +1034,6 @@ void CaveExcavationBodyPage::refreshGroupComboMarks()
 
     for (int i = 0; i < m_groupCombo->count(); ++i)
     {
-        const int gid = m_groupCombo->itemData(i).toInt();
-
-        // 保留“名称 + ID”的调试显示，不添加勾选符号。
-        Q_UNUSED(gid);
         m_groupCombo->setItemData(i, QVariant(), Qt::BackgroundRole);
         m_groupCombo->setItemData(i, QVariant(), Qt::ForegroundRole);
     }
@@ -767,12 +1043,12 @@ void CaveExcavationBodyPage::updatePersistentSelectionFaces()
 {
     QVector<vtkIdType> allFaceKeys;
 
-    const QSet<int> groups = selectedLayerGroups();
+    const QSet<DomainKey> keys = selectedDomainKeys();
 
-    for (int gid : groups)
+    for (const DomainKey& dk : keys)
     {
         const QVector<vtkIdType> faceKeys =
-            visibleBoundaryFaceKeys(groupCellIds(gid));
+            visibleBoundaryFaceKeys(domainKeyCellIds(dk));
 
         for (vtkIdType key : faceKeys)
             allFaceKeys.push_back(key);
@@ -782,25 +1058,17 @@ void CaveExcavationBodyPage::updatePersistentSelectionFaces()
         pickDomain(), m_uuid, GridKind::Solid, allFaceKeys, true);
 }
 
-void CaveExcavationBodyPage::updateGroupDomainHighlight(int previewGroup)
+void CaveExcavationBodyPage::updateGroupDomainHighlight(const DomainKey& previewKey)
 {
-    const QString category = selectionGroupCategory();
-    const int dim = layerDomainDim();
-    const int selectedGroup =
-        m_groupCombo && m_groupCombo->currentData().isValid()
-            ? m_groupCombo->currentData().toInt()
-            : 0;
-
-    auto domainKey = [&](int groupId)
-    {
-        return groupId != 0 ? DomainKey{category, dim, groupId} : DomainKey{};
-    };
+    const DomainKey selectedKey = m_groupCombo
+        ? decodeCavernDomainKey(m_groupCombo->currentData())
+        : DomainKey{};
 
     auto& pickManager = PickManager::instance();
     m_updatingGroupHighlight = true;
-    pickManager.setSelectedDomain(pickDomain(), m_uuid, domainKey(selectedGroup));
+    pickManager.setSelectedDomain(pickDomain(), m_uuid, selectedKey);
     m_updatingGroupHighlight = false;
-    pickManager.setPreviewDomain(pickDomain(), m_uuid, domainKey(previewGroup));
+    pickManager.setPreviewDomain(pickDomain(), m_uuid, previewKey);
     pickManager.setPreDeleteDomain(pickDomain(), m_uuid, DomainKey{});
 }
 
@@ -820,25 +1088,53 @@ PickMode CaveExcavationBodyPage::currentPickMode() const
     return PickMode::Domain;
 }
 
-QSet<int> CaveExcavationBodyPage::selectedLayerGroups()
+QSet<DomainKey> CaveExcavationBodyPage::selectedDomainKeys() const
 {
-    QSet<int> out;
-
+    QSet<DomainKey> out;
     const QSet<DomainKey> owned =
         PickManager::instance().appliedDomains(pickDomain(), m_uuid);
 
     const QString category = selectionGroupCategory();
+    const int dim = layerDomainDim();
     QSet<int> availableGroups;
     for (int gid : availableGroupIds())
         availableGroups.insert(gid);
 
-    for (const DomainKey& key : owned)
+    QSet<int> availableSelectionIds;
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
     {
-        if (key.category.compare(category, Qt::CaseInsensitive) == 0 && key.id != 0 &&
-            (availableGroups.isEmpty() || availableGroups.contains(key.id)))
-            out.insert(key.id);
+        for (const MeshTagSet& set : meshSvc->selectionTagSets(true))
+            availableSelectionIds.insert(set.key.id);
     }
 
+    for (const DomainKey& key : owned)
+    {
+        if (key.id == 0 || key.dim != dim)
+            continue;
+        if (key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0)
+        {
+            if (availableSelectionIds.isEmpty() || availableSelectionIds.contains(key.id))
+                out.insert(DomainKey{QStringLiteral("Selection"), dim, key.id});
+            continue;
+        }
+        if (key.category.compare(category, Qt::CaseInsensitive) == 0 &&
+            (availableGroups.isEmpty() || availableGroups.contains(key.id)))
+        {
+            out.insert(DomainKey{category, dim, key.id});
+        }
+    }
+    return out;
+}
+
+QSet<int> CaveExcavationBodyPage::selectedLayerGroups()
+{
+    QSet<int> out;
+    const QString category = selectionGroupCategory();
+    for (const DomainKey& key : selectedDomainKeys())
+    {
+        if (key.category.compare(category, Qt::CaseInsensitive) == 0)
+            out.insert(key.id);
+    }
     return out;
 }
 
@@ -850,5 +1146,7 @@ QString CaveExcavationBodyPage::selectionGroupCategory() const
     // The same purpose map is used by excavation picking, the crane-beam page,
     // and imported source-domain grouping. Never derive it from MATYPE values.
     const QString category = meshSvc->domainCategoryForUse(MeshDomainUse::ExcavationRegion);
+    if (category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0)
+        return QLatin1String(kOriginalMatypeCategory);
     return category.isEmpty() ? QStringLiteral("LAYER") : category;
 }

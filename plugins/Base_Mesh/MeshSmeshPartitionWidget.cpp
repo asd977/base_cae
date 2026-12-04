@@ -21,6 +21,7 @@
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSlider>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVBoxLayout>
@@ -134,18 +135,13 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     form->addRow(tr("切面位置"), coordEditor);
     root->addLayout(form);
 
-    auto* addRow = new QGridLayout();
-    addRow->setHorizontalSpacing(6);
-    addRow->setVerticalSpacing(5);
-    auto* center = new QPushButton(tr("放到实体中心"), this);
+    auto* addRow = new QHBoxLayout();
+    addRow->setSpacing(6);
     auto* addAxis = new QPushButton(tr("添加切面"), this);
     m_updateAxis = new QPushButton(tr("更新选中"), this);
     m_updateAxis->setEnabled(false);
-    addRow->addWidget(center, 0, 0);
-    addRow->addWidget(addAxis, 0, 1);
-    addRow->addWidget(m_updateAxis, 1, 0, 1, 2);
-    addRow->setColumnStretch(0, 1);
-    addRow->setColumnStretch(1, 1);
+    addRow->addWidget(addAxis, 1);
+    addRow->addWidget(m_updateAxis, 1);
     root->addLayout(addRow);
 
     m_rules = new QListWidget(this);
@@ -153,19 +149,14 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     m_rules->setMaximumHeight(130);
     root->addWidget(m_rules);
 
-    auto* editRow = new QGridLayout();
-    editRow->setHorizontalSpacing(6);
-    editRow->setVerticalSpacing(5);
-    auto* remove = new QPushButton(tr("删除选中"), this);
+    auto* editRow = new QHBoxLayout();
+    editRow->setSpacing(6);
+    auto* remove = new QPushButton(tr("删除"), this);
     auto* clear = new QPushButton(tr("清空"), this);
-    auto* showCutters = new QPushButton(tr("显示切面"), this);
     m_preview = new QPushButton(tr("预览分块"), this);
-    editRow->addWidget(remove, 0, 0);
-    editRow->addWidget(clear, 0, 1);
-    editRow->addWidget(showCutters, 1, 0);
-    editRow->addWidget(m_preview, 1, 1);
-    editRow->setColumnStretch(0, 1);
-    editRow->setColumnStretch(1, 1);
+    editRow->addWidget(remove, 1);
+    editRow->addWidget(clear, 1);
+    editRow->addWidget(m_preview, 1);
     root->addLayout(editRow);
 
     m_summary = new QLabel(this);
@@ -177,21 +168,15 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     m_regions->setMaximumHeight(115);
     root->addWidget(m_regions);
 
-    auto* regionRow = new QGridLayout();
-    regionRow->setHorizontalSpacing(6);
-    regionRow->setVerticalSpacing(5);
-    auto* pickRegion = new QPushButton(tr("图形区选择分块"), this);
-    auto* showRegion = new QPushButton(tr("突出选中分块"), this);
-    auto* restore = new QPushButton(tr("恢复普通显示"), this);
-    regionRow->addWidget(pickRegion, 0, 0);
-    regionRow->addWidget(showRegion, 0, 1);
-    regionRow->addWidget(restore, 1, 0, 1, 2);
-    regionRow->setColumnStretch(0, 1);
-    regionRow->setColumnStretch(1, 1);
+    auto* regionRow = new QHBoxLayout();
+    regionRow->setSpacing(6);
+    auto* pickRegion = new QPushButton(tr("点选分块"), this);
+    auto* restore = new QPushButton(tr("恢复显示"), this);
+    regionRow->addWidget(pickRegion, 1);
+    regionRow->addWidget(restore, 1);
     root->addLayout(regionRow);
 
     connect(pickTarget, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::beginTargetVolumePick);
-    connect(center, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::snapCoordinateToTargetCenter);
     connect(addAxis, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::addAxisRule);
     connect(m_updateAxis, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::updateSelectedAxisRule);
     connect(m_targetVolume, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int)
@@ -205,24 +190,28 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
         updateAxisBounds(true);
         showCuttingPlanePreview();
     });
+    m_previewThrottleTimer = new QTimer(this);
+    m_previewThrottleTimer->setSingleShot(true);
+    m_previewThrottleTimer->setInterval(20);
+    connect(m_previewThrottleTimer, &QTimer::timeout, this, &MeshSmeshPartitionWidget::showCuttingPlanePreview);
+
     connect(m_coordinate, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double)
     {
         syncSliderFromCoordinate();
-        showCuttingPlanePreview();
+        scheduleCuttingPlanePreview();
     });
     connect(m_slider, &QSlider::valueChanged, this, &MeshSmeshPartitionWidget::onSliderValueChanged);
+    connect(m_slider, &QSlider::sliderReleased, this, [this]()
+    {
+        if (m_previewThrottleTimer && m_previewThrottleTimer->isActive())
+        {
+            m_previewThrottleTimer->stop();
+            showCuttingPlanePreview();
+        }
+    });
     connect(remove, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::removeSelectedRule);
     connect(clear, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::clearRules);
     connect(m_preview, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::previewPartition);
-    connect(showCutters, &QPushButton::clicked, this, [this]() {
-        if (auto* view = findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector"));
-            view && view->currentIndex() != 0)
-            view->setCurrentIndex(0);
-        else if (m_ruleData.isEmpty())
-            showCuttingPlanePreview();
-        else
-            showSavedCutters();
-    });
     if (auto* view = findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector")))
         connect(view, &QComboBox::currentIndexChanged, this, [this](int index) {
             if (index == 0) {
@@ -234,7 +223,6 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
             }
         });
     connect(pickRegion, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::beginRegionPick);
-    connect(showRegion, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::showSelectedRegion);
     connect(m_regions, &QListWidget::itemSelectionChanged, this, [this]() {
         if (m_pickMode != PickRegion) showSelectedRegion();
     });
@@ -410,7 +398,7 @@ void MeshSmeshPartitionWidget::onSliderValueChanged(int sliderPos)
         const QSignalBlocker blockCoord(m_coordinate);
         m_coordinate->setValue(rounded);
     }
-    showCuttingPlanePreview();
+    scheduleCuttingPlanePreview();
 }
 
 void MeshSmeshPartitionWidget::snapCoordinateToTargetCenter()
@@ -910,6 +898,17 @@ void MeshSmeshPartitionWidget::clearRules()
     invalidateRegionPreview();
     restoreCad();
     showCuttingPlanePreview();
+}
+
+void MeshSmeshPartitionWidget::scheduleCuttingPlanePreview()
+{
+    if (!m_previewThrottleTimer)
+    {
+        showCuttingPlanePreview();
+        return;
+    }
+    if (!m_previewThrottleTimer->isActive())
+        m_previewThrottleTimer->start();
 }
 
 void MeshSmeshPartitionWidget::showCuttingPlanePreview()

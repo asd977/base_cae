@@ -228,6 +228,107 @@ public:
     void setNodeDimmed(const QString&,bool) override {}
 };
 
+static void scopedSizeRecommendationChecks(QTreeWidget* tree, MeshModuleControllerService& mesh)
+{
+    auto& registry = ServiceRegistry::instance();
+    auto* loader = new QPluginLoader(QCoreApplication::applicationDirPath() + "/plugins/Base_Gemo.dll");
+    check(loader->load(), qPrintable(loader->errorString()));
+    auto* plugin = qobject_cast<PluginInterface*>(loader->instance());
+    check(plugin, "scoped sizing geometry plugin");
+    plugin->start();
+    auto* geometry = registry.getService<PreProcessingService>();
+    check(geometry, "scoped sizing geometry service");
+    geometry->newProject();
+    mesh.newProject();
+
+    const auto addBox = [&](double length, double x) {
+        EventManager::instance().sendEvent(PublicConstants::kActionPreprocessBox);
+        auto* node = dynamic_cast<ProjectNode*>(tree->currentItem());
+        auto* page = node ? node->getPage() : nullptr;
+        check(page && page->getPageType() == PublicConstants::kPagePreprocessBox, "box settings page");
+        page->loadJson({{"length", length}, {"width", length}, {"height", length}, {"x", x}, {"y", 0}, {"z", 0}});
+        auto* generate = page->findChild<QPushButton*>("generateButton");
+        check(generate, "box generate button");
+        generate->click();
+    };
+    addBox(5., 0.);
+    addBox(25., 50.);
+    int small = 0;
+    int large = 0;
+    for (const auto& id : geometry->listEntityIds(3))
+    {
+        double volume = 0.;
+        check(geometry->entityMeasure(3, id.toInt(), volume), "box volume");
+        if (std::abs(volume - 125.) < 1.e-4) small = id.toInt();
+        if (std::abs(volume - 15625.) < 1.e-4) large = id.toInt();
+    }
+    check(small > 0 && large > 0, "two CAD regions of different sizes");
+
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshGlobal);
+    auto* global = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(global && global->getPage() && global->data(0, ProjectNode::RoleKind) == "GlobalMeshing", "global mesh settings page");
+    global->getPage()->beforeLoad();
+    const double globalSize = global->getPage()->saveJson().value("max_size").toDouble();
+    check(std::abs(globalSize - 3.) < 1.e-5, "global recommendation uses the whole model");
+    auto* controller = dynamic_cast<QObject*>(&mesh);
+    for (int dimension : {3, 2, 1})
+    {
+        check(QMetaObject::invokeMethod(controller, "addSmeshSubmesh", Qt::DirectConnection,
+                     Q_ARG(int, dimension), Q_ARG(QString, global->getUuid())), "open local mesh page");
+        auto* node = dynamic_cast<ProjectNode*>(tree->currentItem());
+        auto* page = node ? node->getPage() : nullptr;
+        check(page && page != global->getPage(), "local mesh settings page");
+        page->beforeLoad();
+        auto* entities = page->findChild<QListWidget*>("submeshEntities");
+        auto* recommend = page->findChild<QPushButton*>("submeshRecommendSize");
+        auto* maximum = page->findChild<QDoubleSpinBox*>("submeshMaxSize");
+        check(entities && recommend && maximum && !recommend->isEnabled(), "recommendation requires geometry selection");
+        const auto selectEntity = [&](int id) {
+            for (int i = 0; i < entities->count(); ++i)
+                entities->item(i)->setCheckState(entities->item(i)->data(Qt::UserRole).toInt() == id ? Qt::Checked : Qt::Unchecked);
+            check(recommend->isEnabled(), "selected geometry enables recommendation");
+        };
+        const auto smallIds = geometry->entitySubshapeIds(3, small, dimension);
+        check(dimension == 3 || !smallIds.isEmpty(), "small region has subshapes");
+        selectEntity(dimension == 3 ? small : smallIds.first().toInt());
+        recommend->click();
+        check(std::abs(maximum->value() - .2) < 1.e-5, "recommendation uses selected geometry span");
+        if (dimension >= 2)
+            check(page->saveJson().value("min_size").toDouble(-1.) == 0., "recommendation enables local automatic minimum");
+        if (dimension == 3)
+        {
+            selectEntity(large);
+            check(std::abs(maximum->value() - .2) < 1.e-5, "selection changes leave the current size editable");
+            recommend->click();
+            check(std::abs(maximum->value() - 1.) < 1.e-5, "larger region receives a larger size");
+            auto* fineness = page->findChild<QComboBox*>("submeshFineness");
+            fineness->setCurrentIndex(fineness->findData(4));
+            recommend->click();
+            check(std::abs(maximum->value() - .5) < 1.e-5, "finest preset recommends a smaller size");
+            auto* mode = page->findChild<QComboBox*>("submeshMinimumMode");
+            mode->setCurrentIndex(mode->findData(1));
+            page->findChild<QDoubleSpinBox*>("submeshMinSize")->setValue(.75);
+            recommend->click();
+            check(maximum->value() == .75 && page->saveJson().value("min_size").toDouble() == .75,
+                  "recommendation respects explicit minimum");
+        }
+        if (dimension == 1)
+        {
+            page->findChild<QSpinBox*>("submeshEdgeSegments")->setValue(8);
+            check(!recommend->isEnabled() && !maximum->isEnabled(), "fixed edge divisions disable size recommendation");
+        }
+        const auto saved = page->saveJson();
+        page->loadJson(saved);
+        check(page->saveJson() == saved, "recommended settings survive serialization");
+        page->beforeUnload();
+    }
+    check(global->getPage()->saveJson().value("max_size").toDouble() == globalSize,
+          "local recommendations leave global parameters unchanged");
+    mesh.closeProject();
+    geometry->closeProject();
+    std::cout << "Mesh: real CAD and volume, face and edge size recommendation controls passed\n";
+}
+
 static void meshDomainRebuildChecks(QTreeWidget* tree,VisualWidgetService* visual)
 {
     auto& registry=ServiceRegistry::instance();
@@ -300,7 +401,9 @@ static void meshDomainRebuildChecks(QTreeWidget* tree,VisualWidgetService* visua
         picker.deactivate("DomainRebuild","fixture",PickMode::Domain);
     };
     verify(false);check(mesh->saveProject(),"save mixed domain project");check(mesh->loadProject(),"reload mixed domain project");verify(true);
-    mesh->closeProject();registry.registerService<ProjectManagerService>(previousTree);
+    mesh->closeProject();
+    scopedSizeRecommendationChecks(tree, *mesh);
+    registry.registerService<ProjectManagerService>(previousTree);
     std::cout<<"Mesh: 96 mixed wedge/hex groups retain membership on import and material/layer membership and highlights after reload\n";
 }
 

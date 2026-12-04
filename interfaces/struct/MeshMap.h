@@ -8,9 +8,12 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <array>
 #include <QSet>
 
 using MeshIdType = qint64;
+
+inline constexpr char kOriginalMatypeCategory[] = "ORIG_MATYPE";
 
 struct MeshTagKey
 {
@@ -47,6 +50,11 @@ struct MeshTagSet
     QVector<MeshIdType> cellIds;
     QVector<MeshIdType> edgeKeys;
     QVector<MeshIdType> faceKeys;
+
+    QString colorHex;
+    bool stale = false;
+    bool hasRefBounds = false;
+    std::array<double, 6> refBounds{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
 };
 
 struct MshPickMap

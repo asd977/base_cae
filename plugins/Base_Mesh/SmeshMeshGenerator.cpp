@@ -1188,6 +1188,43 @@ bool SmeshMeshGenerator::writeNastran(vtkUnstructuredGrid* grid, const QString& 
     return true;
 }
 
+namespace
+{
+std::mutex nativeCancellationMutex;
+std::shared_ptr<std::atomic_bool> nativeCancellationOwner;
+using NativeCancel = void (*)();
+NativeCancel nativeCancelRequest = nullptr;
+
+class NativeCancellationBinding
+{
+public:
+    NativeCancellationBinding(QLibrary& library, const std::shared_ptr<std::atomic_bool>& owner)
+    {
+        const std::lock_guard<std::mutex> lock(nativeCancellationMutex);
+        if (auto reset = reinterpret_cast<NativeCancel>(library.resolve("cae_smesh_reset_cancel")))
+            reset();
+        nativeCancellationOwner = owner;
+        nativeCancelRequest = reinterpret_cast<NativeCancel>(library.resolve("cae_smesh_request_cancel"));
+    }
+
+    ~NativeCancellationBinding()
+    {
+        const std::lock_guard<std::mutex> lock(nativeCancellationMutex);
+        nativeCancellationOwner.reset();
+        nativeCancelRequest = nullptr;
+    }
+};
+}
+
+void SmeshMeshGenerator::requestCancellation(const std::shared_ptr<std::atomic_bool>& cancelled)
+{
+    if (!cancelled || cancelled->exchange(true))
+        return;
+    const std::lock_guard<std::mutex> lock(nativeCancellationMutex);
+    if (cancelled == nativeCancellationOwner && nativeCancelRequest)
+        nativeCancelRequest();
+}
+
 bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, SmeshMeshingResult* result,
                                  QString* errMsg)
 {
@@ -1197,6 +1234,13 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
     const std::lock_guard<std::mutex> guard(generationMutex);
     if (errMsg) errMsg->clear();
     if (result) *result = {};
+    const auto cancelled = [&] {
+        if (!request.cancelled || !request.cancelled->load())
+            return false;
+        setError(errMsg, QStringLiteral("网格生成已取消。"));
+        return true;
+    };
+    if (cancelled()) return false;
     try {
         if (!QFileInfo::exists(request.inputGeometryPath)) {
             setError(errMsg, QStringLiteral("几何文件不存在：%1").arg(request.inputGeometryPath)); return false;
@@ -1568,8 +1612,15 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
             const auto* req = static_cast<const SmeshMeshingRequest*>(context);
             if (req->progress) req->progress(QString::fromUtf8(message));
         };
-        if (generate(&workflowNative, &nativeResult, error, sizeof(error), progress,
-                     const_cast<SmeshMeshingRequest*>(&request)) != 0) {
+        int nativeStatus = 0;
+        {
+            NativeCancellationBinding cancellation(library, request.cancelled);
+            if (cancelled()) return false;
+            nativeStatus = generate(&workflowNative, &nativeResult, error, sizeof(error), progress,
+                                    const_cast<SmeshMeshingRequest*>(&request));
+        }
+        if (cancelled()) return false;
+        if (nativeStatus != 0) {
             const QString detail = QString::fromUtf8(error);
             if (detail.contains(QStringLiteral("incompatible directions across their shared face"),
                                 Qt::CaseInsensitive))
@@ -1634,8 +1685,11 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
             output.surfaceElementCount *= 3; output.invalidElementCount = int(stats.invalidHexCount);
             output.minScaledJacobian = stats.minimumScaledJacobian;
         }
+        if (cancelled()) return false;
         if (request.exportVtk && !request.vtkPath.isEmpty() && !writeVtk(output.grid, request.vtkPath, errMsg)) return false;
+        if (cancelled()) return false;
         if (request.exportNas && !request.nasPath.isEmpty() && !writeNastran(output.grid, request.nasPath, errMsg)) return false;
+        if (cancelled()) return false;
         if (result) *result = output;
         return true;
     } catch (const Standard_Failure& ex) {

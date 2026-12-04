@@ -1,11 +1,13 @@
 ﻿#ifndef MATERIALLIBRARYDATA_H
 #define MATERIALLIBRARYDATA_H
 
+#include <QHash>
 #include <QMap>
 #include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <services/MeshModuleControllerService.h>
 
 struct MaterialEntry
 {
@@ -13,6 +15,8 @@ struct MaterialEntry
     QString name;
     QMap<QString, QString> properties;
     QSet<int> appliedMatypes;
+    QVector<DomainKey> appliedGroups;
+    QHash<DomainKey, qint64> appliedGroupOrder;
     bool transitionOnly = false;
     int transitionMatype = -1;
     QString seepageModelKey;

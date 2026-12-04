@@ -7,6 +7,7 @@ class QListWidget;
 class QLineEdit;
 class QDoubleSpinBox;
 class QComboBox;
+class QPushButton;
 class QSpinBox;
 
 // Adapted to this application's CAD service from TMSR's scoped Tet settings.
@@ -29,6 +30,8 @@ signals:
     void computeRequested(const QString& uuid);
 private:
     void updateSelection();
+    void updateSizeRecommendationControls();
+    void recommendSize();
     int m_dimension;
     QVector<int> m_selected;
     std::function<QStringList(int)> m_available;
@@ -36,6 +39,7 @@ private:
     QListWidget* m_entities;
     QLineEdit* m_name;
     QDoubleSpinBox* m_max;
+    QPushButton* m_recommendSize;
     QDoubleSpinBox* m_min;
     QComboBox* m_minMode;
     QComboBox* m_fineness = nullptr;

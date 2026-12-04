@@ -1,6 +1,8 @@
 ﻿#include "PickManager.h"
 
 #include <QCursor>
+#include <QDateTime>
+#include <QPolygonF>
 #include <PublicVariables.h>
 #include <ServiceRegistry.h>
 #include <services/MeshModuleControllerService.h>
@@ -15,17 +17,22 @@
 
 
 // VTK
+#include <vtkCamera.h>
 #include <vtkCell.h>
 #include <vtkCellData.h>
+#include <vtkCellTypes.h>
 #include <vtkCommand.h>
 #include <vtkIdList.h>
 #include <vtkLine.h>
 #include <vtkMapper.h>
 #include <vtkDataSetMapper.h>
+#include <vtkDoubleArray.h>
 #include <vtkCoordinate.h>
+#include <vtkFloatArray.h>
 #include <vtkNew.h>
 #include <vtkFieldData.h>
 #include <vtkMath.h>
+#include <vtkMatrix4x4.h>
 #include <vtkPlane.h>
 #include <vtkPointData.h>
 #include <vtkPolygon.h>
@@ -540,6 +547,10 @@ PickManager::PickManager(QObject* parent) : QObject(parent)
     m_cbMouseMove->SetClientData(this);
     m_cbMouseMove->SetCallback(&PickManager::OnMouseMove);
 
+    m_cbKeyPress = vtkSmartPointer<vtkCallbackCommand>::New();
+    m_cbKeyPress->SetClientData(this);
+    m_cbKeyPress->SetCallback(&PickManager::OnKeyPress);
+
     m_cellPicker = vtkSmartPointer<vtkCellPicker>::New();
     m_cellPicker->SetTolerance(0.01);
     m_hwSelector = vtkSmartPointer<vtkHardwareSelector>::New();
@@ -652,6 +663,25 @@ PickManager::PickManager(QObject* parent) : QObject(parent)
     m_visual->removeProp("pick.drag.rect", false);
     m_visual->addProp("pick.drag.rect", m_dragRectActor, QString("{pick} 框选框"),
                       QString("拾取框选框"), true, true);
+
+    // ================== polygon / lasso 2D overlay ==================
+    m_lassoPts = vtkSmartPointer<vtkPoints>::New();
+    m_lassoLines = vtkSmartPointer<vtkCellArray>::New();
+    m_lassoPoly = vtkSmartPointer<vtkPolyData>::New();
+    m_lassoPoly->SetPoints(m_lassoPts);
+    m_lassoPoly->SetLines(m_lassoLines);
+    m_lassoMapper = vtkSmartPointer<vtkPolyDataMapper2D>::New();
+    m_lassoMapper->SetInputData(m_lassoPoly);
+    if (auto* tcoord = m_lassoMapper->GetTransformCoordinate())
+        tcoord->SetCoordinateSystemToDisplay();
+    m_lassoActor = vtkSmartPointer<vtkActor2D>::New();
+    m_lassoActor->SetMapper(m_lassoMapper);
+    m_lassoActor->GetProperty()->SetColor(1.0, 0.56, 0.13);
+    m_lassoActor->GetProperty()->SetLineWidth(2.0);
+    m_lassoActor->SetVisibility(false);
+    m_visual->removeProp("pick.lasso.poly", false);
+    m_visual->addProp("pick.lasso.poly", m_lassoActor, QString("{pick} 圈选轮廓"),
+                      QString("拾取多边形圈选轮廓"), true, true);
 
            // ================== Edge overlay (polyline) ==================
     m_edgePts = vtkSmartPointer<vtkPoints>::New();
@@ -1161,6 +1191,16 @@ void PickManager::deactivate(const QString& domain, const QString& uuid, PickMod
     m_currentDomain.clear();
     m_currentUUid.clear();
     m_pickMode = PickMode::Node;
+    if (domain == m_cellPickDomain && uuid == m_cellPickUuid)
+    {
+        m_cellPickEnabled = false;
+        m_cellPickDomain.clear();
+        m_cellPickUuid.clear();
+        m_cellPickOverrideProp = nullptr;
+        m_cellPickRestrictAllowed = false;
+        m_cellPickAllowedIds.clear();
+        cancelActivePolygon();
+    }
     restoreFaceColoring();
 
     if (m_selActor)
@@ -1232,6 +1272,15 @@ void PickManager::resetProjectState()
     m_dragMoved = false;
     m_dragUseBox = false;
     m_dragBoxDeselect = false;
+    m_cellPickEnabled = false;
+    m_cellPickDomain.clear();
+    m_cellPickUuid.clear();
+    m_cellDragBox = false;
+    m_cellFreehandDragging = false;
+    m_cellPickOverrideProp = nullptr;
+    m_cellPickRestrictAllowed = false;
+    m_cellPickAllowedIds.clear();
+    cancelActivePolygon();
     m_dirtyBits = DirtyNone;
     m_rebuildScheduled = false;
 
@@ -1502,6 +1551,7 @@ void PickManager::setupPicking()
     m_rightPressTag = iren->AddObserver(vtkCommand::RightButtonPressEvent, m_cbRightPress, 0.5);
     m_rightReleaseTag = iren->AddObserver(vtkCommand::RightButtonReleaseEvent, m_cbRightRelease, 0.5);
     m_mouseMoveTag = iren->AddObserver(vtkCommand::MouseMoveEvent, m_cbMouseMove, 1.0);
+    m_keyPressTag = iren->AddObserver(vtkCommand::KeyPressEvent, m_cbKeyPress, 1.0);
 }
 
 void PickManager::teardownPicking()
@@ -1537,6 +1587,11 @@ void PickManager::teardownPicking()
         iren->RemoveObserver(m_mouseMoveTag);
         m_mouseMoveTag = 0;
     }
+    if (m_keyPressTag)
+    {
+        iren->RemoveObserver(m_keyPressTag);
+        m_keyPressTag = 0;
+    }
 
 }
 
@@ -1549,6 +1604,43 @@ void PickManager::OnLeftButtonPress(vtkObject* caller, unsigned long, void* clie
 
     int xy[2];
     iren->GetEventPosition(xy);
+
+    if (self->cellPickingActive())
+    {
+        if (iren->GetAltKey() != 0)
+            return;
+
+        self->m_leftDown = true;
+        self->m_dragMoved = false;
+        self->m_dragStart[0] = xy[0];
+        self->m_dragStart[1] = xy[1];
+        self->m_dragEnd[0] = xy[0];
+        self->m_dragEnd[1] = xy[1];
+        self->m_cellDragBox = false;
+        self->m_cellFreehandDragging = false;
+
+        if (self->m_cellPickTool == CellPickTool::Box)
+        {
+            self->m_cellDragBox = true;
+            self->m_cbLeftPress->AbortFlagOn();
+            if (auto* style = iren->GetInteractorStyle())
+            {
+                style->SetEnabled(0);
+                self->m_styleDisabledByBoxSelect = true;
+            }
+            self->updateDragRect(xy[0], xy[1], xy[0], xy[1], false);
+        }
+        else if (self->m_cellPickTool == CellPickTool::Polygon)
+        {
+            self->m_cbLeftPress->AbortFlagOn();
+            if (auto* style = iren->GetInteractorStyle())
+            {
+                style->SetEnabled(0);
+                self->m_styleDisabledByBoxSelect = true;
+            }
+        }
+        return;
+    }
 
     self->m_leftDown = true;
     self->m_dragMoved = false;
@@ -1587,11 +1679,61 @@ void PickManager::OnMouseMove(vtkObject* caller, unsigned long, void* clientData
 {
     auto* self = static_cast<PickManager*>(clientData);
     auto iren = vtkRenderWindowInteractor::SafeDownCast(caller);
-    if (!self || !iren || !self->m_leftDown)
+    if (!self || !iren)
         return;
 
     int xy[2];
     iren->GetEventPosition(xy);
+
+    if (self->cellPickingActive())
+    {
+        if (self->m_leftDown)
+        {
+            self->m_dragEnd[0] = xy[0];
+            self->m_dragEnd[1] = xy[1];
+            const int dx = std::abs(self->m_dragEnd[0] - self->m_dragStart[0]);
+            const int dy = std::abs(self->m_dragEnd[1] - self->m_dragStart[1]);
+            self->m_dragMoved = self->m_dragMoved || (dx >= 3 || dy >= 3);
+
+            if (self->m_cellDragBox && self->m_dragMoved)
+            {
+                self->m_cbMouseMove->AbortFlagOn();
+                self->updateDragRect(self->m_dragStart[0], self->m_dragStart[1],
+                                     self->m_dragEnd[0], self->m_dragEnd[1], true);
+            }
+            else if (self->m_cellPickTool == CellPickTool::Polygon &&
+                     (self->m_cellFreehandDragging || dx >= 6 || dy >= 6))
+            {
+                self->m_cbMouseMove->AbortFlagOn();
+                if (!self->m_cellFreehandDragging)
+                {
+                    self->m_cellFreehandDragging = true;
+                    if (self->m_lassoVertices.isEmpty())
+                        self->m_lassoVertices.push_back(
+                            QPointF(self->m_dragStart[0], self->m_dragStart[1]));
+                }
+                const QPointF pt(xy[0], xy[1]);
+                if (self->m_lassoVertices.isEmpty() ||
+                    std::hypot(pt.x() - self->m_lassoVertices.last().x(),
+                               pt.y() - self->m_lassoVertices.last().y()) >= 6.0)
+                {
+                    self->m_lassoVertices.push_back(pt);
+                    self->updateLassoOverlay(nullptr);
+                }
+            }
+        }
+        else if (self->m_cellPickTool == CellPickTool::Polygon &&
+                 !self->m_lassoVertices.isEmpty())
+        {
+            const QPointF cursor(xy[0], xy[1]);
+            self->updateLassoOverlay(&cursor);
+        }
+        return;
+    }
+
+    if (!self->m_leftDown)
+        return;
+
     self->m_dragEnd[0] = xy[0];
     self->m_dragEnd[1] = xy[1];
 
@@ -1618,6 +1760,98 @@ void PickManager::OnLeftButtonRelease(vtkObject* caller, unsigned long, void* cl
     iren->GetEventPosition(xy);
     self->m_dragEnd[0] = xy[0];
     self->m_dragEnd[1] = xy[1];
+
+    if (self->cellPickingActive() && self->m_leftDown)
+    {
+        const bool dragged = self->m_dragMoved ||
+                             (std::abs(self->m_dragEnd[0] - self->m_dragStart[0]) >= 3) ||
+                             (std::abs(self->m_dragEnd[1] - self->m_dragStart[1]) >= 3);
+        const bool remove = self->effectiveCellPickRemove(iren);
+
+        if (self->m_cellPickTool == CellPickTool::Click)
+        {
+            if (!dragged)
+                self->pickSingleTopCellAt(xy[0], xy[1], remove);
+        }
+        else if (self->m_cellPickTool == CellPickTool::Box)
+        {
+            self->m_cbLeftRelease->AbortFlagOn();
+            if (self->m_cellDragBox && dragged)
+            {
+                const int xmin = std::min(self->m_dragStart[0], self->m_dragEnd[0]);
+                const int xmax = std::max(self->m_dragStart[0], self->m_dragEnd[0]);
+                const int ymin = std::min(self->m_dragStart[1], self->m_dragEnd[1]);
+                const int ymax = std::max(self->m_dragStart[1], self->m_dragEnd[1]);
+                const QVector<QPointF> rect = {
+                    QPointF(xmin, ymin), QPointF(xmax, ymin),
+                    QPointF(xmax, ymax), QPointF(xmin, ymax)
+                };
+                self->evaluateCellAreaPick(rect, remove);
+            }
+            else if (!dragged)
+            {
+                self->pickSingleTopCellAt(xy[0], xy[1], remove);
+            }
+        }
+        else if (self->m_cellPickTool == CellPickTool::Polygon)
+        {
+            self->m_cbLeftRelease->AbortFlagOn();
+            if (self->m_cellFreehandDragging)
+            {
+                const QVector<QPointF> poly = self->m_lassoVertices;
+                self->m_lassoVertices.clear();
+                self->updateLassoOverlay(nullptr);
+                if (poly.size() >= 3)
+                    self->evaluateCellAreaPick(poly, remove);
+            }
+            else
+            {
+                const QPointF pt(xy[0], xy[1]);
+                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                const bool closeToStart =
+                    self->m_lassoVertices.size() >= 3 &&
+                    std::hypot(pt.x() - self->m_lassoVertices.first().x(),
+                               pt.y() - self->m_lassoVertices.first().y()) <= 10.0;
+                const bool doubleClickClose =
+                    self->m_lassoVertices.size() >= 3 &&
+                    (nowMs - self->m_lastPolygonClickMs) <= 350 &&
+                    std::hypot(pt.x() - self->m_lastPolygonClickPos.x(),
+                               pt.y() - self->m_lastPolygonClickPos.y()) <= 6.0;
+                if (closeToStart || doubleClickClose)
+                {
+                    const QVector<QPointF> poly = self->m_lassoVertices;
+                    self->m_lassoVertices.clear();
+                    self->updateLassoOverlay(nullptr);
+                    self->evaluateCellAreaPick(poly, remove);
+                }
+                else
+                {
+                    if (self->m_lassoVertices.isEmpty() ||
+                        std::hypot(pt.x() - self->m_lassoVertices.last().x(),
+                                   pt.y() - self->m_lassoVertices.last().y()) >= 2.0)
+                    {
+                        self->m_lassoVertices.push_back(pt);
+                    }
+                    self->m_lastPolygonClickMs = nowMs;
+                    self->m_lastPolygonClickPos = pt;
+                    self->updateLassoOverlay(&pt);
+                }
+            }
+        }
+
+        if (self->m_styleDisabledByBoxSelect)
+        {
+            if (auto* style = iren->GetInteractorStyle())
+                style->SetEnabled(1);
+            self->m_styleDisabledByBoxSelect = false;
+        }
+        self->m_leftDown = false;
+        self->m_dragMoved = false;
+        self->m_cellDragBox = false;
+        self->m_cellFreehandDragging = false;
+        self->updateDragRect(0, 0, 0, 0, false);
+        return;
+    }
 
     const bool useBox = self->m_dragUseBox;
     const bool dragged = self->m_dragMoved || (std::abs(self->m_dragEnd[0]-self->m_dragStart[0])>=3) ||
@@ -1760,11 +1994,18 @@ static DomainKey resolveDomainKeyFromMap(const MshPickMap& map, GridKind kind,
     DomainKey pickedKey;
     if (!preferred.isEmpty())
     {
-        for (const DomainKey& key : candidates)
+        const QStringList preferredList = preferred.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        for (const QString& prefRaw : preferredList)
         {
-            if (key.category.compare(preferred, Qt::CaseInsensitive) == 0 &&
-                domainKeyIsValidForDisplay(key))
-                return key;
+            const QString pref = prefRaw.trimmed();
+            if (pref.isEmpty())
+                continue;
+            for (const DomainKey& key : candidates)
+            {
+                if (key.category.compare(pref, Qt::CaseInsensitive) == 0 &&
+                    domainKeyIsValidForDisplay(key))
+                    return key;
+            }
         }
         return DomainKey{};
     }
@@ -5762,4 +6003,616 @@ QHash<int, QVector<int>> PickManager::getFaceNodesByKe(const QString& domain, co
     }
 
     return nodesByKe;
+}
+
+void PickManager::OnKeyPress(vtkObject* caller, unsigned long, void* clientData, void*)
+{
+    auto* self = static_cast<PickManager*>(clientData);
+    auto* iren = vtkRenderWindowInteractor::SafeDownCast(caller);
+    if (!self || !iren || !self->cellPickingActive())
+        return;
+
+    const QString sym = QString::fromLatin1(iren->GetKeySym()).trimmed();
+    if (self->m_cellPickTool == CellPickTool::Polygon && !self->m_lassoVertices.isEmpty())
+    {
+        if (sym == QLatin1String("Escape"))
+        {
+            self->m_cbKeyPress->AbortFlagOn();
+            self->cancelActivePolygon();
+        }
+        else if (sym == QLatin1String("BackSpace"))
+        {
+            self->m_cbKeyPress->AbortFlagOn();
+            self->undoLastPolygonVertex();
+        }
+        else if (sym == QLatin1String("Return") || sym == QLatin1String("KP_Enter") ||
+                 sym == QLatin1String("space"))
+        {
+            self->m_cbKeyPress->AbortFlagOn();
+            if (self->m_lassoVertices.size() >= 3)
+            {
+                const QVector<QPointF> poly = self->m_lassoVertices;
+                self->m_lassoVertices.clear();
+                self->updateLassoOverlay(nullptr);
+                self->evaluateCellAreaPick(poly, self->effectiveCellPickRemove(iren));
+            }
+            else
+            {
+                self->cancelActivePolygon();
+            }
+        }
+    }
+}
+
+void PickManager::setCellPickingConfig(const QString& domain, const QString& uuid, bool enabled,
+                                       CellPickTool tool, CellPickDepth depth,
+                                       CellPickContainment containment, CellPickBoolean op)
+{
+    const bool toolChanged = (m_cellPickTool != tool) || (m_cellPickEnabled != enabled);
+    m_cellPickDomain = domain;
+    m_cellPickUuid = uuid;
+    m_cellPickEnabled = enabled;
+    m_cellPickTool = tool;
+    m_cellPickDepth = depth;
+    m_cellPickContainment = containment;
+    m_cellPickOp = op;
+
+    if (toolChanged)
+        cancelActivePolygon();
+    if (enabled && (m_currentDomain != domain || m_currentUUid != uuid))
+        activate(domain, uuid, PickMode::Face);
+}
+
+void PickManager::clearCellPickingConfig(const QString& domain, const QString& uuid)
+{
+    if (!domain.isEmpty() && domain != m_cellPickDomain)
+        return;
+    if (!uuid.isEmpty() && uuid != m_cellPickUuid)
+        return;
+
+    m_cellPickEnabled = false;
+    m_cellPickDomain.clear();
+    m_cellPickUuid.clear();
+    m_cellPickOverrideProp = nullptr;
+    m_cellPickRestrictAllowed = false;
+    m_cellPickAllowedIds.clear();
+    cancelActivePolygon();
+}
+
+void PickManager::setCellPickingOverrideActor(vtkProp* overrideProp,
+                                              bool restrictToAllowedCells,
+                                              const QSet<vtkIdType>& allowedCells)
+{
+    m_cellPickOverrideProp = overrideProp;
+    m_cellPickRestrictAllowed = restrictToAllowedCells;
+    m_cellPickAllowedIds = allowedCells;
+}
+
+void PickManager::cancelActivePolygon()
+{
+    m_lassoVertices.clear();
+    m_cellFreehandDragging = false;
+    m_lastPolygonClickMs = 0;
+    updateLassoOverlay(nullptr);
+}
+
+bool PickManager::undoLastPolygonVertex()
+{
+    if (m_lassoVertices.isEmpty())
+        return false;
+    m_lassoVertices.removeLast();
+    updateLassoOverlay(nullptr);
+    return true;
+}
+
+bool PickManager::hasActivePolygon() const
+{
+    return !m_lassoVertices.isEmpty();
+}
+
+bool PickManager::cellPickingActive() const
+{
+    return m_cellPickEnabled && !m_cellPickDomain.isEmpty() &&
+           m_currentDomain == m_cellPickDomain && m_currentUUid == m_cellPickUuid;
+}
+
+bool PickManager::effectiveCellPickRemove(vtkRenderWindowInteractor* iren) const
+{
+    if (iren)
+    {
+        if (iren->GetControlKey() != 0)
+            return true;
+        if (iren->GetShiftKey() != 0)
+            return false;
+    }
+    return m_cellPickOp == CellPickBoolean::Remove;
+}
+
+void PickManager::updateLassoOverlay(const QPointF* cursorPos)
+{
+    if (!m_lassoActor || !m_lassoPts || !m_lassoLines || !m_lassoPoly)
+        return;
+
+    if (m_lassoVertices.isEmpty())
+    {
+        m_lassoActor->SetVisibility(false);
+        if (m_visual)
+            m_visual->render();
+        return;
+    }
+
+    m_lassoPts->Reset();
+    m_lassoLines->Reset();
+
+    QVector<QPointF> drawPts = m_lassoVertices;
+    if (cursorPos && !m_cellFreehandDragging)
+        drawPts.push_back(*cursorPos);
+
+    for (const QPointF& p : drawPts)
+        m_lassoPts->InsertNextPoint(p.x(), p.y(), 0.0);
+
+    for (int i = 0; i + 1 < drawPts.size(); ++i)
+    {
+        vtkIdType ids[2] = {i, i + 1};
+        m_lassoLines->InsertNextCell(2, ids);
+    }
+    if (drawPts.size() >= 3)
+    {
+        vtkIdType closeIds[2] = {drawPts.size() - 1, 0};
+        m_lassoLines->InsertNextCell(2, closeIds);
+    }
+
+    m_lassoPts->Modified();
+    m_lassoLines->Modified();
+    m_lassoPoly->Modified();
+    m_lassoActor->SetVisibility(true);
+    if (m_visual)
+        m_visual->render();
+}
+
+bool PickManager::pickSingleTopCellAt(int x, int y, bool remove)
+{
+    if (!m_visual || !m_visual->renderer() || !m_gridSolid)
+        return false;
+
+    vtkProp* activeProp = m_cellPickOverrideProp ? m_cellPickOverrideProp.GetPointer() : m_solidProp;
+    if (!activeProp)
+        return false;
+
+    vtkNew<vtkCellPicker> picker;
+    picker->SetTolerance(0.01);
+    picker->InitializePickList();
+    picker->AddPickList(activeProp);
+    picker->PickFromListOn();
+    if (!picker->Pick(x, y, 0.0, m_visual->renderer()))
+        return false;
+
+    vtkDataSet* pickedDs = picker->GetDataSet();
+    const vtkIdType pickedCid = picker->GetCellId();
+    if (!pickedDs || pickedCid < 0 || pickedCid >= pickedDs->GetNumberOfCells())
+        return false;
+
+    vtkIdType origCid = pickedCid;
+    if (vtkDataArray* origArr = originalCellIdArray(pickedDs))
+    {
+        if (pickedCid < origArr->GetNumberOfTuples())
+            origCid = static_cast<vtkIdType>(origArr->GetTuple1(pickedCid));
+    }
+
+    if (origCid < 0 || origCid >= m_gridSolid->GetNumberOfCells())
+        return false;
+
+    int meshDim = 0;
+    for (vtkIdType cid = 0; cid < m_gridSolid->GetNumberOfCells(); ++cid)
+        if (vtkCell* c = m_gridSolid->GetCell(cid))
+            meshDim = qMax(meshDim, c->GetCellDimension());
+
+    vtkCell* cell = m_gridSolid->GetCell(origCid);
+    if (!cell || cell->GetCellDimension() != meshDim || meshDim < 2)
+        return false;
+    if (m_cellPickRestrictAllowed && !m_cellPickAllowedIds.contains(origCid))
+        return false;
+
+    emit cellAreaPicked(m_cellPickDomain, m_cellPickUuid, QVector<vtkIdType>{origCid}, remove);
+    return true;
+}
+
+bool PickManager::evaluateCellAreaPick(const QVector<QPointF>& polygon, bool remove)
+{
+    if (!m_visual || !m_visual->renderer() || !m_gridSolid || polygon.size() < 3)
+        return false;
+
+    auto* ren = m_visual->renderer();
+    auto* rw = ren->GetRenderWindow();
+    if (!rw)
+        return false;
+
+    const int* sz = rw->GetSize();
+    if (!sz || sz[0] <= 0 || sz[1] <= 0)
+        return false;
+
+    double minX = std::numeric_limits<double>::max();
+    double maxX = -std::numeric_limits<double>::max();
+    double minY = std::numeric_limits<double>::max();
+    double maxY = -std::numeric_limits<double>::max();
+    for (const QPointF& p : polygon)
+    {
+        minX = std::min(minX, p.x());
+        maxX = std::max(maxX, p.x());
+        minY = std::min(minY, p.y());
+        maxY = std::max(maxY, p.y());
+    }
+
+    const int x0 = std::max(0, static_cast<int>(std::floor(minX)));
+    const int x1 = std::min(sz[0] - 1, static_cast<int>(std::ceil(maxX)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(minY)));
+    const int y1 = std::min(sz[1] - 1, static_cast<int>(std::ceil(maxY)));
+    if (x1 - x0 < 1 || y1 - y0 < 1)
+        return false;
+
+    const vtkIdType nTotalCells = m_gridSolid->GetNumberOfCells();
+    int meshDim = 0;
+    for (vtkIdType cid = 0; cid < nTotalCells && meshDim < 3; ++cid)
+        meshDim = qMax(meshDim, vtkCellTypes::GetDimension(m_gridSolid->GetCellType(cid)));
+    if (meshDim < 2)
+        return false;
+
+    const bool through = m_cellPickDepth == CellPickDepth::Through;
+    auto* camera = ren->GetActiveCamera();
+    const bool useCameraMatrix = through && camera && !rw->GetStereoRender();
+    std::array<double, 4> projection[2]{};
+    std::array<double, 4> perspective{};
+    double centerX = 0.0, centerY = 0.0;
+    bool centroidOnly = false;
+    if (useCameraMatrix)
+    {
+        auto* matrix = camera->GetCompositeProjectionTransformMatrix(ren->GetTiledAspectRatio(), 0.0, 1.0);
+        int width = 0, height = 0, originX = 0, originY = 0;
+        ren->GetTiledSizeAndOrigin(&width, &height, &originX, &originY);
+        centerX = originX + width * 0.5;
+        centerY = originY + height * 0.5;
+        for (int col = 0; col < 4; ++col)
+        {
+            projection[0][col] = width * 0.5 * matrix->GetElement(0, col);
+            projection[1][col] = height * 0.5 * matrix->GetElement(1, col);
+            perspective[col] = matrix->GetElement(3, col);
+        }
+        if (m_cellPickContainment == CellPickContainment::Centroid)
+        {
+            double minW = perspective[3], maxW = perspective[3];
+            const double* bounds = m_gridSolid->GetBounds();
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const double low = bounds[2 * axis] * perspective[axis];
+                const double high = bounds[2 * axis + 1] * perspective[axis];
+                minW += qMin(low, high);
+                maxW += qMax(low, high);
+            }
+            // With one sign for W, a projected centroid lies in the convex hull of its nodes.
+            centroidOnly = minW > 0.0 || maxW < 0.0;
+        }
+    }
+    auto projectWorldToDisplay = [&](const double world[3], QPointF& out) -> bool
+    {
+        if (useCameraMatrix)
+        {
+            const auto dot = [&](const std::array<double, 4>& row) {
+                return row[0] * world[0] + row[1] * world[1] + row[2] * world[2] + row[3];
+            };
+            const double w = dot(perspective);
+            if (w == 0.0)
+                return false;
+            out = QPointF(centerX + dot(projection[0]) / w, centerY + dot(projection[1]) / w);
+            return std::isfinite(out.x()) && std::isfinite(out.y());
+        }
+        ren->SetWorldPoint(world[0], world[1], world[2], 1.0);
+        ren->WorldToDisplay();
+        const double* dp = ren->GetDisplayPoint();
+        if (!dp || !std::isfinite(dp[0]) || !std::isfinite(dp[1]))
+            return false;
+        out = QPointF(dp[0], dp[1]);
+        return true;
+    };
+
+    const bool rectangle = m_cellPickTool == CellPickTool::Box && polygon.size() == 4;
+    const auto centroidMatches = [&](double (&center)[3], vtkIdType pointCount) {
+        const double inv = 1.0 / static_cast<double>(pointCount);
+        for (double& v : center)
+            v *= inv;
+        QPointF projected;
+        if (!projectWorldToDisplay(center, projected))
+            return false;
+        const double x = projected.x();
+        const double y = projected.y();
+        constexpr double boundaryTolerance = 1.0e-6;
+        return x >= minX - boundaryTolerance && x <= maxX + boundaryTolerance &&
+               y >= minY - boundaryTolerance && y <= maxY + boundaryTolerance &&
+               (rectangle || CellAreaPickGeometry::pointInPolygon2D(x, y, polygon));
+    };
+    QVector<QPointF> projPts;
+    auto cellMatchesPolygon = [&](vtkIdType fullCid) -> bool
+    {
+        if (fullCid < 0 || fullCid >= nTotalCells)
+            return false;
+        if (m_cellPickRestrictAllowed && !m_cellPickAllowedIds.contains(fullCid))
+            return false;
+        if (vtkCellTypes::GetDimension(m_gridSolid->GetCellType(fullCid)) != meshDim)
+            return false;
+        vtkIdType pointCount = 0;
+        const vtkIdType* pointIds = nullptr;
+        m_gridSolid->GetCellPoints(fullCid, pointCount, pointIds);
+        if (pointCount <= 0)
+            return false;
+
+        if (centroidOnly)
+        {
+            double center[3]{};
+            for (vtkIdType i = 0; i < pointCount; ++i)
+            {
+                double point[3];
+                m_gridSolid->GetPoint(pointIds[i], point);
+                for (int axis = 0; axis < 3; ++axis)
+                    center[axis] += point[axis];
+            }
+            return centroidMatches(center, pointCount);
+        }
+
+        projPts.clear();
+        projPts.reserve(pointCount);
+        double cx = 0.0, cy = 0.0, cz = 0.0;
+        double cMinX = std::numeric_limits<double>::max();
+        double cMaxX = -std::numeric_limits<double>::max();
+        double cMinY = std::numeric_limits<double>::max();
+        double cMaxY = -std::numeric_limits<double>::max();
+        for (vtkIdType i = 0; i < pointCount; ++i)
+        {
+            double wp[3] = {0.0, 0.0, 0.0};
+            m_gridSolid->GetPoint(pointIds[i], wp);
+            cx += wp[0];
+            cy += wp[1];
+            cz += wp[2];
+            QPointF dp;
+            if (!projectWorldToDisplay(wp, dp))
+                continue;
+            projPts.push_back(dp);
+            cMinX = std::min(cMinX, dp.x());
+            cMaxX = std::max(cMaxX, dp.x());
+            cMinY = std::min(cMinY, dp.y());
+            cMaxY = std::max(cMaxY, dp.y());
+        }
+        if (projPts.isEmpty())
+            return false;
+        if (cMaxX < minX || cMinX > maxX || cMaxY < minY || cMinY > maxY)
+            return false;
+
+        const double inv = 1.0 / static_cast<double>(pointCount);
+        const double centerWorld[3] = {cx * inv, cy * inv, cz * inv};
+        QPointF projCenter;
+        if (!projectWorldToDisplay(centerWorld, projCenter))
+            return false;
+
+        return CellAreaPickGeometry::cellMatchesArea2D(
+            projPts, projCenter, polygon, m_cellPickContainment);
+    };
+
+    QVector<vtkIdType> matched;
+    if (m_cellPickDepth == CellPickDepth::Visible)
+    {
+        vtkProp* activeProp = m_cellPickOverrideProp ? m_cellPickOverrideProp.GetPointer() : m_solidProp;
+        if (!activeProp || !m_hwSelector)
+            return false;
+
+        QVector<QPair<vtkActor*, int>> actorVisBackup;
+        auto hideActor = [&](vtkActor* a)
+        {
+            if (!a || a == activeProp)
+                return;
+            actorVisBackup.append({a, a->GetVisibility()});
+            a->SetVisibility(false);
+        };
+        hideActor(m_selActor);
+        hideActor(m_previewSelActor);
+        hideActor(m_edgeActor);
+        hideActor(m_previewEdgeActor);
+        hideActor(m_domainFocusActor);
+        hideActor(m_domainLineFocusActor);
+
+        QVector<QPair<vtkActor2D*, int>> actor2DBackup;
+        auto hideActor2D = [&](vtkActor2D* a)
+        {
+            if (!a)
+                return;
+            actor2DBackup.append({a, a->GetVisibility()});
+            a->SetVisibility(false);
+        };
+        hideActor2D(m_dragRectActor);
+        hideActor2D(m_lassoActor);
+
+        rw->Render();
+        m_hwSelector->SetRenderer(ren);
+        m_hwSelector->SetFieldAssociation(vtkDataObject::FIELD_ASSOCIATION_CELLS);
+        m_hwSelector->SetArea(x0, y0, x1, y1);
+        vtkSmartPointer<vtkSelection> sel = m_hwSelector->Select();
+
+        for (const auto& pair : actorVisBackup)
+            pair.first->SetVisibility(pair.second);
+        for (const auto& pair : actor2DBackup)
+            pair.first->SetVisibility(pair.second);
+
+        QSet<vtkIdType> candidates;
+        for (unsigned int i = 0; sel && i < sel->GetNumberOfNodes(); ++i)
+        {
+            auto* node = sel->GetNode(i);
+            if (!node)
+                continue;
+            auto* prop = vtkProp::SafeDownCast(node->GetProperties()->Get(vtkSelectionNode::PROP()));
+            vtkDataArray* selIds = vtkDataArray::SafeDownCast(node->GetSelectionList());
+            if (prop != activeProp || !selIds)
+                continue;
+            vtkDataSet* ds = dataSetFromProp(prop);
+            if (!ds)
+                continue;
+            vtkDataArray* origArr = originalCellIdArray(ds);
+            for (vtkIdType j = 0; j < selIds->GetNumberOfTuples(); ++j)
+            {
+                const vtkIdType localCid = static_cast<vtkIdType>(selIds->GetComponent(j, 0));
+                vtkIdType fullCid = localCid;
+                if (origArr && localCid >= 0 && localCid < origArr->GetNumberOfTuples())
+                    fullCid = static_cast<vtkIdType>(origArr->GetTuple1(localCid));
+                candidates.insert(fullCid);
+            }
+        }
+
+        matched.reserve(candidates.size());
+        for (vtkIdType fullCid : candidates)
+        {
+            if (cellMatchesPolygon(fullCid))
+                matched.push_back(fullCid);
+        }
+    }
+    else
+    {
+        // Through mode: iterate ALL top-dim solid cells in m_gridSolid (so interior
+        // cells without exterior faces are also hit), skipping cells hidden by Display Filter.
+        auto parseIntSet = [](const QString& text) -> QSet<int>
+        {
+            QSet<int> out;
+            const QStringList parts = text.split(QLatin1Char(','), Qt::SkipEmptyParts);
+            for (const QString& p : parts)
+            {
+                bool ok = false;
+                const int v = p.trimmed().toInt(&ok);
+                if (ok)
+                    out.insert(v);
+            }
+            return out;
+        };
+
+        const bool customFilter =
+            PublicVariables::instance().get(QStringLiteral("mesh.display.filter.custom")).toBool();
+        const QSet<int> ketypes = parseIntSet(
+            PublicVariables::instance().get(QStringLiteral("mesh.display.filter.ketype.checked")).toString());
+        const QSet<int> matypes = parseIntSet(
+            PublicVariables::instance().get(QStringLiteral("mesh.display.filter.matype.checked")).toString());
+        const QSet<int> layers = parseIntSet(
+            PublicVariables::instance().get(QStringLiteral("mesh.display.filter.layer.checked")).toString());
+        const bool hasRegionFilter =
+            PublicVariables::instance().contains(QStringLiteral("mesh.display.filter.region.checked"));
+        const QSet<int> regions = parseIntSet(
+            PublicVariables::instance().get(QStringLiteral("mesh.display.filter.region.checked")).toString());
+        const bool hasSelectionFilter =
+            PublicVariables::instance().contains(QStringLiteral("mesh.display.filter.selection.checked"));
+        const QSet<int> selections = parseIntSet(
+            PublicVariables::instance().get(QStringLiteral("mesh.display.filter.selection.checked")).toString());
+
+        QHash<vtkIdType, QVector<int>> cellSelections;
+        if (customFilter && hasSelectionFilter)
+        {
+            if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            {
+                for (const MeshTagSet& set : meshSvc->selectionTagSets(false))
+                {
+                    for (MeshIdType cid : set.cellIds)
+                        cellSelections[static_cast<vtkIdType>(cid)].push_back(set.key.id);
+                }
+            }
+        }
+
+        vtkCellData* cd = m_gridSolid->GetCellData();
+        vtkDataArray* keArr = cd ? cd->GetArray("KETYPE") : nullptr;
+        vtkDataArray* matArr = cd ? cd->GetArray("MATYPE") : nullptr;
+        vtkDataArray* layArr = cd ? cd->GetArray("LAYER") : nullptr;
+        vtkDataArray* regArr = cd ? cd->GetArray("src_part") : nullptr;
+
+        auto passesFilter = [&](vtkIdType cid) -> bool
+        {
+            if (!customFilter)
+                return true;
+            if (regArr && hasRegionFilter)
+            {
+                const int r = cid < regArr->GetNumberOfTuples() ? static_cast<int>(regArr->GetTuple1(cid)) : 0;
+                if (!regions.contains(r))
+                    return false;
+            }
+            if (hasSelectionFilter && !cellSelections.isEmpty())
+            {
+                const auto groups = cellSelections.constFind(cid);
+                bool ok = groups == cellSelections.cend() && selections.contains(0);
+                if (groups != cellSelections.cend())
+                {
+                    for (int gid : groups.value())
+                    {
+                        if (selections.contains(gid))
+                        {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if (!ok)
+                    return false;
+            }
+            auto allowed = [&](vtkDataArray* arr, const QSet<int>& set) -> bool
+            {
+                if (set.isEmpty())
+                    return true;
+                const int v = (arr && cid < arr->GetNumberOfTuples()) ? static_cast<int>(arr->GetTuple1(cid)) : 0;
+                return set.contains(v);
+            };
+            return allowed(keArr, ketypes) && allowed(matArr, matypes) && allowed(layArr, layers);
+        };
+
+        auto* pointArray = centroidOnly && m_gridSolid->GetPoints()
+            ? m_gridSolid->GetPoints()->GetData() : nullptr;
+        auto* floatPoints = vtkFloatArray::SafeDownCast(pointArray);
+        auto* doublePoints = vtkDoubleArray::SafeDownCast(pointArray);
+        if (floatPoints || doublePoints)
+        {
+            // Walk contiguous offsets, connectivity and point storage once. In particular,
+            // 32-bit connectivity need not be widened into vtkIdType storage for every cell.
+            auto scan = [&](const auto* points) {
+                const auto* types = m_gridSolid->GetCellTypesArray()->GetPointer(0);
+                m_gridSolid->GetCells()->Visit([&](auto& state) {
+                    const auto* offsets = state.GetOffsets()->GetPointer(0);
+                    const auto* connectivity = state.GetConnectivity()->GetPointer(0);
+                    for (vtkIdType cid = 0; cid < nTotalCells; ++cid)
+                    {
+                        if (offsets[cid] == offsets[cid + 1] ||
+                            vtkCellTypes::GetDimension(types[cid]) != meshDim ||
+                            (m_cellPickRestrictAllowed && !m_cellPickAllowedIds.contains(cid)) ||
+                            !passesFilter(cid))
+                            continue;
+                        double center[3]{};
+                        for (auto i = offsets[cid]; i < offsets[cid + 1]; ++i)
+                        {
+                            const auto* p = points + 3 * static_cast<vtkIdType>(connectivity[i]);
+                            center[0] += p[0];
+                            center[1] += p[1];
+                            center[2] += p[2];
+                        }
+                        if (centroidMatches(center, offsets[cid + 1] - offsets[cid]))
+                            matched.push_back(cid);
+                    }
+                });
+            };
+            if (floatPoints)
+                scan(floatPoints->GetPointer(0));
+            else
+                scan(doublePoints->GetPointer(0));
+        }
+        else
+        {
+            for (vtkIdType cid = 0; cid < nTotalCells; ++cid)
+                if (passesFilter(cid) && cellMatchesPolygon(cid))
+                    matched.push_back(cid);
+        }
+    }
+
+    if (matched.isEmpty())
+        return false;
+
+    if (!through)
+        std::sort(matched.begin(), matched.end());
+    emit cellAreaPicked(m_cellPickDomain, m_cellPickUuid, matched, remove);
+    return true;
 }

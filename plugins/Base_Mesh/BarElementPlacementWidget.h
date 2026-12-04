@@ -2,8 +2,10 @@
 
 #include <BasePage.h>
 #include <PickManager.h>
+#include "core/MeshDraftTopology.h"
 
 #include <QVector>
+#include <QHash>
 #include <array>
 #include <vtkSmartPointer.h>
 
@@ -21,6 +23,7 @@ class VisualWidgetService;
 class vtkActor;
 class vtkBillboardTextActor3D;
 class vtkPolyData;
+class vtkRenderWindowInteractor;
 
 class BarElementPlacementWidget : public BasePage
 {
@@ -28,6 +31,7 @@ class BarElementPlacementWidget : public BasePage
 
   public:
     explicit BarElementPlacementWidget(QWidget* parent = nullptr);
+    ~BarElementPlacementWidget() override;
 
     void beforeLoad() override;
     void beforeUnload() override;
@@ -35,6 +39,9 @@ class BarElementPlacementWidget : public BasePage
     void loadJson(const QJsonObject& obj) override;
 
     void refreshData();
+
+  signals:
+    void placementOpened();
 
   private slots:
     void createBars();
@@ -44,7 +51,8 @@ class BarElementPlacementWidget : public BasePage
     enum class PlacementMode
     {
         Manual = 0,
-        SurfaceSemiAuto = 1
+        SurfaceSemiAuto = 1,
+        TextFile = 2
     };
 
     enum class DefinitionMode
@@ -66,6 +74,7 @@ class BarElementPlacementWidget : public BasePage
         std::array<double, 3> start{{0.0, 0.0, 0.0}};
         std::array<double, 3> end{{0.0, 0.0, 0.0}};
         std::array<double, 3> direction{{0.0, 0.0, 0.0}};
+        QString surfaceKey;
     };
 
     PlacementMode placementMode() const;
@@ -79,6 +88,15 @@ class BarElementPlacementWidget : public BasePage
     void applyWholeSurfacePick(vtkIdType seedFaceKey, bool selected);
     void scheduleSurfacePreview();
     void clearSurfaceSelection();
+    void rememberSurfaceDraft();
+    void restoreSurfaceDraft();
+    bool ensureSurfaceDraftTopology(vtkUnstructuredGrid* grid);
+    void importTextBars();
+    void editSurfaceBars(int initialRow = -1);
+    void beginPreviewBarPick();
+    void stopPreviewBarPick(bool resumeSurfacePick = true);
+    int previewBarAt(int x, int y) const;
+    void showPreviewBarHighlight(const PreviewBar& bar);
     QVector<PreviewBar> buildSurfaceBars(QString* errMsg = nullptr,
                                          int* selectedFaceCount = nullptr,
                                          int* selectedRegionCount = nullptr);
@@ -112,6 +130,9 @@ class BarElementPlacementWidget : public BasePage
     QComboBox* m_placementMode = nullptr;
     QWidget* m_manualPanel = nullptr;
     QWidget* m_surfacePanel = nullptr;
+    QWidget* m_textPanel = nullptr;
+    QLabel* m_textStatus = nullptr;
+    QVector<PreviewBar> m_textBars;
     QComboBox* m_definitionMode = nullptr;
     QLabel* m_endRowLabel = nullptr;
     QDoubleSpinBox* m_start[3]{};
@@ -128,11 +149,17 @@ class BarElementPlacementWidget : public BasePage
     QDoubleSpinBox* m_surfaceLength = nullptr;
     QSpinBox* m_surfaceGridIntervalU = nullptr;
     QSpinBox* m_surfaceGridIntervalV = nullptr;
+    QComboBox* m_surfaceSpacingMode = nullptr;
+    QDoubleSpinBox* m_surfaceSpacingU = nullptr;
+    QDoubleSpinBox* m_surfaceSpacingV = nullptr;
+    QHash<QString, std::array<double, 3>> m_surfaceOverrides;
     QCheckBox* m_surfaceWholeFace = nullptr;
     QComboBox* m_surfaceDirectionMode = nullptr;
     QLabel* m_surfaceStatus = nullptr;
     QCheckBox* m_surfacePickCheckBox = nullptr;
     QPushButton* m_clearSurfaceButton = nullptr;
+    QPushButton* m_editSurfaceBarsButton = nullptr;
+    QPushButton* m_pickPreviewBarButton = nullptr;
     QTimer* m_surfacePreviewTimer = nullptr;
 
     QWidget* m_manualArrayPanel = nullptr;
@@ -153,10 +180,16 @@ class BarElementPlacementWidget : public BasePage
     int m_assignedMatype = 0;
     bool m_pageActive = false;
     bool m_surfacePickActive = false;
+    bool m_surfaceDraftInvalidated = false;
     bool m_manualPickActive = false;
     bool m_manualReadyToAdd = true;
     // 每次区域点击的 seed 面。网格间隔以各自 seed 为起点向四周计算。
     QVector<vtkIdType> m_surfaceLayoutSeedFaces;
+    QVector<vtkIdType> m_surfaceDraftFaces;
+    MeshDraftTopology m_surfaceDraftTopology;
+    vtkWeakPointer<vtkRenderWindowInteractor> m_previewPickInteractor;
+    unsigned long m_previewPickObserver = 0;
+    bool m_resumeSurfacePick = false;
     VisualWidgetService* m_visual = nullptr;
     vtkSmartPointer<vtkPolyData> m_previewPolyData;
     vtkSmartPointer<vtkActor> m_previewActor;

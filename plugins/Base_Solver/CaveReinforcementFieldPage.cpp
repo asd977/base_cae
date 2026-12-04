@@ -497,12 +497,7 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
     }
     const QString alfaiePath = directory.filePath(QStringLiteral("ALFAIE.DAT"));
     const QString alfajdPath = directory.filePath(QStringLiteral("ALFAJD.DAT"));
-    if (mode() == Mode::Disabled)
-    {
-        QFile::remove(alfaiePath);
-        QFile::remove(alfajdPath);
-        return true;
-    }
+    const Mode fieldMode = mode();
     if (!grid || grid->GetNumberOfCells() <= 0 || targetDimension < 2 || targetDimension > 3)
     {
         if (errorMessage)
@@ -528,7 +523,7 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
                         ? effectiveCellLayers.value(cellId)
                         : (layers ? static_cast<int>(layers->GetTuple1(cellId)) : 1);
         row.center = cellCenter(grid, cell);
-        if (row.dimension == 1)
+        if (row.dimension == 1 || fieldMode == Mode::Disabled)
             row.alfa[2] = 0.0;
         rows.push_back(row);
     }
@@ -539,11 +534,14 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
         return false;
     }
 
+    // The staged support branch always opens ALFAIE. A neutral field keeps
+    // every material parameter unchanged when equivalent reinforcement is off.
     QVector<QVector<double>> imat;
-    if (!loadImat(directory.filePath(QStringLiteral("IMAT.DAT")), &imat, errorMessage))
+    if (fieldMode != Mode::Disabled &&
+        !loadImat(directory.filePath(QStringLiteral("IMAT.DAT")), &imat, errorMessage))
         return false;
 
-    if (mode() == Mode::Conceptual)
+    if (fieldMode == Mode::Conceptual)
     {
         if (excavationFaces.isEmpty())
         {
@@ -592,7 +590,7 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
             }
         }
     }
-    else if (mode() == Mode::ExistingBars)
+    else if (fieldMode == Mode::ExistingBars)
     {
             struct Bar
             {

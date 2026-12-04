@@ -705,12 +705,16 @@ bool SlopeStabilityWidget::validateInputs(QString* errorMessage) const
     };
     if(excavationEnabled())
     {
+        const QString staleWarn = m_excavation->staleGroupWarning();
+        if(!staleWarn.isEmpty())return fail(staleWarn);
         const auto stages=m_excavation->selectedStages();QSet<int> used;
         if(stages.isEmpty())return fail(QStringLiteral("请新增开挖级并选择区域。"));
         for(int i=0;i<stages.size();++i)
         {
             if(stages[i].isEmpty())return fail(QStringLiteral("第 %1 级没有选择开挖区域。").arg(i+1));
-            for(int id:stages[i]){if(used.contains(id))return fail(QStringLiteral("同一区域不能分配到多个开挖级。"));used.insert(id);}
+            int effectiveCount=0;
+            for(int id:stages[i]){if(!used.contains(id)){used.insert(id);++effectiveCount;}}
+            if(effectiveCount==0)return fail(QStringLiteral("第 %1 级所选单元已全部在更早开挖级中被移除，无有效新增开挖区域。").arg(i+1));
         }
         if(m_excavation->reinforced() && m_excavation->reinforcement()->mode()==CaveReinforcementFieldPage::Mode::Disabled)
             return fail(QStringLiteral("请在开挖面加固中选择加固方式。"));

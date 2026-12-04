@@ -1,4 +1,5 @@
 #include <QtWidgets>
+#include <QTemporaryDir>
 #include <PluginInterface.h>
 #include <ProjectNode.h>
 #include <PublicVariables.h>
@@ -174,6 +175,92 @@ int main(int argc,char** argv) {
  }
  if(!mesh||!materials||!physical||!solver||!mesh->loadProject()||!materials->loadProject()||!physical->loadProject()||!solver->loadProject())return 4;
  if(withPost){auto* post=services.getService<PostProcessingService>();if(!post)return 4;post->newProject();}
+ if(args[4]=="audit-stage-comparison-with-post"){
+  auto* post=services.getService<PostProcessingService>();
+  EventManager::instance().sendEvent(PublicConstants::kActionPostProcessComparison);
+  auto* node=dynamic_cast<ProjectNode*>(tree.tree.currentItem());
+  auto* page=node?node->getPage():nullptr;
+  if(!page||page->getPageType()!=PublicConstants::kPagePostProcessComparison)return 100;
+  page->beforeLoad();
+  auto* reference=page->findChild<QComboBox*>("caveComparisonBaseline");
+  auto* alternative=page->findChild<QComboBox*>("caveComparisonVariant");
+  auto* pick=page->findChild<QPushButton*>("caveComparisonPick");
+  auto* show=page->findChild<QPushButton*>("caveComparisonShow");
+  if(!reference||!alternative||!pick||!show||!reference->currentData().toString().endsWith("CASE01EXCA")
+     ||!alternative->currentData().toString().endsWith("CASE01JACA"))return 101;
+  pick->click();
+  PickManager::instance().nodePicked(page->getPageType(),node->getUuid(),GridKind::Solid,295,296,4.,2.,2.,{});
+  if(!show->isEnabled())return 102;
+  show->click();
+  QElapsedTimer wait;wait.start();
+  QDialog* result=nullptr;
+  while(!result&&wait.elapsed()<10000){
+   app.processEvents(QEventLoop::AllEvents,10);
+   result=page->findChild<QDialog*>();
+   QThread::msleep(1);
+  }
+  if(!result)return 103;
+  auto* displacements=result->findChild<QTableWidget*>("caveComparisonDisplacements");
+  auto* forces=result->findChild<QTableWidget*>("caveComparisonForces");
+  auto* bolts=result->findChild<QComboBox*>("caveComparisonBolt");
+  const auto isNear=[](const QTableWidget* table,int row,int column,double expected){
+   bool ok=false;const double value=table->item(row,column)->text().toDouble(&ok);
+   return ok&&std::abs(value-expected)<1.e-8;
+  };
+  if(!displacements||displacements->rowCount()!=3||!isNear(displacements,0,3,0.0)
+     ||!isNear(displacements,2,1,0.44393477487856)||!isNear(displacements,2,2,0.45470334045677)
+     ||!isNear(displacements,2,3,0.01076856557821))return 104;
+  if(!forces||!bolts||bolts->count()!=4||forces->rowCount()!=3)return 105;
+  bolts->setCurrentIndex(bolts->findData(291));
+  if(forces->item(1,2)->text()!=QStringLiteral("未启用")||!isNear(forces,2,1,0.02449126308))return 106;
+  QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+  QTemporaryDir exports;
+  if(!exports.isValid())return 107;
+  auto* tabs=result->findChild<QTabWidget*>();
+  auto* exportButton=result->findChild<QPushButton*>("caveComparisonExport");
+  if(!tabs||!exportButton)return 107;
+  for(int tab=0;tab<2;++tab){
+   tabs->setCurrentIndex(tab);
+   app.processEvents();
+   const QString name=QString("comparison%1.csv").arg(tab);
+   const QString path=exports.filePath(name);
+   QTimer selector;
+   QObject::connect(&selector,&QTimer::timeout,[&]{
+    for(auto* widget:QApplication::topLevelWidgets()){
+     auto* fileDialog=qobject_cast<QFileDialog*>(widget);
+     if(!fileDialog||!fileDialog->isVisible())continue;
+     fileDialog->setDirectory(exports.path());
+     auto* filename=fileDialog->findChild<QLineEdit*>("fileNameEdit");
+     if(!filename)continue;
+     filename->setText(name);
+     QMetaObject::invokeMethod(fileDialog,"accept",Qt::DirectConnection);
+     break;
+    }
+   });
+   selector.start(50);
+   exportButton->click();
+   selector.stop();
+   QFile csv(path);
+   if(!csv.open(QIODevice::ReadOnly)){
+    std::cerr<<"Cannot open exported CSV for tab "<<tab<<": "<<csv.errorString().toUtf8().constData()
+             <<"; files="<<QDir(exports.path()).entryList(QDir::Files).join(',').toUtf8().constData()<<std::endl;
+    return 108;
+   }
+   const auto bytes=csv.readAll();
+   if(!bytes.contains(tab==0?"0.010768565":"0.02449126308")){
+    std::cerr<<"Unexpected CSV for tab "<<tab<<":\n"<<bytes.constData()<<std::endl;
+    return 108;
+   }
+  }
+  result->close();
+  const auto state=page->saveJson();
+  const auto pageUuid=page->getUuid();
+  if(!post->saveProject()||!post->loadProject())return 109;
+  auto* restored=tree.findNodeByUuid(pageUuid);
+  if(!restored||!restored->getPage()||restored->getPage()->saveJsonForPersistence()!=state)return 110;
+  std::cout<<"PASS: staged comparison action, saved pick, stage displacements, signed bolt force and CSV"<<std::endl;
+  return 0;
+ }
  if(args[4]=="audit-bolt-workflow")return auditBoltWorkflow(app,tree.tree,args[1],mesh,materials,solver);
  if(args[4]=="audit-bolt-suspended")return auditSuspendedBoltPage(app,tree.tree,args[1],physical);
  if(args[4]=="audit-solver-settings")return auditSolverSettingsPages(app,tree.tree,args[1]);

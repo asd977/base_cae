@@ -40,6 +40,7 @@ class DamAnalysisWidget : public BasePage
 
     bool exportIfillDatFile(int mcase, const QString& cycleSectionText) const;
     bool validateInputs(QString* errorMessage) const;
+    bool prepareConstructionLayers(QString* errorMessage);
     void setMCaseCount(int mcase);
     bool freezeThawEnabled() const;
     int damType() const;
@@ -82,7 +83,7 @@ class DamAnalysisWidget : public BasePage
     void updateUpliftOptionState();
     void setupConstructionLayerUi();
     void rebuildConstructionLayerPanel();
-    void applyConstructionLayerChanges();
+    bool applyConstructionLayerChanges(QString* errorMessage = nullptr);
     void markConstructionLayerDirty();
     void updateConstructionLayerHighlights();
     void clearConstructionLayerHighlights(bool renderNow = true);
@@ -114,10 +115,13 @@ class DamAnalysisWidget : public BasePage
     QGroupBox* m_groupConstructionLayers = nullptr;
     QLabel* m_labelConstructionLayerStatus = nullptr;
     QTableWidget* m_constructionRegionTable = nullptr;
+    QComboBox* m_constructionRegionSource = nullptr;
     QSpinBox* m_fillLayerCount = nullptr;
     QVector<MeshTagKey> m_constructionRegionKeys;
     QVector<QVector<MeshIdType>> m_constructionRegionCells;
     QMap<QString, int> m_constructionRegionRoles;
+    int m_constructionSourceMode = -1;
+    int m_requestedFillLayerCount = 0;
     bool m_loadingSettings = false;
     bool m_constructionLayerUiActive = false;
     bool m_constructionLayerUiUpdating = false;
