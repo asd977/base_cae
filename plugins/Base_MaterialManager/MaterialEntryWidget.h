@@ -65,6 +65,7 @@ class MaterialEntryWidget : public BasePage
   private:
     void ensurePickInteractionReady();
     void refreshMatypeHighlightSafe();
+    void highlightUnassignedCells();
     void ensureMatypeOptionsLoaded();
     void appendMatypeOption(int matype);
     void rebuildForm(MaterialModel* model, MaterialEntry* entry);

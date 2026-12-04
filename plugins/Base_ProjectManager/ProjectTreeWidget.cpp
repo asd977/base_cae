@@ -13,8 +13,10 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QFont>
+#include <QHBoxLayout>
 #include <QIcon>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
@@ -26,6 +28,8 @@
 
 namespace
 {
+const QString kScope_ProjectTreeNode = QStringLiteral("project_tree.node");
+
 QString normalizedPageTitle(QWidget* widget, QTreeWidgetItem* item)
 {
     QString title;
@@ -59,11 +63,10 @@ ProjectTreeWidget::~ProjectTreeWidget()
 
 void ProjectTreeWidget::init()
 {
-    m_layout = new QHBoxLayout(this);
+    auto* layout = new QHBoxLayout(this);
     m_treeWidget = new QTreeWidget(this);
-
-    m_layout->addWidget(m_treeWidget);
-    m_layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(m_treeWidget);
+    layout->setContentsMargins(0, 0, 0, 0);
 
     applyTreeTheme();
     connect(m_treeWidget, &QTreeWidget::currentItemChanged, this,
@@ -101,7 +104,8 @@ void ProjectTreeWidget::applyTreeTheme()
     m_treeWidget->setIconSize(QSize(16, 16));
     m_treeWidget->setRootIsDecorated(true);
     m_treeWidget->setItemsExpandable(true);
-    m_treeWidget->setFocusPolicy(Qt::NoFocus);
+    m_treeWidget->setFocusPolicy(Qt::StrongFocus);
+    m_treeWidget->installEventFilter(this);
     m_treeWidget->setHeaderLabel("Setting");
 }
 void ProjectTreeWidget::buildDefaultProjectTree(const QString& projectName)
@@ -290,7 +294,6 @@ void ProjectTreeWidget::contextMenuEvent(QContextMenuEvent* event)
 
     QMenu menu(this);
 
-    static const QString kScope_ProjectTreeNode = "project_tree.node";
     // 模块扩展：同步往菜单里塞 action
     ContextMenuHub::instance().buildMenu(kScope_ProjectTreeNode, &menu, ctx);
 
@@ -373,4 +376,60 @@ void ProjectTreeWidget::blockSignal(bool value)
     {
         m_treeWidget->blockSignals(false);
     }
+}
+
+void ProjectTreeWidget::triggerContextMenuShortcut(ProjectNode* node, bool isDelete)
+{
+    if (!node)
+        return;
+
+    if (!isDelete && node == m_rootNode)
+    {
+        bool accepted = false;
+        const QString newName = QInputDialog::getText(
+            this, QStringLiteral("重命名工程"), QStringLiteral("工程名称"),
+            QLineEdit::Normal, node->text(0), &accepted);
+        const QString trimmed = newName.trimmed();
+        if (accepted && !trimmed.isEmpty() && trimmed != node->text(0))
+            emit projectRenameRequested(trimmed);
+        return;
+    }
+
+    QMenu menu(this);
+    QVariantMap ctx;
+    ctx.insert("uuid", node->data(0, ProjectNode::RoleUuid).toString());
+    ctx.insert("module", node->data(0, ProjectNode::RoleModule).toString());
+    ctx.insert("kind", node->data(0, ProjectNode::RoleKind).toString());
+    ctx.insert("name", node->text(0));
+    ctx.insert("projectTreeWidget", QVariant::fromValue(static_cast<QObject*>(this)));
+    ContextMenuHub::instance().buildMenu(kScope_ProjectTreeNode, &menu, ctx);
+
+    const QString keyword = isDelete ? QStringLiteral("删除") : QStringLiteral("重命名");
+    for (QAction* act : menu.actions())
+    {
+        if (!act || act->isSeparator() || !act->isEnabled() || act->menu())
+            continue;
+        if (act->text().contains(keyword))
+        {
+            act->trigger();
+            return;
+        }
+    }
+}
+
+bool ProjectTreeWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == m_treeWidget && event && event->type() == QEvent::KeyPress)
+    {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        if (ke->key() == Qt::Key_Delete || ke->key() == Qt::Key_F2)
+        {
+            if (auto* node = dynamic_cast<ProjectNode*>(m_treeWidget->currentItem()))
+            {
+                triggerContextMenuShortcut(node, ke->key() == Qt::Key_Delete);
+                return true;
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }

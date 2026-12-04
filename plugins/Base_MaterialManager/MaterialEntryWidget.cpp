@@ -37,9 +37,14 @@
 #include <algorithm>
 #include <cmath>
 #include <PickManager.h>
+#include <HighlightOverlay.h>
 #include <ServiceRegistry.h>
 #include <services/MeshModuleControllerService.h>
 #include <struct/MeshMap.h>
+#include <vtkCellData.h>
+#include <vtkDataArray.h>
+#include <vtkSmartPointer.h>
+#include <vtkUnstructuredGrid.h>
 
 #include "MaterialManager.h"
 
@@ -888,6 +893,7 @@ void MaterialEntryWidget::beforeLoad()
 
 void MaterialEntryWidget::beforeUnload()
 {
+    HighlightOverlay::instance().clearChannel(QStringLiteral("material.unassigned"), false);
     if (m_beforeUnloadHandled)
         return;
     m_beforeUnloadHandled = true;
@@ -1461,8 +1467,12 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     m_viewPickCheck->setToolTip(QStringLiteral(
         "勾选后可在视图中单击、Ctrl多选或Shift拖拽框选多个网格区域，也可右键快捷赋材；"
         "点击“施加到网格”完成材料关联。"));
+    auto* btnUnassigned = new QPushButton(QStringLiteral("检查未赋材"), assignmentCard);
+    btnUnassigned->setToolTip(QStringLiteral("在三维视图中一键高亮尚未赋予材料的空白网格单元"));
+    connect(btnUnassigned, &QPushButton::clicked, this, &MaterialEntryWidget::highlightUnassignedCells);
     rowLayout->addWidget(m_viewPickCheck);
     rowLayout->addStretch();
+    rowLayout->addWidget(btnUnassigned);
     rowLayout->addWidget(m_applyButton);
     assignmentForm->addRow(actionRowWidget);
     connect(m_viewPickCheck, &QCheckBox::toggled, this, [this](bool enabled)
@@ -3210,4 +3220,51 @@ void MaterialEntryWidget::setAssignmentControlsEnabled(bool enabled)
         const bool hasSelection = m_appliedMatypesList && m_appliedMatypesList->currentItem();
         m_removeButton->setEnabled(enabled && hasSelection);
     }
+}
+
+void MaterialEntryWidget::highlightUnassignedCells()
+{
+    if (!m_materialManager)
+        return;
+
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    const auto grid = meshSvc ? meshSvc->getVtkUnstructuredGridSolid()
+                              : vtkSmartPointer<vtkUnstructuredGrid>();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+    {
+        QMessageBox::information(this, QStringLiteral("未赋材料检查"), QStringLiteral("当前尚无已加载的三维实体网格。"));
+        return;
+    }
+
+    const auto assignedMaterials = m_materialManager->assignedMaterialLabels();
+    vtkDataArray* matArr = grid->GetCellData() ? grid->GetCellData()->GetArray("MATYPE") : nullptr;
+    QVector<qint64> unassigned;
+    const vtkIdType nCells = grid->GetNumberOfCells();
+    for (vtkIdType i = 0; i < nCells; ++i)
+    {
+        const int m = matArr ? static_cast<int>(std::llround(matArr->GetTuple1(i))) : 0;
+        if (!assignedMaterials.contains(m))
+            unassigned.push_back(static_cast<qint64>(i));
+    }
+
+    if (unassigned.isEmpty())
+    {
+        HighlightOverlay::instance().clearChannel(QStringLiteral("material.unassigned"), true);
+        QMessageBox::information(this, QStringLiteral("未赋材料检查"),
+                                 QStringLiteral("检查通过：全部 %1 个实体单元均已关联材料。").arg(nCells));
+        return;
+    }
+
+    HighlightStyle style;
+    style.r = 0.92; style.g = 0.16; style.b = 0.16;
+    style.opacity = 0.78;
+    style.edgeVisible = false;
+    HighlightOverlay::instance().setMeshCells(
+        QStringLiteral("material.unassigned"), QStringLiteral("cells"),
+        QStringLiteral("网格"), QStringLiteral("未赋材料单元"),
+        grid, unassigned, style, true);
+
+    QMessageBox::warning(this, QStringLiteral("未赋材料检查"),
+                         QStringLiteral("检测到 %1 / %2 个实体单元尚未赋予材料，已在三维视图中以红色高亮显示。")
+                             .arg(unassigned.size()).arg(nCells));
 }

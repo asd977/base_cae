@@ -9,7 +9,6 @@
 
 #include <QContextMenuEvent>
 #include <QDomDocument>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QPointer>
@@ -76,9 +75,12 @@ class ProjectTreeWidget : public QWidget
     ProjectNode* m_rootNode;       // 项目根节点指针
     QTreeWidget* m_treeWidget;     // 项目树指针
     QStackedWidget* m_stackWidget; // 堆栈窗口窗口指针
+  protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
   private:
+    void triggerContextMenuShortcut(ProjectNode* node, bool isDelete);
     Ui::ProjectTreeWidget* ui;
-    QHBoxLayout* m_layout;
     QString m_projectTreeXmlPath = "./project.xml"; // 项目树结构保存地址
     QMap<QString, ProjectNode*> nodeMap;            // 节点的map
     QPointer<BasePage> m_activeSettingsPage;
