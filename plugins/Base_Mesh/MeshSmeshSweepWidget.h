@@ -19,6 +19,7 @@ class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
 class QSpinBox;
+class QTabWidget;
 class QTableWidget;
 class QGroupBox;
 
@@ -33,6 +34,8 @@ public:
     void loadJson(const QJsonObject&) override;
     SmeshSweepSettings settings() const;
     QVector<SmeshSweepSettings> tasks() const;
+    QVector<MeshSmeshWorkflowState::RegionalMethodRule> regionalMethods() const;
+    void addOrSelectRegionalMethod(int volumeUiId, int algorithmMode = SmeshMeshOptions::MappedHex);
     QSet<int> assignedCadVolumeIds() const;
     void setDisplayName(const QString& name);
     void setPartitionPlanIdentity(const QString& uuid);
@@ -50,6 +53,8 @@ signals:
     void logMessage(const QString& msg);
     void configurationChanged();
     void computeRequested();
+    void previewRequested(MeshControlSelectionPresentation* presentation);
+    void autoPreviewRestoreRequested(MeshControlSelectionPresentation* presentation);
     void partitionRequested();
     void sigLoadingStart(const QString& tipText);
     void sigLoadingStop(bool success, const QString& msg);
@@ -58,7 +63,7 @@ protected:
     bool event(QEvent* ev) override;
 
 private:
-    enum PickMode { PickNone = 0, PickObject, PickSource, PickTarget };
+    enum PickMode { PickNone = 0, PickObject, PickSource, PickTarget, PickRegionalVolume };
 
     QObject* geometryBridge() const;
     void loadState();
@@ -94,6 +99,14 @@ private:
     void removeTask();
     void clearTasks();
     void generate(bool localDiagnostic = false, const QVector<MeshSmeshWorkflowState::SweepTask>& forcedTasks = {});
+    void rebuildRegionalVolumeCombo();
+    void refreshRegionalTable();
+    void applyRegionalRuleToEditors(int row);
+    void upsertRegionalMethod();
+    void batchAddRegionalMethods();
+    void removeRegionalMethod();
+    void clearRegionalMethods();
+    void beginRegionalVolumePick();
 
 private:
     QComboBox* m_objectMode = nullptr;
@@ -112,6 +125,13 @@ private:
     QPushButton* m_targetPickButton = nullptr;
     QTableWidget* m_table = nullptr;
     QGroupBox* m_taskGroup = nullptr;
+    QTabWidget* m_tabs = nullptr;
+    QComboBox* m_regVolumeCombo = nullptr;
+    QComboBox* m_regAlgoCombo = nullptr;
+    QCheckBox* m_regAllowDecompose = nullptr;
+    QDoubleSpinBox* m_regMaxSize = nullptr;
+    QTableWidget* m_regTable = nullptr;
+    QVector<MeshSmeshWorkflowState::RegionalMethodRule> m_regionalMethods;
     QHash<QString, QVariantList> m_directionCandidates;
     QSet<QString> m_checkedDirectionKeys;
     QPushButton* m_batchAddCad = nullptr;
@@ -126,7 +146,7 @@ private:
     PickMode m_pickMode = PickNone;
     QThread* m_thread = nullptr;
     QString m_partitionPlanUuid;
-    QString m_displayName=QStringLiteral("扫掠网格");
+    QString m_displayName=QStringLiteral("扫掠/六面体设置");
     QString m_planUuid;
     QString m_planName;
     MeshControlSelectionPresentation m_selectionPresentation;

@@ -1,18 +1,22 @@
 #pragma once
 
 #include <BasePage.h>
+#include <SmeshWorkflowData.h>
 #include <QEvent>
+#include <QList>
 #include <QVector>
 
 #include "core/MeshSmeshWorkflowState.h"
 #include "core/MeshControlSelectionPresentation.h"
 
+class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QListWidget;
 class QPushButton;
 class QSlider;
+class QTabWidget;
 class QTimer;
 
 class MeshSmeshPartitionWidget : public BasePage
@@ -27,20 +31,29 @@ public:
     void beforeLoad() override;
     void beforeUnload() override;
     void setMeshPlanIdentity(const QString& uuid, const QString& displayName);
+    void openAutoTab(int focusVolumeId = 0);
+    void openManualTab(int focusVolumeId = 0);
 
 signals:
     void logMessage(const QString& msg);
     void partitionChanged();
+    void autoDecomposeChanged();
+    void autoPreviewRequested(MeshControlSelectionPresentation* presentation);
+    void autoPreviewRestoreRequested(MeshControlSelectionPresentation* presentation);
 
 protected:
     bool event(QEvent* ev) override;
 
 private:
-    enum PickMode { PickNone = 0, PickTargetVolume, PickCadPlane, PickEdgePair, PickRegion };
+    enum PickMode { PickNone = 0, PickTargetVolume, PickCadPlane, PickEdgePair, PickRegion, PickExcludedVolume };
 
     QObject* geometryBridge() const;
     void loadState();
     void saveState();
+    void loadAutoDecomposeConfig();
+    void saveAutoDecomposeConfig();
+    void refreshExcludedVolumeList(int focusVolumeId = 0);
+    void beginExcludedVolumePick();
     void refreshRuleList();
     void refreshRegionList();
     void invalidateRegionPreview();
@@ -66,6 +79,7 @@ private:
     void showSelectedRegion();
     void restoreCad();
     void stopPick();
+    void showInlineNotice(const QString& message);
     QVariantList planes() const;
 
 private:
@@ -80,7 +94,15 @@ private:
     QListWidget* m_regions = nullptr;
     QLabel* m_ownerLabel = nullptr;
     QLabel* m_summary = nullptr;
+    QLabel* m_autoStatus = nullptr;
     QPushButton* m_preview = nullptr;
+    QTabWidget* m_tabs = nullptr;
+    QList<QCheckBox*> m_strategyChecks;
+    QListWidget* m_excludedVolumes = nullptr;
+    QPushButton* m_pickExcludedBtn = nullptr;
+    int m_autoStrategies = SmeshMeshOptions::All;
+    QVector<int> m_excludedVolumeIds;
+    bool m_loadingAutoConfig = false;
     QVector<MeshSmeshWorkflowState::PartitionRule> m_ruleData;
     PickMode m_pickMode = PickNone;
     bool m_loadingRules = false;

@@ -1,11 +1,17 @@
 #include "OutputWidget.h"
 
-#include <QTextCursor>
-#include <QMenu>
 #include <QAction>
+#include <QColor>
+#include <QComboBox>
+#include <QEvent>
+#include <QHBoxLayout>
+#include <QLineEdit>
+#include <QMenu>
 #include <QPushButton>
 #include <QScrollBar>
-#include <QEvent>
+#include <QTextCharFormat>
+#include <QTextCursor>
+#include <QTextDocument>
 
 #include "ui_OutputWidget.h"
 
@@ -14,21 +20,39 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
     ui->setupUi(this);
     ui->textEdit->setReadOnly(true);
     ui->textEdit->setUndoRedoEnabled(false);
+    ui->textEdit->document()->setMaximumBlockCount(kMaxStoredEntries);
 
-    // Create floating, semi-transparent clear button inside the text edit
-    QPushButton* floatingClearBtn = new QPushButton("清空", ui->textEdit);
-    floatingClearBtn->setObjectName("floatingClearBtn");
-    floatingClearBtn->setCursor(Qt::PointingHandCursor);
-    floatingClearBtn->setToolTip("清空日志");
-    floatingClearBtn->setFixedSize(44, 22);
+    // Compact filter/search toolbar at the top of the log panel
+    auto* bar = new QWidget(this);
+    auto* barLayout = new QHBoxLayout(bar);
+    barLayout->setContentsMargins(4, 3, 4, 3);
+    barLayout->setSpacing(6);
 
-    // Visual styling is centralized in app.qss.
+    m_levelFilter = new QComboBox(bar);
+    m_levelFilter->addItem(QStringLiteral("全部日志"), 0);
+    m_levelFilter->addItem(QStringLiteral("警告与错误"), 1);
+    m_levelFilter->addItem(QStringLiteral("仅错误"), 2);
+    m_levelFilter->setFixedWidth(98);
 
+    m_searchEdit = new QLineEdit(bar);
+    m_searchEdit->setPlaceholderText(QStringLiteral("搜索日志关键字..."));
+    m_searchEdit->setClearButtonEnabled(true);
 
-    connect(floatingClearBtn, &QPushButton::clicked, this, &OutputWidget::onClearClicked);
+    auto* clearBtn = new QPushButton(QStringLiteral("清空"), bar);
+    clearBtn->setObjectName(QStringLiteral("floatingClearBtn"));
+    clearBtn->setCursor(Qt::PointingHandCursor);
+    clearBtn->setToolTip(QStringLiteral("清空日志"));
+    clearBtn->setFixedSize(48, 22);
 
-    // Listen to resize events on the textEdit to reposition the floating button
-    ui->textEdit->installEventFilter(this);
+    barLayout->addWidget(m_levelFilter, 0);
+    barLayout->addWidget(m_searchEdit, 1);
+    barLayout->addWidget(clearBtn, 0);
+    ui->verticalLayout->insertWidget(0, bar);
+
+    connect(clearBtn, &QPushButton::clicked, this, &OutputWidget::onClearClicked);
+    connect(m_levelFilter, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            &OutputWidget::rebuildFilteredView);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, &OutputWidget::rebuildFilteredView);
 
     // Add right-click context menu to clear log
     ui->textEdit->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -37,44 +61,110 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
             {
                 QMenu* menu = ui->textEdit->createStandardContextMenu();
                 menu->addSeparator();
-                QAction* clearAct = menu->addAction("清空日志");
+                QAction* clearAct = menu->addAction(QStringLiteral("清空日志"));
                 connect(clearAct, &QAction::triggered, this, &OutputWidget::onClearClicked);
                 menu->exec(ui->textEdit->mapToGlobal(pos));
                 delete menu;
             });
 }
 
-void OutputWidget::outputMessage(const QString& str)
+OutputWidget::LogLevel OutputWidget::classifyLevel(const QString& str)
+{
+    if (str.contains(QStringLiteral("错误")) || str.contains(QStringLiteral("失败")) ||
+        str.contains(QStringLiteral("异常")) || str.contains(QStringLiteral("[ERROR]"), Qt::CaseInsensitive) ||
+        str.contains(QStringLiteral("FATAL"), Qt::CaseInsensitive))
+    {
+        return LogLevel::Error;
+    }
+    if (str.contains(QStringLiteral("警告")) || str.contains(QStringLiteral("跳过")) ||
+        str.contains(QStringLiteral("[WARN]"), Qt::CaseInsensitive) ||
+        str.contains(QStringLiteral("WARNING"), Qt::CaseInsensitive))
+    {
+        return LogLevel::Warning;
+    }
+    return LogLevel::Info;
+}
+
+bool OutputWidget::matchesFilter(const LogEntry& entry) const
+{
+    const int minLevel = m_levelFilter ? m_levelFilter->currentData().toInt() : 0;
+    if (static_cast<int>(entry.level) < minLevel)
+        return false;
+    if (m_searchEdit)
+    {
+        const QString kw = m_searchEdit->text().trimmed();
+        if (!kw.isEmpty() && !entry.text.contains(kw, Qt::CaseInsensitive))
+            return false;
+    }
+    return true;
+}
+
+void OutputWidget::appendFormattedLine(const LogEntry& entry)
 {
     QTextCursor cursor(ui->textEdit->document());
     cursor.movePosition(QTextCursor::End);
-    if (!ui->textEdit->document()->isEmpty()) cursor.insertBlock();
-    cursor.insertText(str);
-    ui->textEdit->setTextCursor(cursor);
-    ui->textEdit->ensureCursorVisible();
+    if (!ui->textEdit->document()->isEmpty())
+        cursor.insertBlock();
+
+    QTextCharFormat fmt;
+    if (entry.level == LogLevel::Error)
+    {
+        fmt.setForeground(QColor(211, 47, 47));
+    }
+    else if (entry.level == LogLevel::Warning)
+    {
+        fmt.setForeground(QColor(196, 108, 12));
+    }
+    cursor.setCharFormat(fmt);
+    cursor.insertText(entry.text);
+}
+
+void OutputWidget::outputMessage(const QString& str)
+{
+    LogEntry entry{str, classifyLevel(str)};
+    if (m_entries.size() >= kMaxStoredEntries)
+        m_entries.remove(0, m_entries.size() - kMaxStoredEntries + 1);
+    m_entries.push_back(entry);
+
+    if (!matchesFilter(entry))
+        return;
+
+    auto* sb = ui->textEdit->verticalScrollBar();
+    const bool stickToBottom = !sb || (sb->value() >= sb->maximum() - 4);
+    appendFormattedLine(entry);
+    if (stickToBottom && sb)
+        sb->setValue(sb->maximum());
+}
+
+void OutputWidget::rebuildFilteredView()
+{
+    ui->textEdit->setUpdatesEnabled(false);
+    ui->textEdit->clear();
+    for (const LogEntry& entry : std::as_const(m_entries))
+    {
+        if (matchesFilter(entry))
+            appendFormattedLine(entry);
+    }
+    ui->textEdit->setUpdatesEnabled(true);
+    if (auto* sb = ui->textEdit->verticalScrollBar())
+        sb->setValue(sb->maximum());
 }
 
 void OutputWidget::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
-    ui->textEdit->moveCursor(QTextCursor::End);
+    if (auto* sb = ui->textEdit->verticalScrollBar())
+        sb->setValue(sb->maximum());
 }
 
 void OutputWidget::onClearClicked()
 {
+    m_entries.clear();
     ui->textEdit->clear();
 }
 
 bool OutputWidget::eventFilter(QObject* watched, QEvent* event)
 {
-    if (watched == ui->textEdit && event->type() == QEvent::Resize)
-    {
-        if (auto* btn = ui->textEdit->findChild<QPushButton*>("floatingClearBtn"))
-        {
-            int scrollbarWidth = ui->textEdit->verticalScrollBar()->isVisible() ? ui->textEdit->verticalScrollBar()->width() : 0;
-            btn->move(ui->textEdit->width() - btn->width() - scrollbarWidth - 8, 8);
-        }
-    }
     return QWidget::eventFilter(watched, event);
 }
 

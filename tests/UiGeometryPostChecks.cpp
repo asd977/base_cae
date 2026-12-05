@@ -1151,6 +1151,194 @@ static void cloudLightingChecks(QApplication& app, QWidget* frame, VisualWidgetS
     std::cout<<"Cloud: ParaView surface defaults and light kit, independent interpolation controls, native representations and optional edges, survey-coordinate rotation and unchanged data passed\n";
 }
 
+static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetService* visual)
+{
+    auto& registry = ServiceRegistry::instance();
+    auto* tree = frame->findChild<QTreeWidget*>("projectTreeWidget");
+    check(tree, "preview project tree");
+    GeometryTestTree testTree(tree);
+    auto* previousTree = registry.getService<ProjectManagerService>();
+    registry.registerService<ProjectManagerService>(&testTree);
+    QTemporaryDir project;
+    check(project.isValid(), "preview temporary project");
+    PublicVariables::instance().set(PublicConstants::kProjectDirectoryKey, project.path(), "preview-test");
+    for (const QString& name : {"Base_Gemo", "Base_Mesh"}) {
+        auto* loader = new QPluginLoader(QCoreApplication::applicationDirPath() + "/plugins/" + name + ".dll");
+        check(loader->load(), qPrintable(loader->errorString()));
+        auto* plugin = qobject_cast<PluginInterface*>(loader->instance());
+        check(plugin, "preview plugin");
+        plugin->start();
+    }
+    auto* geometry = registry.getService<PreProcessingService>();
+    auto* mesh = registry.getService<MeshModuleControllerService>();
+    geometry->newProject();
+    mesh->newProject();
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessCylinder);
+    auto* cylinder = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(cylinder && cylinder->getPage(), "preview cylinder page");
+    cylinder->getPage()->loadJson({{"height", 12}, {"radius", 4}, {"x", 0}, {"y", 0}, {"z", 0}});
+    auto* generate = cylinder->getPage()->findChild<QPushButton*>("generateButton");
+    check(generate, "preview cylinder creation");
+    generate->click();
+
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshPartition);
+    auto* partition = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(partition && partition->getPage(), "partition page");
+    auto* global = dynamic_cast<ProjectNode*>(partition->parent());
+    check(global && global->getPage() && !global->getPage()->isVisible(), "global page hidden");
+    auto* preview = partition->getPage()->findChild<QPushButton*>("previewAutoDecomposeBtn");
+    check(preview && preview->isVisible(), "partition preview button");
+    auto* globalPreview = global->getPage()->findChild<QPushButton*>("previewAutomaticMeshPlan");
+    check(globalPreview, "global preview button");
+    const QString overlay = QStringLiteral("mesh.auto.preview.") + global->getUuid();
+    const auto visiblePlan = [](QWidget* origin) -> QWidget* {
+        for (auto* panel : origin->findChildren<QWidget*>("automaticMeshPlanResult")) {
+            auto* table = panel->findChild<QTableWidget*>("automaticMeshPlanTable");
+            if (panel->isVisible() && table && table->isVisible() && table->rowCount() > 0)
+                return panel;
+        }
+        return nullptr;
+    };
+    const auto waitFor = [&](auto predicate) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!predicate() && timer.elapsed() < 5000) {
+            app.processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(1);
+        }
+        return predicate();
+    };
+    preview->click();
+    check(waitFor([&] { return visiblePlan(partition->getPage()); }), "plan shown on partition page");
+    check(tree->currentItem() == partition, "preview preserves active settings page");
+    auto* panel = visiblePlan(partition->getPage());
+    auto* table = panel->findChild<QTableWidget*>("automaticMeshPlanTable");
+    check(table && table->rowCount() == 5 && table->currentRow() >= 0, "five O-Grid blocks shown");
+    check(visual->getProp(overlay) && visual->getProp(overlay)->GetVisibility(), "partition lines visible");
+    int verifiedControls = 0;
+    for (auto* box : panel->findChildren<QCheckBox*>()) {
+        if (box->text() == QStringLiteral("边界线")) {
+            box->setChecked(false);
+            check(!visual->getProp(overlay)->GetVisibility(), "hide partition lines");
+            box->setChecked(true);
+            check(visual->getProp(overlay)->GetVisibility(), "show partition lines again");
+            ++verifiedControls;
+        }
+        if (box->text() == QStringLiteral("切分面")) {
+            const QString faceOverlay = overlay + QStringLiteral(".faces");
+            check(visual->getProp(faceOverlay) && visual->getProp(faceOverlay)->GetVisibility(),
+                  "partition faces visible");
+            box->setChecked(false);
+            check(!visual->getProp(faceOverlay)->GetVisibility(), "hide partition faces");
+            box->setChecked(true);
+            check(visual->getProp(faceOverlay)->GetVisibility(), "show partition faces again");
+            ++verifiedControls;
+        }
+    }
+    auto* onlyBlocked = panel->findChild<QCheckBox*>("automaticPlanOnlyBlocked");
+    check(onlyBlocked && !onlyBlocked->isEnabled(), "no blocked rows in the O-Grid plan");
+    check(verifiedControls == 2, "line and face controls present");
+    tree->setCurrentItem(global);
+    check(!visiblePlan(partition->getPage()), "leave partition clears its panel");
+    check(waitFor([&] { return globalPreview->isEnabled(); }), "global preview is available");
+
+    tree->setCurrentItem(partition);
+    auto* partitionTabs = partition->getPage()->findChild<QTabWidget*>();
+    check(partitionTabs && partitionTabs->count() == 2, "partition modes");
+    partitionTabs->setCurrentIndex(1);
+    QPushButton* manualPreview = nullptr;
+    for (auto* button : partitionTabs->currentWidget()->findChildren<QPushButton*>())
+        if (button->text() == QStringLiteral("预览手动分块")) manualPreview = button;
+    check(manualPreview && manualPreview->isVisible(), "manual preview button");
+    manualPreview->click();
+    bool showsMissingCut = false;
+    for (auto* label : partitionTabs->currentWidget()->findChildren<QLabel*>())
+        showsMissingCut |= label->isVisible() && label->text().contains(QStringLiteral("请先添加并启用切面"));
+    check(showsMissingCut, "manual preview explains missing cuts");
+    partitionTabs->setCurrentIndex(0);
+    preview->click();
+    tree->setCurrentItem(global);
+    check(waitFor([&] { return globalPreview->isEnabled(); }), "pending preview ends after page switch");
+    check(!visiblePlan(partition->getPage()), "late result stays hidden on the inactive page");
+
+    globalPreview->click();
+    check(waitFor([&] { return visiblePlan(global->getPage()); }), "plan shown on global page");
+    tree->setCurrentItem(cylinder);
+    check(!visual->getProp(overlay) && !visual->getProp(overlay + QStringLiteral(".faces")),
+          "leaving the plan removes preview geometry");
+    check(waitFor([&] { return globalPreview->isEnabled(); }), "preview task released after close");
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshSweep);
+    auto* sweep = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(sweep && sweep->getPage() && sweep != global, "sweep settings page");
+    QPushButton* sweepPreview = nullptr;
+    for (auto* button : sweep->getPage()->findChildren<QPushButton*>())
+        if (button->isVisible() && button->text() == QStringLiteral("预览方案")) sweepPreview = button;
+    check(sweepPreview, "sweep preview button");
+    sweepPreview->click();
+    check(waitFor([&] { return visiblePlan(sweep->getPage()); }), "plan shown on sweep page");
+    tree->setCurrentItem(cylinder);
+    check(!visual->getProp(overlay) && !visual->getProp(overlay + QStringLiteral(".faces")),
+          "leaving the sweep plan removes preview geometry");
+
+    // Exercise the real incremental action after saving and restoring the mesh.
+    auto* controller = dynamic_cast<QObject*>(mesh);
+    check(controller && QMetaObject::invokeMethod(controller, "addSmeshSubmesh", Qt::DirectConnection,
+                                                  Q_ARG(int, 3), Q_ARG(QString, global->getUuid())),
+          "create an incremental volume node");
+    auto* volume = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(volume && volume->getPage() && volume->parent() == global, "incremental volume settings");
+    const QString volumeUuid = volume->getUuid();
+    auto settings = volume->getPage()->saveJson();
+    const int cylinderId = geometry->listEntityIds(3).value(0).toInt();
+    check(cylinderId > 0, "cylinder solid id");
+    settings["entity_ids"] = QJsonArray{cylinderId};
+    volume->getPage()->loadJson(settings);
+    auto* generateAll = volume->getPage()->findChild<QPushButton*>("computeSubmesh");
+    check(generateAll, "whole mesh generation button");
+    generateAll->click();
+    check(waitFor([&] { return mesh->getVtkUnstructuredGrid() && globalPreview->isEnabled(); }),
+          "generate baseline mesh");
+    check(QDir().mkpath(QFileInfo(QDir(project.path()).filePath(PublicConstants::kMeshProjectFileName)).absolutePath()),
+          "create mesh storage directory");
+    check(mesh->saveProject() && mesh->loadProject(), "restore baseline mesh and domain settings");
+    volume = testTree.findNodeByUuid(volumeUuid);
+    check(volume && volume->getPage(), "restored domain node");
+    global = dynamic_cast<ProjectNode*>(volume->parent());
+    check(global && global->getPage(), "restored global settings");
+    auto* cancelMesh = global->getPage()->findChild<QPushButton*>("cancelMeshGeneration");
+    auto* incremental = volume->getPage()->findChild<QPushButton*>("computeSingleDomainSubmesh");
+    check(cancelMesh && incremental, "restored incremental controls");
+    tree->setCurrentItem(volume);
+    auto beforeIncremental = mesh->getVtkUnstructuredGrid();
+    check(beforeIncremental && beforeIncremental->GetFieldData()->GetAbstractArray("SmeshGeometryStamp"),
+          "restore generated mesh geometry identity");
+    incremental->click();
+    check(waitFor([&] { return !cancelMesh->isEnabled() && mesh->getVtkUnstructuredGrid() != beforeIncremental; }),
+          "incremental generation succeeds after reopening the mesh");
+
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessBox);
+    auto* box = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(box && box->getPage(), "second geometry page");
+    box->getPage()->loadJson({{"length", 5}, {"width", 5}, {"height", 5}, {"x", 50}, {"y", 0}, {"z", 0}});
+    auto* generateBox = box->getPage()->findChild<QPushButton*>("generateButton");
+    check(generateBox, "second geometry creation button");
+    generateBox->click();
+    check(geometry->listEntityIds(3).size() == 2, "mesh geometry has changed");
+    tree->setCurrentItem(volume);
+    const auto retainedGrid = mesh->getVtkUnstructuredGrid();
+    incremental->click();
+    check(cancelMesh->isEnabled(), "incremental job began on changed geometry");
+    check(waitFor([&] { return !cancelMesh->isEnabled(); }), "changed-geometry incremental job ended");
+    check(mesh->getVtkUnstructuredGrid() == retainedGrid, "geometry mismatch preserves the existing mesh");
+    bool explainsMismatch = false;
+    for (auto* label : volume->getPage()->findChildren<QLabel*>())
+        explainsMismatch |= label->isVisible() && label->text().contains(QStringLiteral("原网格已保留"));
+    check(explainsMismatch, "incremental page explains geometry mismatch");
+
+    registry.registerService<ProjectManagerService>(previousTree);
+    std::cout << "Mesh preview and incremental replacement checks passed\n";
+}
+
 static void integrationChecks(QApplication& app, const QString& output, const QString& project)
 {
     check(StyleManager::applyTheme(app,"blue"),"deep blue resources");
@@ -1174,6 +1362,14 @@ static void integrationChecks(QApplication& app, const QString& output, const QS
     if(project==QLatin1String("--mesh-domains")) {
         auto* tree=frame->findChild<QTreeWidget*>("projectTreeWidget");check(tree,"domain project tree");
         meshDomainRebuildChecks(tree,visual);return;
+    }
+    if (project == QLatin1String("--mesh-preview")) {
+        frame->resize(1400, 900);
+        frame->show();
+        app.processEvents();
+        meshPreviewChecks(app, frame, visual);
+        frame->hide();
+        return;
     }
     if(project==QLatin1String("--layout-audit")) {
         frame->resize(1500,950);frame->show();app.processEvents();QDir().mkpath(output);

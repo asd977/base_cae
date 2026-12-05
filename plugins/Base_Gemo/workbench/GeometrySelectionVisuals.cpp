@@ -298,6 +298,36 @@ vtkSmartPointer<vtkProp> buildPickActor(const QVector<GeometryPickItem>& items, 
         }
     }
 
+    const bool solidSelection = !solidIndicesByShape.isEmpty() && faceIndicesByShape.isEmpty();
+
+    // A closed solid has no vtkFeatureEdges boundary. Preserve its actual CAD
+    // edges explicitly, including the edges between selected faces. Otherwise an
+    // opaque selection mask covers the normal edge pass and leaves a flat blob.
+    auto collectTopologyEdges = [&](const QHash<QString, QSet<int>>& groups, TopAbs_ShapeEnum type)
+    {
+        for (auto it = groups.cbegin(); it != groups.cend(); ++it)
+        {
+            auto* object = mgr->getGeomShapeObject(it.key());
+            if (!object || !object->getShape() || object->getShape()->IsNull()) continue;
+            TopTools_IndexedMapOfShape parts, objectEdges;
+            TopExp::MapShapes(*object->getShape(), type, parts);
+            TopExp::MapShapes(*object->getShape(), TopAbs_EDGE, objectEdges);
+            for (int id : it.value())
+            {
+                if (id <= 0 || id > parts.Extent()) continue;
+                TopTools_IndexedMapOfShape edges;
+                TopExp::MapShapes(parts(id), TopAbs_EDGE, edges);
+                for (int e = 1; e <= edges.Extent(); ++e)
+                {
+                    const int edgeId = objectEdges.FindIndex(edges(e));
+                    if (edgeId > 0) edgeIndicesByShape[it.key()].insert(edgeId);
+                }
+            }
+        }
+    };
+    collectTopologyEdges(faceIndicesByShape, TopAbs_FACE);
+    collectTopologyEdges(solidIndicesByShape, TopAbs_SOLID);
+
     vtkNew<vtkAppendPolyData> wireAppender;
     vtkNew<vtkAppendPolyData> surfaceAppender;
     bool hasWireData = false;
@@ -545,15 +575,20 @@ vtkSmartPointer<vtkProp> buildPickActor(const QVector<GeometryPickItem>& items, 
         surfaceActor->SetMapper(mapper);
         surfaceActor->PickableOff();
         vtkProperty* property = surfaceActor->GetProperty();
-        property->LightingOff();
-        property->SetAmbient(1.0);
-        property->SetDiffuse(0.0);
-        property->SetSpecular(0.0);
+        property->LightingOn();
+        property->SetInterpolationToPhong();
+        property->SetAmbient(0.32);
+        property->SetDiffuse(0.68);
+        property->SetSpecular(0.08);
+        property->SetSpecularPower(18.0);
         property->SetRepresentationToSurface();
         property->EdgeVisibilityOff();
-        property->SetColor(preview ? 1.0 : 0.0,
-                           preview ? 0.68 : 0.72,
-                           preview ? 0.12 : 1.0);
+        if (solidSelection)
+            property->SetColor(0.65, 0.79, 0.91);
+        else
+            property->SetColor(preview ? 1.0 : 0.30,
+                               preview ? 0.77 : 0.74,
+                               preview ? 0.38 : 0.94);
         // Use an opaque CAD-style selection mask.  Semi-transparent coincident
         // geometry is order-dependent and produced patchy/z-fighting artefacts.
         property->SetOpacity(1.0);
@@ -602,9 +637,10 @@ vtkSmartPointer<vtkProp> buildPickActor(const QVector<GeometryPickItem>& items, 
         // selection stroke without adding endpoint markers or changing topology.
         property->SetRenderLinesAsTubes(1);
         property->SetRenderPointsAsSpheres(0);
-        property->SetColor(preview ? 1.0 : 1.0,
-                           preview ? 0.64 : 0.46,
-                           preview ? 0.10 : 0.02);
+        if (hasSurfaceData)
+            property->SetColor(0.08, 0.18, 0.28);
+        else
+            property->SetColor(1.0, preview ? 0.64 : 0.46, preview ? 0.10 : 0.02);
         property->SetOpacity(1.0);
         property->SetLineWidth(preview ? 2.5 : 3.0);
     }

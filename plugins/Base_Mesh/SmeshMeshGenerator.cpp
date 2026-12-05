@@ -1,10 +1,23 @@
 #include "SmeshMeshGenerator.h"
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <SmeshShapeIndexMap.h>
 #include <PartitionFaceOrder.h>
+#include "core/MeshDomainClassifier.h"
+#include "core/SmeshGridMerger.h"
 #include "core/SmeshOccPartitioner.h"
+#include "core/SmeshAutoDecomposer.h"
+#include "core/SmeshAutoPlanner.h"
 
 #include <BOPAlgo_Builder.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <Bnd_Box.hxx>
+#include <Poly_Triangulation.hxx>
+#include <TopLoc_Location.hxx>
+#include <BRep_Tool.hxx>
+#include <QJsonObject>
 #include <SurfaceDomainData.h>
 #include <BRepGProp.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -12,6 +25,7 @@
 #include <BRepTools.hxx>
 #include <GProp_GProps.hxx>
 #include <IFSelect_ReturnStatus.hxx>
+#include <Message_ProgressIndicator.hxx>
 #include <Precision.hxx>
 #include <STEPControl_Reader.hxx>
 #include <TopAbs_ShapeEnum.hxx>
@@ -39,6 +53,7 @@
 #include <vtkIdList.h>
 #include <vtkIdTypeArray.h>
 #include <vtkIntArray.h>
+#include <vtkMeshQuality.h>
 #include <vtkPointData.h>
 #include <vtkPoints.h>
 #include <vtkSmartPointer.h>
@@ -114,6 +129,49 @@ struct ConformalGeometryInfo
     int veryShortEdges = 0;
 };
 
+bool readCachedBrepShape(const QString& path, TopoDS_Shape& shape)
+{
+    const QFileInfo info(path);
+    if (!info.exists())
+        return false;
+    QString canonical = info.canonicalFilePath();
+    if (canonical.isEmpty())
+        canonical = info.absoluteFilePath();
+    const qint64 mtime = info.lastModified().toMSecsSinceEpoch();
+    const qint64 bytes = info.size();
+
+    struct BrepCache {
+        std::mutex mutex;
+        QString key;
+        qint64 mtime = 0;
+        qint64 bytes = -1;
+        TopoDS_Shape shape;
+    };
+    static BrepCache cache;
+    {
+        const std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.bytes == bytes && cache.mtime == mtime && cache.key == canonical && !cache.shape.IsNull())
+        {
+            shape = cache.shape;
+            return true;
+        }
+    }
+
+    TopoDS_Shape loaded;
+    BRep_Builder builder;
+    if (!BRepTools::Read(loaded, QFile::encodeName(info.absoluteFilePath()).constData(), builder) ||
+        loaded.IsNull())
+        return false;
+
+    const std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.key = canonical;
+    cache.mtime = mtime;
+    cache.bytes = bytes;
+    cache.shape = loaded;
+    shape = loaded;
+    return true;
+}
+
 bool loadStepShape(const QString& path, TopoDS_Shape& shape, QString* errMsg)
 {
     STEPControl_Reader reader;
@@ -141,6 +199,47 @@ bool loadStepShape(const QString& path, TopoDS_Shape& shape, QString* errMsg)
     return true;
 }
 
+class QtCancelProgressIndicator final : public Message_ProgressIndicator
+{
+public:
+    explicit QtCancelProgressIndicator(std::shared_ptr<std::atomic_bool> cancelled)
+        : m_cancelled(std::move(cancelled))
+    {
+    }
+
+    Standard_Boolean UserBreak() override
+    {
+        return (m_cancelled && m_cancelled->load(std::memory_order_acquire))
+            ? Standard_True : Standard_False;
+    }
+
+protected:
+    void Show(const Message_ProgressScope&, const Standard_Boolean) override {}
+
+private:
+    std::shared_ptr<std::atomic_bool> m_cancelled;
+};
+
+struct ConformalPartitionCache
+{
+    std::mutex mutex;
+    QString key;
+    qint64 mtime = 0;
+    qint64 bytes = -1;
+    double fuzzyTol = -1.0;
+    int sourceRegionCount = 0;
+    TopoDS_Shape compound;
+    QHash<int, QVector<int>> controlImages[4];
+    int outputRegionCount = 0;
+    int sharedInterfaceCount = 0;
+};
+
+ConformalPartitionCache& conformalPartitionCache()
+{
+    static ConformalPartitionCache cache;
+    return cache;
+}
+
 bool prepareConformalGeometry(const SmeshMeshingRequest& request,
                               QTemporaryFile& temporaryBrep,
                               ConformalGeometryInfo& info,
@@ -163,10 +262,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     }
     else
     {
-        BRep_Builder brepBuilder;
-        if (!BRepTools::Read(importedShape,
-                             QFile::encodeName(inputInfo.absoluteFilePath()).constData(),
-                             brepBuilder) || importedShape.IsNull())
+        if (!readCachedBrepShape(inputInfo.absoluteFilePath(), importedShape))
         {
             setError(errMsg, QStringLiteral("无法读取用于二维网格的 OCC BREP：%1")
                                  .arg(request.inputGeometryPath));
@@ -258,18 +354,62 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
         return true;
     }
 
+    (void)temporaryBrep;
+    const double fuzzyTol = std::max(request.tolerance, Precision::Confusion());
+    const bool cacheable = (request.dimension == 3 && info.faceDomains.isEmpty());
+    QString cacheKey = inputInfo.canonicalFilePath();
+    if (cacheKey.isEmpty())
+        cacheKey = inputInfo.absoluteFilePath();
+    const qint64 cacheMtime = inputInfo.lastModified().toMSecsSinceEpoch();
+    const qint64 cacheBytes = inputInfo.size();
+
+    if (cacheable)
+    {
+        auto& cache = conformalPartitionCache();
+        const std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.bytes == cacheBytes &&
+            cache.mtime == cacheMtime &&
+            cache.sourceRegionCount == info.sourceRegionCount &&
+            std::abs(cache.fuzzyTol - fuzzyTol) <= 1.0e-15 &&
+            cache.key == cacheKey &&
+            !cache.compound.IsNull())
+        {
+            info.meshShape = cache.compound;
+            for (int dim = 1; dim <= 3; ++dim)
+                info.controlImages[dim] = cache.controlImages[dim];
+            info.outputRegionCount = cache.outputRegionCount;
+            info.sharedInterfaceCount = cache.sharedInterfaceCount;
+            info.processed = true;
+            if (request.progress)
+                request.progress(QStringLiteral("[网格耗时][OCC Partition] 命中缓存：%1 个区域，共享界面 %2 个（0 ms）。")
+                    .arg(info.outputRegionCount).arg(info.sharedInterfaceCount));
+            return true;
+        }
+    }
+
+    QElapsedTimer tPartition, tStage;
+    tPartition.start();
+    tStage.start();
+
     TopTools_ListOfShape arguments;
     for (Standard_Integer i = 1; i <= sourceRegions.Extent(); ++i)
         arguments.Append(sourceRegions(i));
 
     BOPAlgo_Builder builder;
     builder.SetArguments(arguments);
-    builder.SetRunParallel(Standard_False);
+    builder.SetRunParallel(Standard_True);
     builder.SetNonDestructive(Standard_True);
-    builder.SetFuzzyValue(std::max(request.tolerance, Precision::Confusion()));
+    builder.SetFuzzyValue(fuzzyTol);
     if (request.progress)
-        request.progress(QStringLiteral("执行 OCC Partition：对 %1 个几何区域建立共享拓扑。").arg(sourceRegions.Extent()));
-    builder.Perform();
+        request.progress(QStringLiteral("执行 OCC Partition：对 %1 个几何区域建立共享拓扑（并行模式）。").arg(sourceRegions.Extent()));
+    Handle(QtCancelProgressIndicator) occCancel = new QtCancelProgressIndicator(request.cancelled);
+    builder.Perform(occCancel->Start());
+    if (request.cancelled && request.cancelled->load(std::memory_order_acquire))
+    {
+        setError(errMsg, QStringLiteral("网格生成已取消。"));
+        return false;
+    }
+    const qint64 bopMs = tStage.restart();
 
     if (builder.HasErrors() || builder.Shape().IsNull())
     {
@@ -347,31 +487,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             "共形处理后的几何拓扑无效。请先修复几何中的微小缝隙或重叠区域。"));
         return false;
     }
-
-    QString templateDir = inputInfo.absolutePath();
-    if (!QFileInfo(templateDir).isWritable())
-        templateDir = QDir::tempPath();
-    temporaryBrep.setFileTemplate(
-        QDir(templateDir).filePath(QStringLiteral("geocae_conformal_XXXXXX.brep")));
-    temporaryBrep.setAutoRemove(true);
-    if (!temporaryBrep.open())
-    {
-        setError(errMsg, QStringLiteral("无法创建共形几何临时文件。"));
-        return false;
-    }
-
-    const QString brepPath = temporaryBrep.fileName();
-    temporaryBrep.close();
-    QFile::remove(brepPath);
-
-    const QByteArray encodedBrepPath = QFile::encodeName(brepPath);
-    const Standard_Boolean writeOk = BRepTools::Write(compound, encodedBrepPath.constData());
-    const QFileInfo brepInfo(brepPath);
-    if (!writeOk || !brepInfo.exists() || brepInfo.size() <= 0)
-    {
-        setError(errMsg, QStringLiteral("共形几何临时文件写入失败：%1").arg(brepPath));
-        return false;
-    }
+    const qint64 checkMs = tStage.restart();
 
     info.meshShape = compound;
     for (int dim = 1; dim <= request.dimension; ++dim) {
@@ -392,7 +508,6 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             for (TopTools_ListIteratorOfListOfShape it(builder.Modified(original(i))); it.More(); it.Next()) add(it.Value());
         }
     }
-    info.geometryPath = brepPath;
     if (info.faceDomains.isEmpty()) info.outputRegionCount = conformalRegions.Extent();
     else
     {
@@ -401,9 +516,32 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
         info.outputRegionCount = domains.size();
     }
     info.processed = true;
+    const qint64 mapMs = tStage.elapsed();
+
+    if (cacheable)
+    {
+        auto& cache = conformalPartitionCache();
+        const std::lock_guard<std::mutex> lock(cache.mutex);
+        cache.key = cacheKey;
+        cache.mtime = cacheMtime;
+        cache.bytes = cacheBytes;
+        cache.fuzzyTol = fuzzyTol;
+        cache.sourceRegionCount = info.sourceRegionCount;
+        cache.compound = compound;
+        for (int dim = 1; dim <= 3; ++dim)
+            cache.controlImages[dim] = info.controlImages[dim];
+        cache.outputRegionCount = info.outputRegionCount;
+        cache.sharedInterfaceCount = info.sharedInterfaceCount;
+    }
+
     if (request.progress)
-        request.progress(QStringLiteral("OCC Partition 完成：%1 个区域，共享界面 %2 个。")
-            .arg(info.outputRegionCount).arg(info.sharedInterfaceCount));
+        request.progress(QStringLiteral("OCC Partition 完成：%1 个区域，共享界面 %2 个（总计 %3 ms：BOP=%4 ms，校验=%5 ms，映射=%6 ms）。")
+            .arg(info.outputRegionCount)
+            .arg(info.sharedInterfaceCount)
+            .arg(tPartition.elapsed())
+            .arg(bopMs)
+            .arg(checkMs)
+            .arg(mapMs));
     return true;
 }
 
@@ -488,10 +626,16 @@ void addDefaultArrays(vtkUnstructuredGrid* grid, const QVector<int>& elementRegi
     QMap<int, int> regionToMatype;
     int nextMatype = kDefaultCalculationMatype;
     QMap<int,int> materialToMatype;
+    const int matypeSpan = kMaxSolverMatype - kDefaultCalculationMatype + 1;
     for (int region : sortedRegions)
     {
         const int material=domainData.materialGroups.value(region,region);
-        if(!materialToMatype.contains(material))materialToMatype[material]=nextMatype++;
+        if(!materialToMatype.contains(material))
+        {
+            const int mapped = kDefaultCalculationMatype + ((nextMatype - kDefaultCalculationMatype) % matypeSpan);
+            ++nextMatype;
+            materialToMatype[material] = mapped;
+        }
         regionToMatype.insert(region,materialToMatype.value(material));
     }
 
@@ -991,26 +1135,6 @@ vtkSmartPointer<vtkUnstructuredGrid> convertTet4ToHex8(vtkUnstructuredGrid* tetG
     return hexGrid;
 }
 
-bool writeVtk(vtkUnstructuredGrid* grid, const QString& fileName, QString* errMsg)
-{
-    if (!grid || grid->GetNumberOfCells() <= 0)
-    {
-        setError(errMsg, QStringLiteral("No generated mesh to write"));
-        return false;
-    }
-
-    auto writer = vtkSmartPointer<vtkUnstructuredGridWriter>::New();
-    writer->SetFileName(QFile::encodeName(fileName).constData());
-    writer->SetInputData(grid);
-    writer->SetFileTypeToASCII();
-    if (!writer->Write())
-    {
-        setError(errMsg, QStringLiteral("Failed to write VTK mesh: %1").arg(fileName));
-        return false;
-    }
-    return true;
-}
-
 QString nasCardName(int vtkType)
 {
     switch (vtkType)
@@ -1081,8 +1205,7 @@ bool prepareGeometryScope(SmeshMeshingRequest& request, const QDir& work,
     }
     TopoDS_Shape original;
     if (QFileInfo(request.inputGeometryPath).suffix().compare("brep", Qt::CaseInsensitive) == 0) {
-        BRep_Builder builder;
-        if (!BRepTools::Read(original, QFile::encodeName(request.inputGeometryPath).constData(), builder)) {
+        if (!readCachedBrepShape(request.inputGeometryPath, original)) {
             setError(error, QStringLiteral("无法读取网格主几何。")); return false;
         }
     } else if (!loadStepShape(request.inputGeometryPath, original, error)) return false;
@@ -1136,8 +1259,30 @@ bool prepareGeometryScope(SmeshMeshingRequest& request, const QDir& work,
 
 } // namespace
 
+bool SmeshMeshGenerator::writeVtk(vtkUnstructuredGrid* grid, const QString& fileName,
+                                  QString* errMsg)
+{
+    if (!grid || grid->GetNumberOfCells() <= 0)
+    {
+        setError(errMsg, QStringLiteral("No generated mesh to write"));
+        return false;
+    }
+
+    auto writer = vtkSmartPointer<vtkUnstructuredGridWriter>::New();
+    writer->SetFileName(QFile::encodeName(fileName).constData());
+    writer->SetInputData(grid);
+    writer->SetFileTypeToBinary();
+    if (!writer->Write())
+    {
+        setError(errMsg, QStringLiteral("Failed to write VTK mesh: %1").arg(fileName));
+        return false;
+    }
+    return true;
+}
+
 bool SmeshMeshGenerator::writeNastran(vtkUnstructuredGrid* grid, const QString& fileName,
-                                       QString* errMsg)
+                                       QString* errMsg,
+                                       const std::shared_ptr<std::atomic_bool>& cancelled)
 {
     if (!grid || !grid->GetPoints() || grid->GetNumberOfCells() <= 0)
     {
@@ -1161,12 +1306,22 @@ bool SmeshMeshGenerator::writeNastran(vtkUnstructuredGrid* grid, const QString& 
     double p[3] = {};
     for (vtkIdType i = 0; i < grid->GetNumberOfPoints(); ++i)
     {
+        if (cancelled && (i & 8191) == 0 && cancelled->load())
+        {
+            setError(errMsg, QStringLiteral("网格生成已取消。"));
+            return false;
+        }
         grid->GetPoint(i, p);
         out << "GRID," << (i + 1) << ",," << p[0] << "," << p[1] << "," << p[2] << "\n";
     }
 
     for (vtkIdType cid = 0; cid < grid->GetNumberOfCells(); ++cid)
     {
+        if (cancelled && (cid & 8191) == 0 && cancelled->load())
+        {
+            setError(errMsg, QStringLiteral("网格生成已取消。"));
+            return false;
+        }
         vtkCell* cell = grid->GetCell(cid);
         if (!cell)
             continue;
@@ -1201,10 +1356,14 @@ public:
     NativeCancellationBinding(QLibrary& library, const std::shared_ptr<std::atomic_bool>& owner)
     {
         const std::lock_guard<std::mutex> lock(nativeCancellationMutex);
-        if (auto reset = reinterpret_cast<NativeCancel>(library.resolve("cae_smesh_reset_cancel")))
-            reset();
         nativeCancellationOwner = owner;
         nativeCancelRequest = reinterpret_cast<NativeCancel>(library.resolve("cae_smesh_request_cancel"));
+        if (owner && owner->load()) {
+            if (nativeCancelRequest)
+                nativeCancelRequest();
+        } else if (auto reset = reinterpret_cast<NativeCancel>(library.resolve("cae_smesh_reset_cancel"))) {
+            reset();
+        }
     }
 
     ~NativeCancellationBinding()
@@ -1228,10 +1387,480 @@ void SmeshMeshGenerator::requestCancellation(const std::shared_ptr<std::atomic_b
 bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, SmeshMeshingResult* result,
                                  QString* errMsg)
 {
+    if (!originalRequest.conformalizeRegions &&
+        originalRequest.dimension == 3 &&
+        !originalRequest.previewAutomaticPlan &&
+        originalRequest.workflow.computeSubmeshUuid.isEmpty() &&
+        originalRequest.workflow.partitions.isEmpty() &&
+        originalRequest.workflow.sweeps.isEmpty() &&
+        elementTypeForDimension(originalRequest.dimension, originalRequest.elemType) != kElemTypeHex8FromTet)
+    {
+        int dim3SubmeshCount = 0;
+        for (const auto& sub : originalRequest.workflow.submeshes) {
+            if (sub.dimension == 3 && !sub.entities.isEmpty())
+                ++dim3SubmeshCount;
+        }
+        if (dim3SubmeshCount >= 1) {
+            bool handled = false;
+            const bool ok = generateStagedByDomains(originalRequest, result, errMsg, &handled);
+            if (handled)
+                return ok;
+        }
+    }
+    return generateSinglePass(originalRequest, result, errMsg);
+}
+
+bool SmeshMeshGenerator::generateStagedByDomains(const SmeshMeshingRequest& originalRequest,
+                                                  SmeshMeshingResult* result,
+                                                  QString* errMsg,
+                                                  bool* handled)
+{
+    if (handled) *handled = false;
+    if (errMsg) errMsg->clear();
+    if (result) *result = {};
+
+    const auto isCancelled = [&] {
+        return originalRequest.cancelled && originalRequest.cancelled->load();
+    };
+    if (isCancelled()) {
+        setError(errMsg, QStringLiteral("网格生成已取消。"));
+        if (handled) *handled = true;
+        return false;
+    }
+
+    QVector<int> activeSolidIds;
+    QSet<int> activeSolidSet;
+    const bool hasIndexMap = QFileInfo::exists(originalRequest.inputGeometryPath + QStringLiteral(".shape-index.json"));
+    SmeshShapeIndexMap shapeIndexMap;
+    if (hasIndexMap)
+        shapeIndexMap = SmeshShapeIndexMap::load(originalRequest.inputGeometryPath);
+
+    TopoDS_Shape sourceShape;
+    auto ensureSourceShapeLoaded = [&]() -> bool {
+        if (!sourceShape.IsNull())
+            return true;
+        QString loadErr;
+        if (QFileInfo(originalRequest.inputGeometryPath).suffix().compare(QStringLiteral("brep"), Qt::CaseInsensitive) == 0) {
+            if (!readCachedBrepShape(originalRequest.inputGeometryPath, sourceShape))
+                return false;
+        } else if (!loadStepShape(originalRequest.inputGeometryPath, sourceShape, &loadErr)) {
+            return false;
+        }
+        return !sourceShape.IsNull();
+    };
+
+    if (!originalRequest.allGeometry && !originalRequest.geometryScope.isEmpty()) {
+        for (const auto& ref : originalRequest.geometryScope) {
+            if (ref.dimension == 3 && ref.entityId > 0 && !activeSolidSet.contains(ref.entityId)) {
+                activeSolidSet.insert(ref.entityId);
+                activeSolidIds.push_back(ref.entityId);
+            }
+        }
+    } else if (hasIndexMap && shapeIndexMap.valid() && shapeIndexMap.uiCount(3) > 0) {
+        const int count = shapeIndexMap.uiCount(3);
+        activeSolidIds.reserve(count);
+        for (int id = 1; id <= count; ++id) {
+            activeSolidSet.insert(id);
+            activeSolidIds.push_back(id);
+        }
+    } else if (ensureSourceShapeLoaded()) {
+        TopTools_IndexedMapOfShape solids;
+        TopExp::MapShapes(sourceShape, TopAbs_SOLID, solids);
+        activeSolidIds.reserve(solids.Extent());
+        for (int id = 1; id <= solids.Extent(); ++id) {
+            activeSolidSet.insert(id);
+            activeSolidIds.push_back(id);
+        }
+    }
+    if (activeSolidIds.isEmpty())
+        return false;
+
+    struct DomainBatch {
+        QString name;
+        QString submeshUuid;
+        QVector<int> solidIds;
+    };
+    QVector<DomainBatch> batches;
+    QSet<int> assignedSolids;
+    for (const auto& sub : originalRequest.workflow.submeshes) {
+        if (sub.dimension != 3 || sub.entities.isEmpty())
+            continue;
+        DomainBatch batch;
+        batch.name = sub.name.trimmed().isEmpty() ? QStringLiteral("体网格域") : sub.name;
+        batch.submeshUuid = sub.uuid;
+        for (const auto& ent : sub.entities) {
+            if (ent.dimension != 3) {
+                return false; // Let single-pass validate malformed submesh dimension.
+            }
+            if (!activeSolidSet.contains(ent.entityId))
+                continue;
+            if (assignedSolids.contains(ent.entityId)) {
+                return false; // Duplicate ownership across domains: let single-pass report exact conflict.
+            }
+            assignedSolids.insert(ent.entityId);
+            batch.solidIds.push_back(ent.entityId);
+        }
+        if (!batch.solidIds.isEmpty())
+            batches.push_back(std::move(batch));
+    }
+
+    QVector<int> remainder;
+    for (int id : activeSolidIds) {
+        if (!assignedSolids.contains(id))
+            remainder.push_back(id);
+    }
+    if (!remainder.isEmpty()) {
+        batches.push_back({QStringLiteral("其余未分组区域"), QString(), std::move(remainder)});
+    }
+    if (batches.size() < 2)
+        return false;
+
+    const bool hasLowerDimensionalSettings =
+        std::any_of(originalRequest.localSizeControls.cbegin(), originalRequest.localSizeControls.cend(),
+                    [](const auto& control) { return control.dimension < 3; }) ||
+        std::any_of(originalRequest.workflow.submeshes.cbegin(), originalRequest.workflow.submeshes.cend(),
+                    [](const auto& sub) { return sub.dimension < 3; });
+    const auto shapeIndex = [&](int dimension, int uiId) {
+        return hasIndexMap && shapeIndexMap.valid() ? shapeIndexMap.requireIndex(dimension, uiId) : uiId;
+    };
+    TopTools_IndexedMapOfShape fullSolids, fullFaces, fullEdges;
+    if (hasLowerDimensionalSettings) {
+        if (!ensureSourceShapeLoaded())
+            return false;
+        TopExp::MapShapes(sourceShape, TopAbs_SOLID, fullSolids);
+        TopExp::MapShapes(sourceShape, TopAbs_FACE, fullFaces);
+        TopExp::MapShapes(sourceShape, TopAbs_EDGE, fullEdges);
+        for (const auto& sub : originalRequest.workflow.submeshes) {
+            if (sub.dimension >= 3)
+                continue;
+            if (sub.dimension < 1 || sub.entities.isEmpty())
+                return false;
+            const int count = sub.dimension == 2 ? fullFaces.Extent() : fullEdges.Extent();
+            for (const auto& entity : sub.entities) {
+                const int index = shapeIndex(sub.dimension, entity.entityId);
+                if (entity.dimension != sub.dimension || index < 1 || index > count)
+                    return false;
+            }
+        }
+    }
+    if (handled) *handled = true;
+
+    if (originalRequest.progress) {
+        originalRequest.progress(
+            QStringLiteral("非共形模式按域分批调度：共 %1 个计算域（总计 %2 个实体），逐域划分后自动合并。")
+                .arg(batches.size()).arg(activeSolidIds.size()));
+    }
+
+    vtkSmartPointer<vtkUnstructuredGrid> mergedGrid;
+    SmeshAutoPlan combinedPlan;
+    double minJacobian = 1.0;
+    int appliedLocalControls = 0;
+    int nativeSubmeshCount = 0;
+    QStringList retryReasons;
+
+    for (int bi = 0; bi < batches.size(); ++bi) {
+        if (isCancelled()) {
+            setError(errMsg, QStringLiteral("网格生成已取消。"));
+            return false;
+        }
+        const auto& batch = batches[bi];
+        if (originalRequest.progress) {
+            originalRequest.progress(
+                QStringLiteral("[分域调度 %1/%2] 开始划分「%3」（%4 个几何体）…")
+                    .arg(bi + 1).arg(batches.size()).arg(batch.name).arg(batch.solidIds.size()));
+        }
+
+        QElapsedTimer batchTimer;
+        batchTimer.start();
+
+        SmeshMeshingRequest batchReq = originalRequest;
+        batchReq.allGeometry = false;
+        batchReq.exportVtk = false;
+        batchReq.exportNas = false;
+        batchReq.vtkPath.clear();
+        batchReq.nasPath.clear();
+        batchReq.geometryScope.clear();
+        QSet<int> batchSolidSet;
+        for (int sid : batch.solidIds) {
+            batchSolidSet.insert(sid);
+            batchReq.geometryScope.push_back({3, sid, 0});
+        }
+
+        QSet<int> ownedEdges, ownedFaces;
+        for (int uiId : batch.solidIds) {
+            const int index = shapeIndex(3, uiId);
+            if (index < 1 || index > fullSolids.Extent())
+                continue;
+            TopTools_IndexedMapOfShape subFaces, subEdges;
+            TopExp::MapShapes(fullSolids(index), TopAbs_FACE, subFaces);
+            TopExp::MapShapes(fullSolids(index), TopAbs_EDGE, subEdges);
+            for (int f = 1; f <= subFaces.Extent(); ++f)
+                ownedFaces.insert(fullFaces.FindIndex(subFaces(f)));
+            for (int e = 1; e <= subEdges.Extent(); ++e)
+                ownedEdges.insert(fullEdges.FindIndex(subEdges(e)));
+        }
+        const auto belongsToBatch = [&](int dimension, int uiId) {
+            if (dimension == 3)
+                return batchSolidSet.contains(uiId);
+            const int index = shapeIndex(dimension, uiId);
+            return (dimension == 2 && ownedFaces.contains(index)) ||
+                   (dimension == 1 && ownedEdges.contains(index));
+        };
+
+        // Keep standalone face/edge settings as well as children of the batch's volume node.
+        batchReq.workflow.submeshes.clear();
+        QSet<QString> keptUuids{batchReq.workflow.meshUuid};
+        QHash<QString, QSet<int>> keptFaceEdges;
+        for (auto sub : originalRequest.workflow.submeshes) {
+            const auto parent = sub.parentUuid.isEmpty() ? batchReq.workflow.meshUuid : sub.parentUuid;
+            if ((sub.dimension == 3 && sub.uuid != batch.submeshUuid) || !keptUuids.contains(parent))
+                continue;
+            const auto parentEdges = keptFaceEdges.constFind(parent);
+            sub.entities.removeIf([&](const auto& entity) {
+                return !belongsToBatch(entity.dimension, entity.entityId) ||
+                    (entity.dimension == 1 && parentEdges != keptFaceEdges.cend() &&
+                     !parentEdges->contains(shapeIndex(1, entity.entityId)));
+            });
+            if (sub.entities.isEmpty())
+                continue;
+            sub.entityIds.clear();
+            for (const auto& entity : sub.entities)
+                sub.entityIds.push_back(entity.entityId);
+            if (sub.dimension == 2) {
+                auto& edges = keptFaceEdges[sub.uuid];
+                for (const auto& entity : sub.entities) {
+                    TopTools_IndexedMapOfShape faceEdges;
+                    TopExp::MapShapes(fullFaces(shapeIndex(2, entity.entityId)), TopAbs_EDGE, faceEdges);
+                    for (int e = 1; e <= faceEdges.Extent(); ++e)
+                        edges.insert(fullEdges.FindIndex(faceEdges(e)));
+                }
+            }
+            keptUuids.insert(sub.uuid);
+            batchReq.workflow.submeshes.push_back(std::move(sub));
+        }
+
+        // Filter regional methods & exclusions to batch solids.
+        batchReq.workflow.regionalMethods.clear();
+        for (const auto& rm : originalRequest.workflow.regionalMethods) {
+            if (batchSolidSet.contains(rm.volume.entityId))
+                batchReq.workflow.regionalMethods.push_back(rm);
+        }
+        batchReq.autoDecomposeExcluded.clear();
+        for (const auto& excl : originalRequest.autoDecomposeExcluded) {
+            if (excl.dimension != 3 || batchSolidSet.contains(excl.entityId))
+                batchReq.autoDecomposeExcluded.push_back(excl);
+        }
+
+        batchReq.localSizeControls.clear();
+        for (const auto& ctrl : originalRequest.localSizeControls) {
+            if (belongsToBatch(ctrl.dimension, ctrl.entityId))
+                batchReq.localSizeControls.push_back(ctrl);
+        }
+
+        SmeshMeshingResult batchRes;
+        QString batchErr;
+        if (!generateSinglePass(batchReq, &batchRes, &batchErr)) {
+            setError(errMsg, isCancelled()
+                ? QStringLiteral("网格生成已取消。")
+                : QStringLiteral("分域「%1」划分失败：%2").arg(batch.name, batchErr));
+            return false;
+        }
+        if (isCancelled()) {
+            setError(errMsg, QStringLiteral("网格生成已取消。"));
+            return false;
+        }
+
+        QString mergeErr;
+        mergedGrid = SmeshGridMerger::mergeBySrcPart(mergedGrid, batchRes.grid, batchSolidSet, &mergeErr,
+                                                   SmeshGridMerger::MaterialMode::AssignByRegion);
+        if (!mergedGrid) {
+            setError(errMsg, QStringLiteral("合并分域「%1」网格失败：%2").arg(batch.name, mergeErr));
+            return false;
+        }
+
+        minJacobian = std::min(minJacobian, batchRes.minScaledJacobian);
+        appliedLocalControls += batchRes.appliedLocalControlCount;
+        nativeSubmeshCount += batchRes.nativeSubmeshCount;
+        combinedPlan.reusedAnalyses += batchRes.automaticPlan.reusedAnalyses;
+        combinedPlan.elapsedMs += batchRes.automaticPlan.elapsedMs;
+        for (const auto& reg : batchRes.automaticPlan.regions)
+            combinedPlan.regions.push_back(reg);
+        if (!batchRes.automaticPlan.retryReason.isEmpty())
+            retryReasons.push_back(batchRes.automaticPlan.retryReason);
+
+        if (originalRequest.progress) {
+            originalRequest.progress(
+                QStringLiteral("[分域调度 %1/%2] 完成「%3」：单元 %4（六面体 %5，棱柱 %6，四面体 %7），耗时 %8 ms。")
+                    .arg(bi + 1).arg(batches.size()).arg(batch.name)
+                    .arg(batchRes.volumeElementCount)
+                    .arg(batchRes.hexahedra).arg(batchRes.prisms).arg(batchRes.tetrahedra)
+                    .arg(batchTimer.elapsed()));
+        }
+    }
+
+    if (!mergedGrid || mergedGrid->GetNumberOfCells() <= 0) {
+        setError(errMsg, QStringLiteral("分域调度未生成任何有效网格单元。"));
+        return false;
+    }
+
+    if (originalRequest.exportVtk && !originalRequest.vtkPath.isEmpty() &&
+        !writeVtk(mergedGrid, originalRequest.vtkPath, errMsg))
+        return false;
+    if (isCancelled()) {
+        setError(errMsg, QStringLiteral("网格生成已取消。"));
+        return false;
+    }
+    if (originalRequest.exportNas && !originalRequest.nasPath.isEmpty() &&
+        !writeNastran(mergedGrid, originalRequest.nasPath, errMsg, originalRequest.cancelled))
+        return false;
+
+    if (result) {
+        SmeshMeshingResult out;
+        out.grid = mergedGrid;
+        out.pointCount = static_cast<int>(mergedGrid->GetNumberOfPoints());
+        out.volumeElementCount = static_cast<int>(mergedGrid->GetNumberOfCells());
+        SmeshGridMerger::countCellTypes(mergedGrid, out.hexahedra, out.tetrahedra, out.prisms, out.pyramids);
+        if (auto* facets = mergedGrid->GetFieldData()->GetArray("SmeshBoundaryFacets")) {
+            for (vtkIdType i = 0; i < facets->GetNumberOfTuples(); ++i)
+                if (static_cast<int>(facets->GetComponent(i, 0)) == 2)
+                    ++out.surfaceElementCount;
+        }
+        QSet<int> uniqueRegions;
+        if (auto* srcPart = mergedGrid->GetCellData()->GetArray("src_part")) {
+            for (vtkIdType i = 0; i < srcPart->GetNumberOfTuples(); ++i) {
+                const int sp = static_cast<int>(srcPart->GetTuple1(i));
+                if (sp > 0) uniqueRegions.insert(sp);
+            }
+        }
+        out.regionCount = uniqueRegions.size();
+        out.sourceRegionCount = activeSolidIds.size();
+        out.conformalRegionCount = activeSolidIds.size();
+        out.conformalized = false;
+        out.appliedLocalControlCount = appliedLocalControls;
+        out.nativeSubmeshCount = nativeSubmeshCount;
+        out.minScaledJacobian = minJacobian;
+        if (!retryReasons.isEmpty())
+            combinedPlan.retryReason = retryReasons.join(QLatin1Char('\n'));
+        out.automaticPlan = std::move(combinedPlan);
+        *result = std::move(out);
+    }
+    return true;
+}
+
+bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalRequest, SmeshMeshingResult* result,
+                                            QString* errMsg)
+{
+    SmeshMeshingResult local;
+    QString localError;
+    auto* output = result ? result : &local;
+    auto* error = errMsg ? errMsg : &localError;
+    QSet<int> excludedMappedSolids;
+    QSet<int> triangleSweepSolids;
+    QSet<int> excludedSweepSolids;
+    QStringList retryReasons;
+    constexpr int kMaxFallbackRounds = 6;
+    bool firstAttempt = true;
+    SmeshAutoPlan baselinePlan;
+
+    for (int round = 0; round < kMaxFallbackRounds; ++round) {
+        bool retryWithTet = false;
+        QSet<int> failedSolids;
+        const bool ok = generateOnce(originalRequest, output, error, &retryWithTet,
+                                     excludedMappedSolids, excludedSweepSolids, &failedSolids,
+                                     true, triangleSweepSolids);
+        if (firstAttempt) {
+            baselinePlan = output->automaticPlan;
+            firstAttempt = false;
+        }
+        if (ok) {
+            if (!retryReasons.isEmpty())
+                output->automaticPlan.retryReason = retryReasons.join(QLatin1Char('\n'));
+            return true;
+        }
+        if (!retryWithTet || (originalRequest.cancelled && originalRequest.cancelled->load()))
+            return false;
+
+        retryReasons.push_back(*error);
+        const bool sweepCapTopologyMismatch =
+            error->contains(QStringLiteral("Native sweep cap topology mismatch"), Qt::CaseInsensitive);
+        int newlyDowngraded = 0;
+        const auto& currentRegions = output->automaticPlan.regions;
+        for (const int failedId : failedSolids) {
+            for (const auto& reg : currentRegions) {
+                if (reg.solidIndex != failedId) continue;
+                if (reg.requiredMethod) {
+                    *error += QStringLiteral("\n几何体 %1 已显式指定算法，未执行四面体回退。").arg(reg.regionId);
+                    return false;
+                }
+                if (reg.method == SmeshAutoMethod::MappedHex &&
+                    !excludedMappedSolids.contains(failedId)) {
+                    excludedMappedSolids.insert(failedId);
+                    ++newlyDowngraded;
+                } else if (reg.method == SmeshAutoMethod::Sweep &&
+                           !sweepCapTopologyMismatch &&
+                           !triangleSweepSolids.contains(failedId)) {
+                    triangleSweepSolids.insert(failedId);
+                    ++newlyDowngraded;
+                } else if ((reg.method == SmeshAutoMethod::Sweep || reg.method == SmeshAutoMethod::RadialPrism) &&
+                           !excludedSweepSolids.contains(failedId)) {
+                    excludedSweepSolids.insert(failedId);
+                    ++newlyDowngraded;
+                }
+            }
+        }
+        if (newlyDowngraded == 0)
+            break;
+        if (originalRequest.progress) {
+            originalRequest.progress(
+                QStringLiteral("局部结构化/扫掠区域第 %1 次失败，仅对 %2 个受影响区域逐级回退并保留其余六面体区域。原因：%3")
+                    .arg(round + 1).arg(newlyDowngraded).arg(*error));
+        }
+    }
+
+    // A whole-model Tet retry would silently violate an explicitly required regional algorithm.
+    if (!originalRequest.workflow.regionalMethods.isEmpty() ||
+        std::any_of(originalRequest.workflow.submeshes.cbegin(), originalRequest.workflow.submeshes.cend(),
+                    [](const auto& sub) { return sub.dimension == 3 && sub.algorithmMode >= SmeshMeshOptions::MappedHex; })) {
+        *error += QStringLiteral("\n存在指定结构化/扫掠算法的区域，未执行整体四面体回退。请查看自动规划或调整区域算法。");
+        return false;
+    }
+    const QString sweepError = *error;
+    SmeshAutoPlan plan = output->automaticPlan.regions.isEmpty() ? baselinePlan : output->automaticPlan;
+    if (originalRequest.progress)
+        originalRequest.progress(QStringLiteral("自动扫掠未通过，将保留手动任务并对自动区域重算四面体。原因：%1")
+                                     .arg(sweepError));
+    if (!generateOnce(originalRequest, output, error, nullptr, {}, {}, nullptr, false)) {
+        output->automaticPlan = std::move(plan);
+        *error = QStringLiteral("自动扫掠失败：%1\n四面体回退失败：%2").arg(sweepError, *error);
+        return false;
+    }
+    retryReasons.push_back(sweepError);
+    plan.retryReason = retryReasons.join(QLatin1Char('\n'));
+    for (auto& region : plan.regions) {
+        if (region.method != SmeshAutoMethod::Sweep && region.method != SmeshAutoMethod::MappedHex &&
+            region.method != SmeshAutoMethod::RadialPrism)
+            continue;
+        region.method = SmeshAutoMethod::Tetrahedron;
+        region.reason = QStringLiteral("已回退到四面体。");
+    }
+    output->automaticPlan = std::move(plan);
+    return true;
+}
+
+bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest, SmeshMeshingResult* result,
+                                     QString* errMsg, bool* retryWithTet,
+                                     const QSet<int>& excludedMappedSolids,
+                                     const QSet<int>& excludedSweepSolids,
+                                     QSet<int>* failedSolidsOut,
+                                     bool enableAutoDecompose,
+                                     const QSet<int>& triangleSweepSolids)
+{
     SmeshMeshingRequest request = originalRequest;
     request.elemType = elementTypeForDimension(request.dimension, request.elemType);
     static std::mutex generationMutex;
     const std::lock_guard<std::mutex> guard(generationMutex);
+    QElapsedTimer preparation;
+    preparation.start();
     if (errMsg) errMsg->clear();
     if (result) *result = {};
     const auto cancelled = [&] {
@@ -1242,6 +1871,39 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
     };
     if (cancelled()) return false;
     try {
+        if ((request.previewAutomaticPlan && !request.automaticSweep) ||
+            (request.automaticSweep && (request.dimension != 3 || request.elemType != 3 ||
+                request.elementOrder != 1 || !request.workflow.computeSubmeshUuid.isEmpty()))) {
+            setError(errMsg, QStringLiteral("自动扫掠适用于完整的三维一阶网格任务。"));
+            return false;
+        }
+        for (const auto& sub : request.workflow.submeshes) {
+            if (sub.algorithmMode < SmeshMeshOptions::Inherit ||
+                sub.algorithmMode > (sub.dimension == 3 ? SmeshMeshOptions::RadialSweep : SmeshMeshOptions::ForceTet)) {
+                setError(errMsg, QStringLiteral("区域网格算法设置无效。")); return false;
+            }
+            if (sub.dimension == 3 && sub.algorithmMode >= SmeshMeshOptions::MappedHex && !request.automaticSweep) {
+                setError(errMsg, QStringLiteral("“%1”指定了结构化/扫掠算法，请将整体剖分算法设为自动（六面体优先）。").arg(sub.name));
+                return false;
+            }
+            if (sub.dimension == 3 && sub.algorithmMode >= SmeshMeshOptions::MappedHex && !sub.surfaceSizing) {
+                setError(errMsg, QStringLiteral("“%1”的指定算法需要作用范围为表面及内部。").arg(sub.name));
+                return false;
+            }
+        }
+        for (const auto& rm : request.workflow.regionalMethods) {
+            if (rm.algorithmMode < SmeshMeshOptions::MappedHex || rm.algorithmMode > SmeshMeshOptions::RadialSweep) {
+                setError(errMsg, QStringLiteral("区域算法设置无效。")); return false;
+            }
+            if (!request.automaticSweep) {
+                setError(errMsg, QStringLiteral("区域“%1”指定了结构化/扫掠算法，请将整体剖分算法设为自动（六面体优先）。")
+                    .arg(rm.name.isEmpty() ? QStringLiteral("几何体 %1").arg(rm.volumeUiId) : rm.name));
+                return false;
+            }
+            if (rm.maxSize > 0.0 && !std::isfinite(rm.maxSize)) {
+                setError(errMsg, QStringLiteral("区域算法的局部尺寸参数无效。")); return false;
+            }
+        }
         if (!QFileInfo::exists(request.inputGeometryPath)) {
             setError(errMsg, QStringLiteral("几何文件不存在：%1").arg(request.inputGeometryPath)); return false;
         }
@@ -1260,9 +1922,16 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
             (request.elemType == kElemTypeHex8FromTet && request.elementOrder != 1)) {
             setError(errMsg, QStringLiteral("网格维度、单元类型或尺寸参数无效。")); return false;
         }
+        QHash<int, int> uiSolidIds;
         if (QFileInfo::exists(request.inputGeometryPath + QStringLiteral(".shape-index.json"))) {
             const auto map = SmeshShapeIndexMap::load(request.inputGeometryPath);
             if (!map.valid()) { setError(errMsg,map.error());return false; }
+            if (request.automaticSweep) {
+                for (int uiId = 1; uiId <= map.uiCount(3); ++uiId) {
+                    const int index = map.requireIndex(3, uiId);
+                    if (index > 0 && !uiSolidIds.contains(index)) uiSolidIds.insert(index, uiId);
+                }
+            }
             auto translate = [&](int dim,int& id) {
                 id = map.requireIndex(dim,id);
                 return id > 0;
@@ -1301,7 +1970,7 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
             // Resolve UI IDs against the exported model before binding cutters.
             TopoDS_Shape original;
             if(QFileInfo(request.inputGeometryPath).suffix().compare("brep",Qt::CaseInsensitive)==0) {
-                BRep_Builder builder;if(!BRepTools::Read(original,QFile::encodeName(request.inputGeometryPath).constData(),builder)) {
+                if(!readCachedBrepShape(request.inputGeometryPath, original)) {
                     setError(errMsg,QStringLiteral("无法读取扫掠分块的原始几何。"));return false;
                 }
             } else if(!loadStepShape(request.inputGeometryPath,original,errMsg))return false;
@@ -1365,20 +2034,132 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
                 }
             }
         }
-        const QString brepPath = work.filePath(QStringLiteral("input.brep"));
-        if (!BRepTools::Write(info.meshShape, QFile::encodeName(brepPath).constData())) {
+        if (request.automaticSweep && info.processed && info.solidDomains.isEmpty()) {
+            info.solidDomains.fill(0, info.outputRegionCount);
+            for (auto it = info.controlImages[3].cbegin(); it != info.controlImages[3].cend(); ++it) {
+                for (int image : it.value()) {
+                    int& owner = info.solidDomains[image - 1];
+                    if (owner && owner != it.key()) {
+                        setError(errMsg, QStringLiteral("共形后的实体归属冲突，请检查重叠的几何区域。"));
+                        return false;
+                    }
+                    owner = it.key();
+                }
+            }
+        }
+        if (request.automaticSweep && info.solidDomains.contains(0)) {
+            setError(errMsg, QStringLiteral("共形后存在无法追溯到原始实体的区域。"));
+            return false;
+        }
+        QHash<int, QString> autoDecomposedTags;
+        bool autoDecomposedModified = false;
+        if (request.automaticSweep && retryWithTet && enableAutoDecompose && request.autoDecomposeStrategies &&
+            request.dimension == 3 && request.workflow.computeSubmeshUuid.isEmpty()) {
+            QSet<int> skipAutoSolids;
+            TopTools_IndexedMapOfShape preSolids, preFaces;
+            TopExp::MapShapes(info.meshShape, TopAbs_SOLID, preSolids);
+            TopExp::MapShapes(info.meshShape, TopAbs_FACE, preFaces);
+            TopTools_IndexedDataMapOfShapeListOfShape preFaceOwners;
+            TopExp::MapShapesAndAncestors(info.meshShape, TopAbs_FACE, TopAbs_SOLID, preFaceOwners);
+            auto resolvePre = [&](const SmeshEntityReference& ent, bool onPart) -> QVector<int> {
+                const auto& ctrl = onPart ? info.partitionShape : info.controlShape;
+                TopTools_IndexedMapOfShape orig;
+                TopExp::MapShapes(ctrl, shapeTypeForDimension(ent.dimension), orig);
+                int oid = onPart ? ent.entityId
+                    : (request.allGeometry ? ent.entityId : scopedIndices.value(ent.dimension).value(ent.entityId));
+                if (oid <= 0 || oid > orig.Extent()) return {};
+                return onPart ? info.partitionImages[ent.dimension].value(oid)
+                    : (info.processed ? info.controlImages[ent.dimension].value(oid) : QVector<int>{oid});
+            };
+            for (const auto& task : request.workflow.sweeps) {
+                for (int sid : resolvePre(task.volume, task.partitionRegion))
+                    skipAutoSolids.insert(sid);
+            }
+            for (const auto& ent : request.autoDecomposeExcluded) {
+                for (int sid : resolvePre(ent, false))
+                    skipAutoSolids.insert(sid);
+            }
+            for (const auto& rm : request.workflow.regionalMethods) {
+                if (!rm.allowAutoDecompose) {
+                    for (int sid : resolvePre(rm.volume, false))
+                        skipAutoSolids.insert(sid);
+                }
+            }
+            for (const auto& sub : request.workflow.submeshes) {
+                if (sub.algorithmMode == SmeshMeshOptions::ForceTet ||
+                    (sub.dimension == 3 && (!sub.surfaceSizing || !sub.allowAutoDecompose))) {
+                    for (const auto& ent : sub.entities) {
+                        for (int id : resolvePre(ent, false)) {
+                            if (sub.dimension == 3) {
+                                skipAutoSolids.insert(id);
+                            } else if (sub.dimension == 2 && id >= 1 && id <= preFaces.Extent()) {
+                                const auto& adj = preFaceOwners.FindFromKey(preFaces(id));
+                                for (TopTools_ListIteratorOfListOfShape it(adj); it.More(); it.Next()) {
+                                    const int sid = preSolids.FindIndex(it.Value());
+                                    if (sid > 0) skipAutoSolids.insert(sid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const auto decomposed = SmeshAutoDecomposer::decompose(
+                info.meshShape, skipAutoSolids, request.tolerance,
+                [&] { return cancelled(); }, request.progress, request.autoDecomposeStrategies);
+            if (decomposed.modified) {
+                if (!info.processed) {
+                    info.controlShape = info.meshShape;
+                    info.sourceRegionCount = preSolids.Extent();
+                    info.processed = true;
+                    for (int dim = 1; dim <= 3; ++dim) {
+                        info.controlImages[dim].clear();
+                        const auto& srcMap = decomposed.controlImages.value(dim);
+                        for (auto it = srcMap.cbegin(); it != srcMap.cend(); ++it)
+                            info.controlImages[dim].insert(it.key(), it.value());
+                    }
+                } else {
+                    for (int dim = 1; dim <= 3; ++dim) {
+                        const auto& decompMap = decomposed.controlImages.value(dim);
+                        auto composeMap = [&](QHash<int, QVector<int>>& targetMap) {
+                            for (auto it = targetMap.begin(); it != targetMap.end(); ++it) {
+                                QVector<int> nextImgs;
+                                for (int midId : it.value()) {
+                                    for (int finId : decompMap.value(midId))
+                                        if (!nextImgs.contains(finId)) nextImgs.push_back(finId);
+                                }
+                                it.value() = std::move(nextImgs);
+                            }
+                        };
+                        composeMap(info.controlImages[dim]);
+                        if (partitioned)
+                            composeMap(info.partitionImages[dim]);
+                    }
+                }
+                QVector<int> newSolidDomains(decomposed.solidOwners.size(), 0);
+                for (int i = 0; i < decomposed.solidOwners.size(); ++i) {
+                    const int preSid = decomposed.solidOwners[i];
+                    newSolidDomains[i] = info.solidDomains.isEmpty()
+                        ? preSid : info.solidDomains.value(preSid - 1, preSid);
+                }
+                info.solidDomains = std::move(newSolidDomains);
+                info.outputRegionCount = decomposed.solidOwners.size();
+                info.meshShape = decomposed.shape;
+                autoDecomposedTags = decomposed.solidTags;
+                autoDecomposedModified = true;
+            }
+        }
+        const bool alreadyConformal = info.processed && request.conformalizeRegions && !autoDecomposedModified;
+        const QString brepPath = work.filePath(
+            alreadyConformal ? QStringLiteral("input_conformal.brep") : QStringLiteral("input.brep"));
+        QElapsedTimer tBrepWrite;
+        tBrepWrite.start();
+        if (!BRepTools::Write(info.meshShape, QFile::encodeName(brepPath).constData(),
+                              Standard_False, Standard_False, TopTools_FormatVersion_CURRENT)) {
             setError(errMsg, QStringLiteral("网格几何准备失败。")); return false;
         }
+        if (request.progress)
+            request.progress(QStringLiteral("[网格耗时][导出网格BREP] %1 ms").arg(tBrepWrite.elapsed()));
         const QString rawPath = work.filePath(QStringLiteral("native.vtk"));
-        QString dll = QProcessEnvironment::systemEnvironment().value(QStringLiteral("CAE_SMESH_BRIDGE_DLL"));
-        if (dll.isEmpty()) dll = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("plugins/CAE_SMESHBridge.dll"));
-        QLibrary library(dll); library.setLoadHints(QLibrary::PreventUnloadHint);
-        if (!library.load()) { setError(errMsg, QStringLiteral("网格计算组件加载失败：%1").arg(library.errorString())); return false; }
-        using Abi = std::uint32_t (*)();
-        using Generate = decltype(&cae_smesh_generate_workflow);
-        const auto abi = reinterpret_cast<Abi>(library.resolve("cae_smesh_abi_version"));
-        const auto generate = reinterpret_cast<Generate>(library.resolve("cae_smesh_generate_workflow"));
-        if (!abi || abi() != 16 || !generate) { setError(errMsg, QStringLiteral("网格计算组件版本不匹配，请重新编译。")); return false; }
         CaeSMESHWorkflowRequest workflowNative{};
         workflowNative.preferHex=request.workflow.preferHex?1:0;
         auto& native=workflowNative.mesh;
@@ -1396,6 +2177,25 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
             generationParts << QString::number(rule.origin.x(),'g',17) << QString::number(rule.origin.y(),'g',17)
                 << QString::number(rule.origin.z(),'g',17) << QString::number(rule.normal.x(),'g',17)
                 << QString::number(rule.normal.y(),'g',17) << QString::number(rule.normal.z(),'g',17);
+        }
+        generationParts << QStringLiteral("auto:%1:%2:%3")
+            .arg(request.automaticSweep).arg(request.autoDecomposeStrategies).arg(autoDecomposedTags.size());
+        if (!autoDecomposedTags.isEmpty()) {
+            QList<int> tagKeys = autoDecomposedTags.keys();
+            std::sort(tagKeys.begin(), tagKeys.end());
+            for (int k : tagKeys)
+                generationParts << QStringLiteral("tag:%1:%2").arg(k).arg(autoDecomposedTags.value(k));
+        }
+        for (const auto& sub : request.workflow.submeshes) {
+            generationParts << QStringLiteral("sub:%1:%2:%3:%4")
+                .arg(sub.uuid).arg(sub.dimension).arg(sub.algorithmMode).arg(sub.allowAutoDecompose);
+        }
+        for (const auto& ent : request.autoDecomposeExcluded) {
+            generationParts << QStringLiteral("excl:%1:%2").arg(ent.dimension).arg(ent.entityId);
+        }
+        for (const auto& rm : request.workflow.regionalMethods) {
+            generationParts << QStringLiteral("rm:%1:%2:%3:%4")
+                .arg(rm.volumeUiId).arg(rm.algorithmMode).arg(rm.allowAutoDecompose).arg(rm.maxSize, 0, 'g', 17);
         }
         const QByteArray geometryGeneration = generationParts.join(QLatin1Char('|')).toUtf8();
         params.geometryGenerationUtf8 = geometryGeneration.constData();
@@ -1479,6 +2279,9 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
         surfaceEffective[request.workflow.meshUuid]=base;
         QMap<QPair<int,int>,QString> owners;
         QMap<QString,QVector<int>> nativeScopes;
+        QSet<int> forcedTetSolids;
+        QHash<int, int> requiredMethods;
+        QSet<int> forcedTetFaces;
         for(const auto& sub:request.workflow.submeshes) {
             if(sub.uuid.isEmpty()||effective.contains(sub.uuid)||sub.entities.isEmpty()) {
                 setError(errMsg,QStringLiteral("局部网格设置重复或未选择几何实体。"));return false;
@@ -1508,17 +2311,50 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
                     if(!belongs){setError(errMsg,QStringLiteral("“%1”中的实体 %2 不属于父级几何范围。").arg(sub.name).arg(entity.entityId));return false;}
                 }
                 for(int id:images) {
-                    nativeScopes[sub.uuid].push_back(id);targets[qMakePair(sub.dimension,id)]=value.maximum;
+                    nativeScopes[sub.uuid].push_back(id);
+                    const auto targetKey = qMakePair(sub.dimension, id);
+                    targets[targetKey] = std::min(targets.value(targetKey, value.maximum), value.maximum);
                     if(sub.dimension==3) {
                         CaeSMESHScopedNetgenControl nativeScope{};nativeScope.solidShapeIndex=id;
                         nativeScope.fineness=value.fineness;nativeScope.optimize=value.optimize;nativeScope.surfaceCurvature=value.curvature;
                         nativeScope.automaticMinSize=value.minimum==0?1:0;nativeScope.manualMinSize=value.minimum;
                         nativeScope.growthRate=-1.;nativeScope.nbSegPerEdge=-1.;nativeScope.nbSegPerRadius=-1.;scopes.push_back(nativeScope);surfaceModes[id]=sub.surfaceSizing;
+                        if(sub.algorithmMode==SmeshMeshOptions::ForceTet)forcedTetSolids.insert(id);
+                        else if (sub.algorithmMode >= SmeshMeshOptions::MappedHex) requiredMethods.insert(id, sub.algorithmMode);
                     } else if(sub.dimension==2) {
                         faceMinimums.push_back({id,value.minimum==0?0:1,value.minimum});
                         if(sub.curvatureSegments>0)faceCurvatures.push_back({id,sub.curvatureSegments});
                         faceSettings.push_back({id,value.minimum,value.fineness,value.optimize,value.curvature,sub.curvatureSegments});
+                        if(sub.algorithmMode==1)forcedTetFaces.insert(id);
                     } else if(sub.edgeSegments>0)fixedEdges[id]=qMakePair(sub.edgeSegments,sub.edgeBias);
+                }
+            }
+        }
+        QSet<int> regionalMethodVolumes;
+        for (const auto& rm : request.workflow.regionalMethods) {
+            if (rm.volume.dimension != 3) {
+                setError(errMsg, QStringLiteral("区域算法设置仅适用于三维几何体。")); return false;
+            }
+            int originalId = 0; QVector<int> images;
+            if (!resolve(rm.volume, originalId, images)) return false;
+            for (int id : images) {
+                if (forcedTetSolids.contains(id)) {
+                    setError(errMsg, QStringLiteral("几何体 %1 同时被指定为强制四面体与扫掠/六面体算法，请保留其中一项。")
+                        .arg(rm.volumeUiId > 0 ? rm.volumeUiId : rm.volume.entityId));
+                    return false;
+                }
+                if (regionalMethodVolumes.contains(id)) {
+                    setError(errMsg, QStringLiteral("几何体 %1 被多个区域算法重复选中。")
+                        .arg(rm.volumeUiId > 0 ? rm.volumeUiId : rm.volume.entityId));
+                    return false;
+                }
+                regionalMethodVolumes.insert(id);
+                requiredMethods.insert(id, rm.algorithmMode);
+                if (rm.maxSize > 0.0) {
+                    const double clamped = std::max(request.lenMin, rm.maxSize);
+                    const auto key = qMakePair(3, id);
+                    targets[key] = targets.contains(key) ? std::min(targets.value(key), clamped) : clamped;
+                    surfaceModes[id] = true;
                 }
             }
         }
@@ -1539,32 +2375,256 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
             if(sweepVolumes.contains(solidId)) {
                 setError(errMsg,QStringLiteral("体 %1 被多个扫掠网格任务重复选中，请保留一份扫掠设置。").arg(task.volumeId));return false;
             }
+            if (regionalMethodVolumes.contains(solidId)) {
+                setError(errMsg, QStringLiteral("几何体 %1 同时加入了手动定向扫掠与自动区域算法，请保留其中一项。").arg(task.volumeId));
+                return false;
+            }
             sweepVolumes.insert(solidId);
             TopTools_IndexedMapOfShape solids,faces;TopExp::MapShapes(info.meshShape,TopAbs_SOLID,solids);TopExp::MapShapes(info.meshShape,TopAbs_FACE,faces);
             TopTools_IndexedMapOfShape contained;TopExp::MapShapes(solids(solidId),TopAbs_FACE,contained);
             if(!contained.Contains(faces(sourceImages[0]))||!contained.Contains(faces(targetImages[0]))) {
                 setError(errMsg,QStringLiteral("扫掠端面必须属于同一个几何体。"));return false;
             }
-            for(const auto& setting:faceSettings)if(contained.Contains(faces(setting.shapeIndex))) {
-                setError(errMsg,QStringLiteral("扫掠体已有面网格设置，请移除重叠设置或取消扫掠。"));return false;
+            for(const auto& setting:faceSettings)if(contained.Contains(faces(setting.shapeIndex))&&forcedTetFaces.contains(setting.shapeIndex)) {
+                setError(errMsg,QStringLiteral("扫掠体已有强制四面体的面网格设置，请移除重叠设置或取消扫掠。"));return false;
             }
             CaeSMESHSweepRequest sweep{};sweep.brepPathUtf8=brep.constData();sweep.vtkPathUtf8=vtk.constData();
             sweep.volumeShapeIndex=solidId;sweep.sourceShapeIndex=sourceImages[0];sweep.targetShapeIndex=targetImages[0];
             sweep.layers=task.layers;sweep.sourceSize=task.sourceSize;sweep.quadrangleSource=task.quadrangleSource;sweep.tolerance=request.tolerance;sweeps.push_back(sweep);
         }
+        const auto manualSweepCount = sweeps.size();
+        SmeshAutoPlan automaticPlan;
+        QMap<int, QPair<int, double>> plannedEdgeSegments;
+        if (request.automaticSweep && retryWithTet) {
+            SmeshAutoPlanner::Input planner;
+            planner.shape = info.meshShape;
+            planner.snapshotPath = brepPath;
+            planner.excludedMappedSolids = excludedMappedSolids;
+            planner.excludedSweepSolids = excludedSweepSolids;
+            planner.autoDecomposedTags = autoDecomposedTags;
+            planner.requiredMethods = requiredMethods;
+            for (int i = 0; i < info.solidDomains.size(); ++i) {
+                const int region = info.solidDomains[i];
+                planner.regionIds.insert(i + 1, uiSolidIds.value(region, region));
+            }
+            for (auto it = uiSolidIds.cbegin(); it != uiSolidIds.cend(); ++it)
+                if (!planner.regionIds.contains(it.key())) planner.regionIds.insert(it.key(), it.value());
+            for (const auto& scope : scopes) {
+                if (forcedTetSolids.contains(scope.solidShapeIndex))
+                    planner.manualVolumes.insert(scope.solidShapeIndex);
+                if (!sweepVolumes.contains(scope.solidShapeIndex) && !surfaceModes.value(scope.solidShapeIndex, true))
+                    planner.interiorOnlyTet = true;
+            }
+            planner.edgeSegments = fixedEdges;
+            TopTools_IndexedMapOfShape edges;
+            TopExp::MapShapes(info.meshShape, TopAbs_EDGE, edges);
+            for (auto it = targets.cbegin(); it != targets.cend(); ++it) {
+                const auto [dimension, id] = it.key();
+                if (dimension == 3 && !forcedTetSolids.contains(id))
+                    planner.volumeSizeTargets.insert(id, it.value());
+                if (dimension == 2) {
+                    if (forcedTetFaces.contains(id)) planner.controlledFaces.insert(id);
+                    else planner.faceSizeTargets.insert(id, it.value());
+                }
+                if (dimension == 1 && !planner.edgeSegments.contains(id)) {
+                    GProp_GProps properties;
+                    BRepGProp::LinearProperties(edges(id), properties);
+                    const double count = std::ceil(std::abs(properties.Mass()) / it.value());
+                    if (!std::isfinite(count) || count > std::numeric_limits<int>::max()) {
+                        setError(errMsg, QStringLiteral("边 %1 的局部尺寸过小，分段数超出支持范围。").arg(id));
+                        return false;
+                    }
+                    planner.edgeSegments.insert(id, {std::max(1, int(count)), 1.0});
+                }
+            }
+            QElapsedTimer tPlan;
+            tPlan.start();
+            automaticPlan = SmeshAutoPlanner::plan(planner, request, sweeps, &plannedEdgeSegments);
+            automaticPlan.elapsedMs = preparation.elapsed();
+            if (request.progress)
+                request.progress(QStringLiteral("[网格耗时][自动分域规划] %1 ms（规划区域 %2 个）")
+                    .arg(tPlan.elapsed()).arg(automaticPlan.regions.size()));
+            if (request.previewAutomaticPlan) {
+                TopTools_IndexedMapOfShape planSolids;
+                TopExp::MapShapes(info.meshShape, TopAbs_SOLID, planSolids);
+                qint64 estTotal = 0;
+                int riskCount = 0;
+                for (auto& reg : automaticPlan.regions) {
+                    if (cancelled()) return false;
+                    if (reg.solidIndex < 1 || reg.solidIndex > planSolids.Extent())
+                        continue;
+                    const auto stats = MeshDomainClassifier::analyzeSolid(planSolids(reg.solidIndex), reg.regionId);
+                    const double effMax = targets.value(qMakePair(3, reg.solidIndex), request.lenMax);
+                    bool effCurv = request.surfaceCurvature;
+                    for (const auto& sc : scopes) {
+                        if (sc.solidShapeIndex == reg.solidIndex && sc.surfaceCurvature >= 0) {
+                            effCurv = (sc.surfaceCurvature != 0);
+                            break;
+                        }
+                    }
+                    reg.estimatedCells = MeshDomainClassifier::estimateSolidCells(stats, effMax, effCurv);
+                    reg.highDensityRisk = (reg.estimatedCells >= 50000) ||
+                                          (stats.cylindricalFaceCount >= 24 && effCurv);
+                    estTotal += reg.estimatedCells;
+                    if (reg.highDensityRisk)
+                        ++riskCount;
+                }
+                automaticPlan.totalEstimatedCells = estTotal;
+                automaticPlan.highDensityRiskCount = riskCount;
+            }
+            if (cancelled()) return false;
+            if (result) result->automaticPlan = automaticPlan;
+            if (request.previewAutomaticPlan) {
+                if (result && (!autoDecomposedTags.isEmpty() || partitioned)) {
+                    // Preview only the shared faces introduced between children of the same
+                    // original solid. Tessellate real trimmed OCC faces for display only.
+                    TopTools_IndexedMapOfShape previewSolids, previewEdges;
+                    constexpr int maxPreviewFaces = 1024;
+                    constexpr int maxPreviewTriangles = 100000;
+                    int previewTriangles = 0;
+                    TopExp::MapShapes(info.meshShape, TopAbs_SOLID, previewSolids);
+                    TopTools_IndexedDataMapOfShapeListOfShape faceOwners;
+                    TopExp::MapShapesAndAncestors(info.meshShape, TopAbs_FACE, TopAbs_SOLID, faceOwners);
+                    for (int f = 1; f <= faceOwners.Extent() && !cancelled(); ++f) {
+                        const auto& adj = faceOwners.FindFromIndex(f);
+                        if (adj.Extent() != 2) continue;
+                        const int a = previewSolids.FindIndex(adj.First());
+                        const int b = previewSolids.FindIndex(adj.Last());
+                        if (a <= 0 || b <= 0 || a == b ||
+                            info.solidDomains.value(a - 1, a) != info.solidDomains.value(b - 1, b)) continue;
+                        TopExp::MapShapes(faceOwners.FindKey(f), TopAbs_EDGE, previewEdges);
+                        if (result->previewBlockFaces.size() >= maxPreviewFaces) continue;
+                        try {
+                            const auto face = TopoDS::Face(faceOwners.FindKey(f));
+                            Bnd_Box bounds;
+                            BRepBndLib::Add(face, bounds);
+                            const double span = bounds.IsVoid() ? 1.0 : std::sqrt(bounds.SquareExtent());
+                            const double deflection = std::max({1.0e-6, request.tolerance * 10.0, span * 0.001});
+                            BRepMesh_IncrementalMesh displayMesh(face, deflection, false, 0.35, false);
+                            if (cancelled()) return false;
+                            TopLoc_Location location;
+                            const auto mesh = BRep_Tool::Triangulation(face, location);
+                            if (mesh.IsNull() || mesh->NbTriangles() <= 0 ||
+                                mesh->NbTriangles() > maxPreviewTriangles - previewTriangles) continue;
+                            QJsonArray points, triangles;
+                            bool valid = true;
+                            for (int p = 1; p <= mesh->NbNodes(); ++p) {
+                                const auto point = mesh->Node(p).Transformed(location.Transformation());
+                                if (!std::isfinite(point.X()) || !std::isfinite(point.Y()) || !std::isfinite(point.Z())) {
+                                    valid = false;
+                                    break;
+                                }
+                                points.append(QJsonArray{point.X(), point.Y(), point.Z()});
+                            }
+                            if (!valid) continue;
+                            for (int t = 1; t <= mesh->NbTriangles(); ++t) {
+                                int i, j, k;
+                                mesh->Triangle(t).Get(i, j, k);
+                                if (face.Orientation() == TopAbs_REVERSED) std::swap(j, k);
+                                triangles.append(QJsonArray{i - 1, j - 1, k - 1});
+                            }
+                            result->previewBlockFaces.append(QJsonObject{{"points", points}, {"triangles", triangles}});
+                            previewTriangles += mesh->NbTriangles();
+                        } catch (const Standard_Failure&) { /* retain boundary preview if display tessellation fails */ }
+                    }
+                    constexpr int maxPreviewEdges = 5000;
+                    for (int e = 1; e <= previewEdges.Extent() && e <= maxPreviewEdges && !cancelled(); ++e) {
+                        try {
+                            const auto edge = TopoDS::Edge(previewEdges(e));
+                            if (BRep_Tool::Degenerated(edge)) continue;
+                            BRepAdaptor_Curve curve(edge);
+                            const double first = curve.FirstParameter(), last = curve.LastParameter();
+                            if (!std::isfinite(first) || !std::isfinite(last) || last <= first) continue;
+                            const int steps = curve.GetType() == GeomAbs_Line ? 1 : 32;
+                            QJsonArray line;
+                            for (int k = 0; k <= steps; ++k) {
+                                const gp_Pnt p = curve.Value(first + (last - first) * k / steps);
+                                if (!std::isfinite(p.X()) || !std::isfinite(p.Y()) || !std::isfinite(p.Z())) { line = QJsonArray(); break; }
+                                line.append(QJsonArray{p.X(), p.Y(), p.Z()});
+                            }
+                            if (line.size() >= 2) result->previewBlockEdges.append(line);
+                        } catch (const Standard_Failure&) { /* optional preview edge */ }
+                    }
+                    if (previewEdges.Extent() > maxPreviewEdges && request.progress)
+                        request.progress(QStringLiteral("辅助分块线较多，仅预览前 %1 条。" ).arg(maxPreviewEdges));
+                    if ((result->previewBlockFaces.size() >= maxPreviewFaces || previewTriangles >= maxPreviewTriangles) && request.progress)
+                        request.progress(QStringLiteral("切分面较多，已限制预览规模；实际分块不受影响。"));
+                }
+                return !cancelled();
+            }
+            if (!automaticPlan.executable) {
+                const auto blocked = std::find_if(automaticPlan.regions.cbegin(), automaticPlan.regions.cend(),
+                    [](const auto& region) { return region.method == SmeshAutoMethod::NeedsInput; });
+                if (blocked != automaticPlan.regions.cend()) {
+                    const bool required = requiredMethods.contains(blocked->solidIndex);
+                    setError(errMsg, QStringLiteral("几何体 %1 需处理：%2 %3")
+                        .arg(blocked->regionId).arg(blocked->reason,
+                            required ? QStringLiteral("请检查区域算法、分块及尺寸设置。")
+                                     : QStringLiteral("请设置区域方法或允许四面体回退。")));
+                } else {
+                    setError(errMsg, QStringLiteral("自动网格规划未完成，请检查区域算法、分块及尺寸设置。"));
+                }
+                return false;
+            }
+            for (std::size_t i = manualSweepCount; i < sweeps.size(); ++i) {
+                if (sweeps[i].quadrangleSource == 1 && triangleSweepSolids.contains(sweeps[i].volumeShapeIndex))
+                    sweeps[i].quadrangleSource = 0;
+                sweepVolumes.insert(sweeps[i].volumeShapeIndex);
+            }
+        }
+        const bool allowRetry = retryWithTet && request.allowTetFallback && sweeps.size() > manualSweepCount;
+        if (sweeps.size() > manualSweepCount)
+            workflowNative.preferHex = 1;
         // A Solid sizing node can cover the entire model. Sweep owns its chosen
         // solids; the sizing hypotheses belong to the remaining Tet regions.
         // Resolve this on final OCC images so split CAD solids work as well.
         int overriddenSolidSettings=0;
+        QSet<int> sweepOwnedFaces;
+        {
+            TopTools_IndexedMapOfShape allSolids, allFaces;
+            TopExp::MapShapes(info.meshShape, TopAbs_SOLID, allSolids);
+            TopExp::MapShapes(info.meshShape, TopAbs_FACE, allFaces);
+            for (int solid : sweepVolumes) {
+                if (solid >= 1 && solid <= allSolids.Extent()) {
+                    TopTools_IndexedMapOfShape owned;
+                    TopExp::MapShapes(allSolids(solid), TopAbs_FACE, owned);
+                    for (int f = 1; f <= owned.Extent(); ++f) {
+                        const int fid = allFaces.FindIndex(owned(f));
+                        if (fid > 0 && !forcedTetFaces.contains(fid))
+                            sweepOwnedFaces.insert(fid);
+                    }
+                }
+            }
+        }
         for(int solid:sweepVolumes) {
             for(const auto& scope:scopes)if(scope.solidShapeIndex==solid)++overriddenSolidSettings;
             targets.remove(qMakePair(3,solid));surfaceModes.remove(solid);
         }
-        scopes.erase(std::remove_if(scopes.begin(),scopes.end(),[&](const CaeSMESHScopedNetgenControl& scope){
-            return sweepVolumes.contains(scope.solidShapeIndex);
-        }),scopes.end());
+        for (int faceId : sweepOwnedFaces)
+            targets.remove(qMakePair(2, faceId));
+        faceSettings.erase(std::remove_if(faceSettings.begin(), faceSettings.end(), [&](const auto& fs) {
+            return sweepOwnedFaces.contains(fs.shapeIndex);
+        }), faceSettings.end());
+        faceMinimums.erase(std::remove_if(faceMinimums.begin(), faceMinimums.end(), [&](const auto& fm) {
+            return sweepOwnedFaces.contains(fm.shapeIndex);
+        }), faceMinimums.end());
+        faceCurvatures.erase(std::remove_if(faceCurvatures.begin(), faceCurvatures.end(), [&](const auto& fc) {
+            return sweepOwnedFaces.contains(fc.shapeIndex);
+        }), faceCurvatures.end());
+        for (auto it = plannedEdgeSegments.cbegin(); it != plannedEdgeSegments.cend(); ++it) {
+            const int edgeId = it.key();
+            if (!fixedEdges.contains(edgeId) && !targets.contains(qMakePair(1, edgeId))) {
+                fixedEdges.insert(edgeId, it.value());
+                targets.insert(qMakePair(1, edgeId), 1.0);
+            }
+        }
+        if (!workflowNative.preferHex) {
+            scopes.erase(std::remove_if(scopes.begin(),scopes.end(),[&](const CaeSMESHScopedNetgenControl& scope){
+                return sweepVolumes.contains(scope.solidShapeIndex);
+            }),scopes.end());
+        }
         if(overriddenSolidSettings>0&&request.progress)
-            request.progress(QStringLiteral("体网格设置中有 %1 个区域使用扫掠；这些区域保留扫掠层数和起始面尺寸，其余区域应用体网格参数。")
+            request.progress(QStringLiteral("体网格设置中有 %1 个区域使用扫掠；这些区域保留扫掠层数与起始面尺寸，同时继承各自体网格设置的细化程度、最小尺寸与曲率开关。")
                 .arg(overriddenSolidSettings));
         if(!request.workflow.computeSubmeshUuid.isEmpty()) {
             if(!sweeps.empty()||request.dimension!=3||request.elementOrder!=1||request.elemType!=3||scopeDimensions.value(request.workflow.computeSubmeshUuid)!=3) {
@@ -1589,15 +2649,21 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
         for (auto it = targets.cbegin(); it != targets.cend(); ++it) {
             const int dimension = it.key().first, id = it.key().second;
             if (dimension == 1) {
-                TopTools_IndexedMapOfShape edges; TopExp::MapShapes(info.meshShape, TopAbs_EDGE, edges);
-                GProp_GProps props; BRepGProp::LinearProperties(edges(id), props);
                 CaeSMESHEdgeSegmentsControl control{}; control.shapeIndex = id;
-                const double divisions = std::ceil(std::abs(props.Mass()) / it.value());
-                if (!std::isfinite(divisions) || divisions > std::numeric_limits<int>::max()) {
-                    setError(errMsg, QStringLiteral("边局部尺寸过小，分段数超出支持范围。")); return false;
+                if (fixedEdges.contains(id)) {
+                    control.divisions = fixedEdges[id].first;
+                    control.bias = fixedEdges[id].second;
+                } else {
+                    TopTools_IndexedMapOfShape edges; TopExp::MapShapes(info.meshShape, TopAbs_EDGE, edges);
+                    GProp_GProps props; BRepGProp::LinearProperties(edges(id), props);
+                    const double divisions = std::ceil(std::abs(props.Mass()) / it.value());
+                    if (!std::isfinite(divisions) || divisions > std::numeric_limits<int>::max()) {
+                        setError(errMsg, QStringLiteral("边局部尺寸过小，分段数超出支持范围。")); return false;
+                    }
+                    control.divisions = std::max(1, int(divisions));
+                    control.bias = 1.;
                 }
-                control.divisions = fixedEdges.contains(id)?fixedEdges[id].first:std::max(1, int(divisions));
-                control.bias = fixedEdges.contains(id)?fixedEdges[id].second:1.; segments.push_back(control);
+                segments.push_back(control);
             } else {
                 CaeSMESHLocalSizeControl control{}; control.dimension = dimension;
                 TopTools_IndexedMapOfShape shapes;
@@ -1607,21 +2673,52 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
         }
         params.localSizes = sizes.data(); params.localSizeCount = int(sizes.size());
         params.edgeSegments = segments.data(); params.edgeSegmentCount = int(segments.size());
+        QString dll = QProcessEnvironment::systemEnvironment().value(QStringLiteral("CAE_SMESH_BRIDGE_DLL"));
+        if (dll.isEmpty()) dll = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("plugins/CAE_SMESHBridge.dll"));
+        QLibrary library(dll); library.setLoadHints(QLibrary::PreventUnloadHint);
+        if (!library.load()) { setError(errMsg, QStringLiteral("网格计算组件加载失败：%1").arg(library.errorString())); return false; }
+        using Abi = std::uint32_t (*)();
+        using Generate = decltype(&cae_smesh_generate_workflow);
+        const auto abi = reinterpret_cast<Abi>(library.resolve("cae_smesh_abi_version"));
+        const auto generate = reinterpret_cast<Generate>(library.resolve("cae_smesh_generate_workflow"));
+        if (!abi || abi() != 16 || !generate) { setError(errMsg, QStringLiteral("网格计算组件版本不匹配，请重新编译。")); return false; }
         char error[8192]{}; CaeSMESHNetgenResult nativeResult{};
         const auto progress = [](void* context, const char* message) {
             const auto* req = static_cast<const SmeshMeshingRequest*>(context);
             if (req->progress) req->progress(QString::fromUtf8(message));
         };
         int nativeStatus = 0;
+        QElapsedTimer tNative;
+        tNative.start();
         {
             NativeCancellationBinding cancellation(library, request.cancelled);
             if (cancelled()) return false;
             nativeStatus = generate(&workflowNative, &nativeResult, error, sizeof(error), progress,
                                     const_cast<SmeshMeshingRequest*>(&request));
         }
+        if (request.progress)
+            request.progress(QStringLiteral("[网格耗时][SMESH桥接计算] %1 ms（status=%2）")
+                .arg(tNative.elapsed()).arg(nativeStatus));
         if (cancelled()) return false;
         if (nativeStatus != 0) {
+            if (allowRetry) *retryWithTet = true;
             const QString detail = QString::fromUtf8(error);
+            if (failedSolidsOut) {
+                const QRegularExpression reOrig(QStringLiteral("original solid[= ](\\d+)"));
+                auto itOrig = reOrig.globalMatch(detail);
+                while (itOrig.hasNext()) {
+                    const int sid = itOrig.next().captured(1).toInt();
+                    if (sid > 0) failedSolidsOut->insert(sid);
+                }
+                if (failedSolidsOut->isEmpty()) {
+                    const QRegularExpression reVol(QStringLiteral("\\bV(\\d+)\\b"));
+                    auto itVol = reVol.globalMatch(detail);
+                    while (itVol.hasNext()) {
+                        const int vid = itVol.next().captured(1).toInt();
+                        if (vid > 0) failedSolidsOut->insert(vid);
+                    }
+                }
+            }
             if (detail.contains(QStringLiteral("incompatible directions across their shared face"),
                                 Qt::CaseInsensitive))
             {
@@ -1649,24 +2746,111 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
         if (!grid->GetNumberOfPoints() || !grid->GetNumberOfCells()) {
             setError(errMsg, QStringLiteral("没有生成有效网格单元。")); return false;
         }
+        if (request.automaticSweep) {
+            auto* facets = grid->GetFieldData()->GetArray("SmeshBoundaryFacets");
+            if (!facets || !facets->GetNumberOfTuples()) {
+                setError(errMsg, QStringLiteral("自动网格缺少可追溯的几何边界。"));
+                return false;
+            }
+        }
         auto* source = grid->GetCellData()->GetArray("matype");
         if (!source || source->GetNumberOfTuples() != grid->GetNumberOfCells()) {
             setError(errMsg, QStringLiteral("生成的网格缺少几何区域编号。")); return false;
         }
+        const bool needSweepQualityAudit = request.automaticSweep && !sweeps.empty();
         QVector<int> regions; QSet<int> materials;
+        double minimumJacobian = 1.0;
+        QHash<int, double> automaticVolumes;
+        QSet<int> badQualitySolids;
+        QString firstBadCellError;
         for (vtkIdType cell = 0; cell < grid->GetNumberOfCells(); ++cell) {
             int region = int(source->GetTuple1(cell));
+            if (needSweepQualityAudit) {
+                if ((cell % 4096 == 0) && cancelled()) return false;
+                auto* element = grid->GetCell(cell);
+                using Quality = vtkMeshQuality;
+                double jacobian = 0.0, volume = 0.0;
+                switch (element->GetCellType()) {
+                case VTK_TETRA:
+                    jacobian = Quality::TetScaledJacobian(element);
+                    volume = Quality::TetVolume(element);
+                    break;
+                case VTK_HEXAHEDRON:
+                    jacobian = Quality::HexScaledJacobian(element);
+                    volume = Quality::HexVolume(element);
+                    break;
+                case VTK_WEDGE:
+                    jacobian = Quality::WedgeScaledJacobian(element);
+                    volume = Quality::WedgeVolume(element);
+                    break;
+                case VTK_PYRAMID:
+                    jacobian = Quality::PyramidScaledJacobian(element);
+                    volume = Quality::PyramidVolume(element);
+                    break;
+                }
+                if (!std::isfinite(jacobian) || jacobian <= 0.0 || !std::isfinite(volume) || volume <= 0.0) {
+                    if (region > 0) badQualitySolids.insert(region);
+                    if (firstBadCellError.isEmpty()) {
+                        firstBadCellError = QStringLiteral("单元 %1（VTK 类型 %2）未通过自动网格质量检查。缩放雅可比 %3，体积 %4。")
+                            .arg(cell + 1).arg(element->GetCellType()).arg(jacobian, 0, 'g', 6).arg(volume, 0, 'g', 6);
+                    }
+                    continue;
+                }
+                minimumJacobian = std::min(minimumJacobian, jacobian);
+                automaticVolumes[region] += volume;
+            }
             if(request.dimension==3&&!info.solidDomains.isEmpty())region=info.solidDomains.value(region-1,0);
             if (request.dimension == 2 && !info.faceDomains.isEmpty()) region = info.faceDomains.value(region-1, 0);
             if (region <= 0) { setError(errMsg, QStringLiteral("生成的单元缺少有效的几何区域。")); return false; }
             regions.push_back(region); materials.insert(info.domainData.materialGroups.value(region, region));
         }
+        if (!firstBadCellError.isEmpty()) {
+            if (allowRetry) *retryWithTet = true;
+            if (failedSolidsOut) *failedSolidsOut = badQualitySolids;
+            setError(errMsg, firstBadCellError);
+            return false;
+        }
+        if (needSweepQualityAudit) {
+            TopTools_IndexedMapOfShape solids;
+            TopExp::MapShapes(info.meshShape, TopAbs_SOLID, solids);
+            QSet<int> badVolumeSolids;
+            QString firstBadVolumeError;
+            for (int id = 1; id <= solids.Extent(); ++id) {
+                GProp_GProps properties;
+                BRepGProp::VolumeProperties(solids(id), properties);
+                const double volume = std::abs(properties.Mass());
+                // Match the existing native mixed-mesh volume audit limit.
+                if (!(volume > 0.0) || std::abs(automaticVolumes.value(id) - volume) > 0.10 * volume) {
+                    badVolumeSolids.insert(id);
+                    if (firstBadVolumeError.isEmpty()) {
+                        const int region = info.solidDomains.value(id - 1, id);
+                        firstBadVolumeError = QStringLiteral("几何体 %1 的网格体积与几何体积偏差过大或缺少单元。")
+                            .arg(uiSolidIds.value(region, region));
+                    }
+                }
+            }
+            if (!firstBadVolumeError.isEmpty()) {
+                if (allowRetry) *retryWithTet = true;
+                if (failedSolidsOut) *failedSolidsOut = badVolumeSolids;
+                setError(errMsg, firstBadVolumeError);
+                return false;
+            }
+        }
         if (materials.size() > kMaxSolverMatype-kDefaultCalculationMatype+1) {
-            setError(errMsg, QStringLiteral("独立材料分组过多，材料编号将超过 300。")); return false;
+            if (request.progress) {
+                request.progress(QStringLiteral("独立区域数量（%1）超过求解器材料编号上限 %2，已自动复用材料编号，原始实体编号仍保留在 src_part 中。")
+                    .arg(materials.size()).arg(kMaxSolverMatype - kDefaultCalculationMatype + 1));
+            }
         }
         grid->GetCellData()->RemoveArray("matype"); addDefaultArrays(grid, regions, info.domainData);
         SmeshMeshingResult output;
+        output.automaticPlan = std::move(automaticPlan);
+        output.minScaledJacobian = minimumJacobian;
         output.grid = grid; output.pointCount = int(grid->GetNumberOfPoints());
+        output.hexahedra = nativeResult.hexahedra;
+        output.tetrahedra = nativeResult.tetrahedra;
+        output.prisms = nativeResult.prisms;
+        output.pyramids = nativeResult.pyramids;
         output.surfaceElementCount = request.dimension == 2 ? int(grid->GetNumberOfCells()) : 0;
         if (request.dimension == 3) {
             output.volumeElementCount = int(grid->GetNumberOfCells());
@@ -1688,7 +2872,7 @@ bool SmeshMeshGenerator::generate(const SmeshMeshingRequest& originalRequest, Sm
         if (cancelled()) return false;
         if (request.exportVtk && !request.vtkPath.isEmpty() && !writeVtk(output.grid, request.vtkPath, errMsg)) return false;
         if (cancelled()) return false;
-        if (request.exportNas && !request.nasPath.isEmpty() && !writeNastran(output.grid, request.nasPath, errMsg)) return false;
+        if (request.exportNas && !request.nasPath.isEmpty() && !writeNastran(output.grid, request.nasPath, errMsg, request.cancelled)) return false;
         if (cancelled()) return false;
         if (result) *result = output;
         return true;

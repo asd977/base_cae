@@ -3,6 +3,16 @@
 #include <QVector>
 #include <QVector3D>
 
+// Shared values for persisted UI choices and the automatic planner.
+namespace SmeshMeshOptions {
+    enum AlgorithmMode { Inherit = 0, ForceTet = 1, MappedHex = 2, AutoSweep = 3, RadialSweep = 4 };
+    enum DecomposeStrategy {
+        Stepped = 1 << 0, Revolved = 1 << 1, CurvedPath = 1 << 2,
+        MultiHole = 1 << 3, CrossSection = 1 << 4, OGrid = 1 << 5,
+        All = Stepped | Revolved | CurvedPath | MultiHole | CrossSection | OGrid
+    };
+}
+
 // Explicit topology indices; OCC history carries them through mesh preparation.
 struct SmeshEntityReference {
     int dimension = 3;
@@ -27,6 +37,10 @@ struct SmeshSubmeshSettings {
     int edgeSegments = 0;
     double edgeBias = 1.0;
     int curvatureSegments = 0;
+    // 0 = 跟随整体（仅控制尺寸，不改变自动MappedHex/Sweep算法）
+    // 1 = 强制四面体（禁用所选体/面的自动六面体/扫掠）
+    int algorithmMode = SmeshMeshOptions::Inherit;
+    bool allowAutoDecompose = true;
 };
 
 struct SmeshSweepSettings {
@@ -63,11 +77,22 @@ struct SmeshPartitionSettings {
     }
 };
 
+// Regional algorithm override configured under 扫掠/六面体设置.
+struct SmeshRegionalMethodSettings {
+    QString name;
+    int volumeUiId = 0;
+    SmeshEntityReference volume;
+    int algorithmMode = SmeshMeshOptions::MappedHex; // MappedHex / AutoSweep / RadialSweep
+    bool allowAutoDecompose = true;
+    double maxSize = -1.0; // <= 0 inherits global or volume sizing
+};
+
 struct SmeshWorkflowSettings {
     QString meshUuid;
     QVector<SmeshSubmeshSettings> submeshes;
     QVector<SmeshSweepSettings> sweeps;
     QVector<SmeshPartitionSettings> partitions;
+    QVector<SmeshRegionalMethodSettings> regionalMethods;
     bool preferHex = true;
     QString computeSubmeshUuid; // empty = rebuild the whole parent Mesh
 };

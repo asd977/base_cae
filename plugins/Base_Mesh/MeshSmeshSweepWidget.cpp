@@ -43,10 +43,12 @@
 #include <QScopedValueRollback>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTemporaryDir>
 #include <QVBoxLayout>
+#include <QScrollArea>
 
 #include <cmath>
 #include <memory>
@@ -93,28 +95,165 @@ MeshSmeshSweepWidget::MeshSmeshSweepWidget(QWidget* parent)
     root->setSpacing(5);
     root->addWidget(m_selectionPresentation.createViewSelector(this));
 
-    m_ownerLabel = new QLabel(tr("扫掠只作用于加入列表的区域；其他区域按各自的网格任务计算。扫掠区域的横向密度由“起始面尺寸”控制，纵向密度由“扫掠层数”控制。"), this);
+    m_tabs = new QTabWidget(this);
+    m_tabs->setObjectName(QStringLiteral("sweepModeTabs"));
+    root->addWidget(m_tabs, 1);
+
+    // Tab 0: 自动算法指定（结构化映射 / 自动扫掠 / 径向层扫掠）
+    auto* autoPage = new QWidget(m_tabs);
+    auto* autoLayout = new QVBoxLayout(autoPage);
+    autoLayout->setContentsMargins(6, 8, 6, 6);
+    autoLayout->setSpacing(6);
+
+    auto* regGroup = new QGroupBox(tr("区域算法指定（整体自动模式生效）"), autoPage);
+    auto* regForm = new QFormLayout(regGroup);
+    regForm->setContentsMargins(8, 8, 8, 8);
+    regForm->setHorizontalSpacing(8);
+    regForm->setVerticalSpacing(5);
+    regForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    m_regVolumeCombo = new QComboBox(regGroup);
+    m_regVolumeCombo->setObjectName(QStringLiteral("regionalMethodVolume"));
+    auto* regVolWidget = new QWidget(regGroup);
+    auto* regVolRow = new QHBoxLayout(regVolWidget);
+    regVolRow->setContentsMargins(0, 0, 0, 0);
+    regVolRow->setSpacing(5);
+    auto* regPickBtn = new QPushButton(tr("拾取"), regVolWidget);
+    regVolRow->addWidget(m_regVolumeCombo, 1);
+    regVolRow->addWidget(regPickBtn);
+    regForm->addRow(tr("几何体"), regVolWidget);
+
+    m_regAlgoCombo = new QComboBox(regGroup);
+    m_regAlgoCombo->setObjectName(QStringLiteral("regionalMethodAlgorithm"));
+    m_regAlgoCombo->addItem(tr("结构化映射（Hexa_3D）"), SmeshMeshOptions::MappedHex);
+    m_regAlgoCombo->addItem(tr("自动扫掠（Prism_3D）"), SmeshMeshOptions::AutoSweep);
+    m_regAlgoCombo->addItem(tr("径向层扫掠（RadialPrism_3D）"), SmeshMeshOptions::RadialSweep);
+    regForm->addRow(tr("目标算法"), m_regAlgoCombo);
+
+    m_regAllowDecompose = new QCheckBox(tr("允许自动辅助分块"), regGroup);
+    m_regAllowDecompose->setObjectName(QStringLiteral("regionalMethodAllowDecompose"));
+    m_regAllowDecompose->setChecked(true);
+    m_regAllowDecompose->setToolTip(tr("勾选时将按辅助分块策略自动切块后再应用目标算法（不修改原始几何）。"));
+    regForm->addRow(QString(), m_regAllowDecompose);
+
+    m_regMaxSize = new CompactDoubleSpinBox(regGroup);
+    m_regMaxSize->setObjectName(QStringLiteral("regionalMethodMaxSize"));
+    m_regMaxSize->setDecimals(8);
+    m_regMaxSize->setRange(0.0, 1.0e12);
+    m_regMaxSize->setSpecialValueText(tr("跟随整体/体设置"));
+    m_regMaxSize->setValue(0.0);
+    regForm->addRow(tr("局部最大尺寸"), m_regMaxSize);
+    autoLayout->addWidget(regGroup);
+
+    auto* regBtnRow = new QHBoxLayout();
+    regBtnRow->setSpacing(4);
+    auto* regUpsertBtn = new QPushButton(tr("添加/更新"), autoPage);
+    auto* regBatchBtn = new QPushButton(tr("批量添加"), autoPage);
+    auto* regPartBtn = new QPushButton(tr("辅助分块…"), autoPage);
+    regBtnRow->addWidget(regUpsertBtn, 1);
+    regBtnRow->addWidget(regBatchBtn, 1);
+    regBtnRow->addWidget(regPartBtn, 1);
+    autoLayout->addLayout(regBtnRow);
+
+    auto* regListGroup = new QGroupBox(tr("已指定算法区域"), autoPage);
+    auto* regListLayout = new QVBoxLayout(regListGroup);
+    regListLayout->setContentsMargins(5, 5, 5, 5);
+    regListLayout->setSpacing(5);
+    m_regTable = new QTableWidget(regListGroup);
+    m_regTable->setObjectName(QStringLiteral("regionalMethodTasks"));
+    m_regTable->setColumnCount(4);
+    m_regTable->setHorizontalHeaderLabels({tr("区域"), tr("目标算法"), tr("分块"), tr("尺寸")});
+    m_regTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    m_regTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_regTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    m_regTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_regTable->verticalHeader()->hide();
+    m_regTable->setShowGrid(false);
+    m_regTable->setAlternatingRowColors(true);
+    m_regTable->setMinimumHeight(140);
+    m_regTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_regTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_regTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    regListLayout->addWidget(m_regTable, 1);
+
+    auto* regEditRow = new QHBoxLayout();
+    regEditRow->setSpacing(5);
+    auto* regRemoveBtn = new QPushButton(tr("移除选中"), regListGroup);
+    auto* regClearBtn = new QPushButton(tr("清空列表"), regListGroup);
+    regEditRow->addStretch(1);
+    regEditRow->addWidget(regRemoveBtn);
+    regEditRow->addWidget(regClearBtn);
+    regListLayout->addLayout(regEditRow);
+    autoLayout->addWidget(regListGroup, 1);
+
+    auto* regFooterRow = new QHBoxLayout();
+    regFooterRow->setSpacing(6);
+    auto* regPreviewBtn = new QPushButton(tr("预览方案"), autoPage);
+    auto* regGenerateBtn = new QPushButton(tr("生成网格"), autoPage);
+    regPreviewBtn->setMinimumHeight(30);
+    regGenerateBtn->setMinimumHeight(30);
+    regFooterRow->addWidget(regPreviewBtn, 1);
+    regFooterRow->addWidget(regGenerateBtn, 1);
+    autoLayout->addLayout(regFooterRow);
+    auto* planHost = new QWidget(autoPage);
+    planHost->setObjectName(QStringLiteral("meshAutomaticPlanHost"));
+    auto* planLayout = new QVBoxLayout(planHost);
+    planLayout->setContentsMargins(0, 0, 0, 0);
+    autoLayout->addWidget(planHost);
+    auto* autoScroll = new QScrollArea(m_tabs);
+    autoScroll->setWidgetResizable(true);
+    autoScroll->setFrameShape(QFrame::NoFrame);
+    autoScroll->setWidget(autoPage);
+    m_tabs->addTab(autoScroll, tr("自动算法指定"));
+
+    connect(regPickBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::beginRegionalVolumePick);
+    connect(m_regAlgoCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        const int mode = m_regAlgoCombo->currentData().toInt();
+        m_regAllowDecompose->setChecked(mode != SmeshMeshOptions::RadialSweep);
+    });
+    connect(m_regVolumeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        const int vid = m_regVolumeCombo->currentData().toInt();
+        if (vid > 0 && m_selectionPresentation.showingGeometry())
+            m_selectionPresentation.setSelectedEntities(3, {vid});
+    });
+    connect(regUpsertBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::upsertRegionalMethod);
+    connect(regBatchBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::batchAddRegionalMethods);
+    connect(regPartBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::partitionRequested);
+    connect(m_regTable, &QTableWidget::cellClicked, this, [this](int r, int) { applyRegionalRuleToEditors(r); });
+    connect(regRemoveBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::removeRegionalMethod);
+    connect(regClearBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::clearRegionalMethods);
+    connect(regPreviewBtn, &QPushButton::clicked, this, [this]() {
+        stopPick();
+        emit previewRequested(&m_selectionPresentation);
+    });
+    connect(regGenerateBtn, &QPushButton::clicked, this, &MeshSmeshSweepWidget::generateMesh);
+
+    // Tab 1: 手动定向扫掠
+    auto* manualPage = new QWidget(m_tabs);
+    auto* manualLayout = new QVBoxLayout(manualPage);
+    manualLayout->setContentsMargins(6, 8, 6, 6);
+    manualLayout->setSpacing(5);
+
+    m_ownerLabel = new QLabel(tr("手动扫掠只作用于加入列表的区域；其他区域按各自的网格任务计算。"), manualPage);
     m_ownerLabel->setWordWrap(true);
     m_ownerLabel->setStyleSheet(QStringLiteral("color: palette(mid);"));
-    m_ownerLabel->hide(); // The current workflow hint below already explains this scope.
+    m_ownerLabel->hide();
 
-    m_hint = new QLabel(this);
+    m_hint = new QLabel(manualPage);
     MeshSettingsUi::hideExplanation(m_ownerLabel);
     m_hint->setWordWrap(true);
     m_hint->setMaximumHeight(36);
     m_hint->setMinimumWidth(0);
     m_hint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    // The old status label could overlap the selector in a compact panel.
-    // Detailed progress/errors are already available in the log panel.
     m_hint->hide();
 
-    auto* sharedGroup = new QGroupBox(tr("扫掠参数"), this);
+    auto* sharedGroup = new QGroupBox(tr("扫掠参数"), manualPage);
     auto* sharedForm = new QFormLayout(sharedGroup);
     sharedForm->setContentsMargins(8, 8, 8, 8);
     sharedForm->setHorizontalSpacing(8);
     sharedForm->setVerticalSpacing(4);
     sharedForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    auto* sweepGroup = new QGroupBox(tr("区域与方向"), this);
+    auto* sweepGroup = new QGroupBox(tr("区域与方向"), manualPage);
     auto* form = new QFormLayout(sweepGroup);
     form->setContentsMargins(8, 8, 8, 8);
     form->setHorizontalSpacing(8);
@@ -169,29 +308,28 @@ MeshSmeshSweepWidget::MeshSmeshSweepWidget(QWidget* parent)
     sharedForm->addRow(tr("扫掠层数"), m_layers);
     sharedForm->addRow(tr("起始面尺寸"), m_sourceSize);
     sharedForm->addRow(tr("起始面单元"), m_quadSource);
-    root->addWidget(sharedGroup);
-    root->addWidget(sweepGroup);
+    manualLayout->addWidget(sharedGroup);
+    manualLayout->addWidget(sweepGroup);
 
     auto* actionRow = new QHBoxLayout();
     actionRow->setSpacing(4);
-    auto* autoBtn = new QPushButton(tr("识别方向"), this);
-    m_batchAddCad = new QPushButton(tr("批量添加"), this);
-    m_syncRegions = new QPushButton(tr("添加全部分块"), this);
-    m_partitionButton = new QPushButton(tr("分块设置"), this);
+    auto* autoBtn = new QPushButton(tr("识别方向"), manualPage);
+    m_batchAddCad = new QPushButton(tr("批量添加"), manualPage);
+    m_syncRegions = new QPushButton(tr("添加全部分块"), manualPage);
+    m_partitionButton = new QPushButton(tr("辅助分块…"), manualPage);
     actionRow->addWidget(autoBtn, 1);
-    // The two batch-add actions are mutually exclusive.
     actionRow->addWidget(m_batchAddCad, 1);
     actionRow->addWidget(m_syncRegions, 1);
     actionRow->addWidget(m_partitionButton, 1);
-    root->addLayout(actionRow);
+    manualLayout->addLayout(actionRow);
 
-    auto* taskGroup = new QGroupBox(tr("扫掠任务"), this);
+    auto* taskGroup = new QGroupBox(tr("扫掠任务"), manualPage);
     m_taskGroup = taskGroup;
     auto* taskLayout = new QVBoxLayout(taskGroup);
     taskLayout->setContentsMargins(5, 5, 5, 5);
     taskLayout->setSpacing(5);
 
-    m_table = new QTableWidget(this);
+    m_table = new QTableWidget(taskGroup);
     m_table->setObjectName("sweepTasks");
     m_table->setColumnCount(2);
     m_table->setHorizontalHeaderLabels({tr("区域"), tr("扫掠方向")});
@@ -209,18 +347,28 @@ MeshSmeshSweepWidget::MeshSmeshSweepWidget(QWidget* parent)
 
     auto* taskRow = new QHBoxLayout();
     taskRow->setSpacing(5);
-    auto* removeBtn = new QPushButton(tr("移除选中"), this);
-    auto* clearBtn = new QPushButton(tr("清空列表"), this);
+    auto* removeBtn = new QPushButton(tr("移除选中"), taskGroup);
+    auto* clearBtn = new QPushButton(tr("清空列表"), taskGroup);
     taskRow->addStretch(1);
     taskRow->addWidget(removeBtn);
     taskRow->addWidget(clearBtn);
     taskLayout->addLayout(taskRow);
-    root->addWidget(taskGroup, 1);
+    manualLayout->addWidget(taskGroup, 1);
 
-    auto* generateButton = new QPushButton(tr("生成网格"), this);
+    auto* generateButton = new QPushButton(tr("生成网格"), manualPage);
     generateButton->setObjectName("generateSweepMesh");
     generateButton->setMinimumHeight(30);
-    root->addWidget(generateButton);
+    manualLayout->addWidget(generateButton);
+    m_tabs->addTab(manualPage, tr("手动定向扫掠"));
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int idx) {
+        stopPick();
+        if (idx == 0) {
+            QMetaObject::invokeMethod(this, [this] {
+                if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0))
+                    emit autoPreviewRestoreRequested(&m_selectionPresentation);
+            }, Qt::QueuedConnection);
+        }
+    });
     connect(generateButton, &QPushButton::clicked, this, &MeshSmeshSweepWidget::generateMesh);
 
     connect(m_objectMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() { refreshMode(); });
@@ -243,6 +391,8 @@ MeshSmeshSweepWidget::MeshSmeshSweepWidget(QWidget* parent)
             this, [this](bool) { syncSharedParameters(); });
 
     loadState();
+    rebuildRegionalVolumeCombo();
+    refreshRegionalTable();
     refreshMode();
     refreshPickDisplay();
 }
@@ -319,10 +469,19 @@ void MeshSmeshSweepWidget::beforeLoad()
     // Upgrade older saved pending rows using one batched CAD query.
     // No manual re-add is needed after an editor upgrade.
     autoAssignLegacyDirections();
+    rebuildRegionalVolumeCombo();
+    refreshRegionalTable();
     refreshMode();
     QList<int> ids;
     for (const auto& task:m_tasks) if (!task.partitionRegion && !ids.contains(task.objectId)) ids.append(task.objectId);
+    for (const auto& rm : m_regionalMethods) if (!ids.contains(rm.volumeUiId)) ids.append(rm.volumeUiId);
     m_selectionPresentation.setSelectedEntities(3, ids);
+    if (!m_tabs || m_tabs->currentIndex() == 0) {
+        QMetaObject::invokeMethod(this, [this] {
+            if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0))
+                emit autoPreviewRestoreRequested(&m_selectionPresentation);
+        }, Qt::QueuedConnection);
+    }
     MeshSettingsUi::simplify(this);
 }
 
@@ -1032,6 +1191,20 @@ bool MeshSmeshSweepWidget::event(QEvent* ev)
         setProperty("_geometryExternalPickIsPartitionFace", false);
         setProperty("_geometryExternalPickRegionOrdinal", 0);
 
+        if (m_pickMode == PickRegionalVolume)
+        {
+            if (dim == 3 && id > 0)
+            {
+                rebuildRegionalVolumeCombo();
+                const int idx = m_regVolumeCombo ? m_regVolumeCombo->findData(id) : -1;
+                if (idx >= 0) m_regVolumeCombo->setCurrentIndex(idx);
+                if (m_selectionPresentation.showingGeometry())
+                    m_selectionPresentation.setSelectedEntities(3, {id});
+            }
+            stopPick();
+            return true;
+        }
+
         if (m_pickMode == PickObject)
         {
             if ((hasPartition() && isRegion && id > 0) || (!hasPartition() && dim == 3 && id > 0))
@@ -1721,7 +1894,12 @@ void MeshSmeshSweepWidget::generate(bool, const QVector<SweepTask>&)
     refreshTable();
     if (m_tasks.isEmpty())
     {
-        emit logMessage(tr("[网格] 请先选择扫掠区域。"));
+        if (!m_regionalMethods.isEmpty())
+        {
+            emit computeRequested();
+            return;
+        }
+        emit logMessage(tr("[网格] 请先选择扫掠/六面体区域或指定区域算法。"));
         return;
     }
     int ready = 0;
@@ -1806,9 +1984,208 @@ QVector<SmeshSweepSettings> MeshSmeshSweepWidget::tasks() const
         s.sourceSize=m_sourceSize->value();s.quadrangleSource=m_quadSource->isChecked();out.push_back(s);
     } return out;
 }
+QVector<MeshSmeshWorkflowState::RegionalMethodRule> MeshSmeshSweepWidget::regionalMethods() const
+{
+    return m_regionalMethods;
+}
+
+void MeshSmeshSweepWidget::addOrSelectRegionalMethod(int volumeUiId, int algorithmMode)
+{
+    if (m_tabs) m_tabs->setCurrentIndex(0);
+    rebuildRegionalVolumeCombo();
+    if (volumeUiId <= 0) return;
+    int existingRow = -1;
+    for (int i = 0; i < m_regionalMethods.size(); ++i) {
+        if (m_regionalMethods[i].volumeUiId == volumeUiId) {
+            existingRow = i;
+            break;
+        }
+    }
+    if (existingRow < 0) {
+        RegionalMethodRule rule;
+        rule.volumeUiId = volumeUiId;
+        rule.algorithmMode = algorithmMode;
+        rule.allowAutoDecompose = (algorithmMode != SmeshMeshOptions::RadialSweep);
+        rule.maxSize = 0.0;
+        m_regionalMethods.push_back(rule);
+        refreshRegionalTable();
+        existingRow = m_regionalMethods.size() - 1;
+        emit configurationChanged();
+    }
+    if (m_regTable && existingRow >= 0) {
+        m_regTable->selectRow(existingRow);
+        applyRegionalRuleToEditors(existingRow);
+    }
+}
+
+void MeshSmeshSweepWidget::rebuildRegionalVolumeCombo()
+{
+    if (!m_regVolumeCombo) return;
+    const int prev = m_regVolumeCombo->currentData().toInt();
+    const QSignalBlocker blocker(m_regVolumeCombo);
+    m_regVolumeCombo->clear();
+    if (auto* svc = ServiceRegistry::instance().getService<PreProcessingService>()) {
+        for (const QString& text : svc->listEntityIds(3)) {
+            bool ok = false;
+            const int id = text.toInt(&ok);
+            if (ok && id > 0)
+                m_regVolumeCombo->addItem(tr("几何体 %1").arg(id), id);
+        }
+    }
+    if (prev > 0) {
+        const int idx = m_regVolumeCombo->findData(prev);
+        if (idx >= 0) m_regVolumeCombo->setCurrentIndex(idx);
+    }
+}
+
+void MeshSmeshSweepWidget::refreshRegionalTable()
+{
+    if (!m_regTable) return;
+    m_regTable->setRowCount(m_regionalMethods.size());
+    for (int i = 0; i < m_regionalMethods.size(); ++i) {
+        const auto& r = m_regionalMethods[i];
+        QString algoText = tr("结构化映射");
+        if (r.algorithmMode == SmeshMeshOptions::AutoSweep) algoText = tr("自动扫掠");
+        else if (r.algorithmMode == SmeshMeshOptions::RadialSweep) algoText = tr("径向扫掠");
+        m_regTable->setItem(i, 0, new QTableWidgetItem(tr("几何体 %1").arg(r.volumeUiId)));
+        m_regTable->setItem(i, 1, new QTableWidgetItem(algoText));
+        m_regTable->setItem(i, 2, new QTableWidgetItem(r.allowAutoDecompose ? tr("允许") : tr("关闭")));
+        m_regTable->setItem(i, 3, new QTableWidgetItem(
+            r.maxSize > 0.0 ? QString::number(r.maxSize, 'g', 6) : tr("继承")));
+    }
+}
+
+void MeshSmeshSweepWidget::applyRegionalRuleToEditors(int row)
+{
+    if (row < 0 || row >= m_regionalMethods.size()) return;
+    const auto& r = m_regionalMethods[row];
+    if (m_regVolumeCombo) {
+        const int idx = m_regVolumeCombo->findData(r.volumeUiId);
+        if (idx >= 0) m_regVolumeCombo->setCurrentIndex(idx);
+    }
+    if (m_regAlgoCombo) {
+        const QSignalBlocker blocker(m_regAlgoCombo);
+        const int idx = m_regAlgoCombo->findData(r.algorithmMode);
+        if (idx >= 0) m_regAlgoCombo->setCurrentIndex(idx);
+    }
+    if (m_regAllowDecompose) m_regAllowDecompose->setChecked(r.allowAutoDecompose);
+    if (m_regMaxSize) m_regMaxSize->setValue(r.maxSize > 0.0 ? r.maxSize : 0.0);
+    if (m_selectionPresentation.showingGeometry())
+        m_selectionPresentation.setSelectedEntities(3, {r.volumeUiId});
+}
+
+void MeshSmeshSweepWidget::upsertRegionalMethod()
+{
+    if (!m_regVolumeCombo) return;
+    const int vid = m_regVolumeCombo->currentData().toInt();
+    if (vid <= 0) {
+        QMessageBox::information(this, tr("扫掠/六面体设置"), tr("请先选择或拾取几何体。"));
+        return;
+    }
+    RegionalMethodRule rule;
+    rule.volumeUiId = vid;
+    rule.algorithmMode = m_regAlgoCombo ? m_regAlgoCombo->currentData().toInt() : SmeshMeshOptions::MappedHex;
+    rule.allowAutoDecompose = m_regAllowDecompose ? m_regAllowDecompose->isChecked() : true;
+    rule.maxSize = (m_regMaxSize && m_regMaxSize->value() > 0.0) ? m_regMaxSize->value() : 0.0;
+
+    int row = -1;
+    for (int i = 0; i < m_regionalMethods.size(); ++i) {
+        if (m_regionalMethods[i].volumeUiId == vid) {
+            m_regionalMethods[i] = rule;
+            row = i;
+            break;
+        }
+    }
+    if (row < 0) {
+        m_regionalMethods.push_back(rule);
+        row = m_regionalMethods.size() - 1;
+    }
+    refreshRegionalTable();
+    if (m_regTable) m_regTable->selectRow(row);
+    emit configurationChanged();
+}
+
+void MeshSmeshSweepWidget::batchAddRegionalMethods()
+{
+    auto* svc = ServiceRegistry::instance().getService<PreProcessingService>();
+    if (!svc) return;
+    QList<int> allIds;
+    for (const QString& text : svc->listEntityIds(3)) {
+        bool ok = false;
+        const int id = text.toInt(&ok);
+        if (ok && id > 0) allIds.push_back(id);
+    }
+    if (allIds.isEmpty()) return;
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("批量添加目标算法区域"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* list = new QListWidget(&dialog);
+    for (int id : allIds) {
+        auto* item = new QListWidgetItem(tr("几何体 %1").arg(id), list);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
+        const bool exists = std::any_of(m_regionalMethods.cbegin(), m_regionalMethods.cend(),
+                                        [id](const auto& r) { return r.volumeUiId == id; });
+        item->setCheckState(exists ? Qt::Checked : Qt::Unchecked);
+        item->setData(Qt::UserRole, id);
+    }
+    layout->addWidget(list, 1);
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(btns, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(btns);
+    if (dialog.exec() != QDialog::Accepted) return;
+
+    const int mode = m_regAlgoCombo ? m_regAlgoCombo->currentData().toInt() : SmeshMeshOptions::MappedHex;
+    const bool allowDecomp = m_regAllowDecompose ? m_regAllowDecompose->isChecked() : true;
+    const double maxSize = (m_regMaxSize && m_regMaxSize->value() > 0.0) ? m_regMaxSize->value() : 0.0;
+    for (int i = 0; i < list->count(); ++i) {
+        const auto* item = list->item(i);
+        if (item->checkState() != Qt::Checked) continue;
+        const int vid = item->data(Qt::UserRole).toInt();
+        bool found = false;
+        for (auto& existing : m_regionalMethods) {
+            if (existing.volumeUiId == vid) { found = true; break; }
+        }
+        if (!found)
+            m_regionalMethods.push_back({vid, mode, allowDecomp, maxSize});
+    }
+    refreshRegionalTable();
+    emit configurationChanged();
+}
+
+void MeshSmeshSweepWidget::removeRegionalMethod()
+{
+    if (!m_regTable) return;
+    const int row = m_regTable->currentRow();
+    if (row < 0 || row >= m_regionalMethods.size()) return;
+    m_regionalMethods.removeAt(row);
+    refreshRegionalTable();
+    emit configurationChanged();
+}
+
+void MeshSmeshSweepWidget::clearRegionalMethods()
+{
+    m_regionalMethods.clear();
+    refreshRegionalTable();
+    emit configurationChanged();
+}
+
+void MeshSmeshSweepWidget::beginRegionalVolumePick()
+{
+    QObject* bridge = geometryBridge();
+    if (!bridge) return;
+    stopPick();
+    bool ok = false;
+    QMetaObject::invokeMethod(bridge, "beginExternalEntityPick", Qt::DirectConnection,
+                              Q_RETURN_ARG(bool, ok), Q_ARG(QObject*, this), Q_ARG(int, 3));
+    if (ok) m_pickMode = PickRegionalVolume;
+}
+
 QJsonObject MeshSmeshSweepWidget::saveJson()
 {
     auto out=QJsonObject{{"name",m_displayName},{"tasks",sweepTasksToJson(m_tasks)},
+        {"regional_methods",regionalMethodsToJson(m_regionalMethods)},
+        {"active_tab",m_tabs?m_tabs->currentIndex():0},
         {"prefer_hex",true},{"layers",m_layers->value()},
         {"source_size",m_sourceSize->value()},{"quadrangle_source",m_quadSource->isChecked()}};
     // Preserve the legacy one-task fields for older project readers.
@@ -1822,11 +2199,12 @@ void MeshSmeshSweepWidget::loadJson(const QJsonObject& obj)
 {
     {
         const QScopedValueRollback<bool> restoring(m_restoringTask, true);
-        m_displayName = obj.value("name").toString(tr("扫掠网格"));
+        m_displayName = obj.value("name").toString(tr("扫掠/六面体设置"));
         m_groupAxis = -1;
         m_directionCandidates.clear();
         m_checkedDirectionKeys.clear();
         m_tasks = sweepTasksFromJson(obj.value("tasks").toArray());
+        m_regionalMethods = regionalMethodsFromJson(obj.value("regional_methods").toArray());
         const SweepTask fallback = m_tasks.isEmpty() ? SweepTask() : m_tasks.front();
         m_layers->setValue(obj.value("layers").toInt(qMax(1, fallback.layers)));
         m_sourceSize->setValue(obj.value("source_size").toDouble(fallback.sourceSize > 0.0 ? fallback.sourceSize : 5.0));
@@ -1845,6 +2223,11 @@ void MeshSmeshSweepWidget::loadJson(const QJsonObject& obj)
         normalizeSharedParameters(); // Upgrade old per-region values to node-level values.
         if (!m_planUuid.isEmpty()) replaceSweepTasksForPlan(m_planUuid, m_tasks);
         refreshTable();
+        refreshRegionalTable();
+        if (m_tabs) {
+            const int defaultTab = (!m_tasks.isEmpty() && m_regionalMethods.isEmpty()) ? 1 : 0;
+            m_tabs->setCurrentIndex(obj.value("active_tab").toInt(defaultTab));
+        }
     }
     if (!m_tasks.isEmpty()) applyTaskToEditors(0);
 }

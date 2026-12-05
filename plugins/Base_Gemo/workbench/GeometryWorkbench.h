@@ -29,6 +29,7 @@
 
 class QAction;
 class QWidget;
+class TopoDS_Compound;
 
 class GeometryWorkbench : public QObject, public PreProcessingService
 {
@@ -281,6 +282,7 @@ class GeometryWorkbench : public QObject, public PreProcessingService
     bool writeMultipleShapesStepFile(const QString& filePath);
     bool writeMultipleShapesIgesFile(const QString& filePath);
     bool writeMultipleShapesBrepFile(const QString& filePath);
+    bool ensureMeshingBrep3D(TopoDS_Compound* outCompound = nullptr);
     QString makeUniqueName(const QString& baseName, const QString& typeKey);
 
     QHash<QString, int> m_nameCounters;

@@ -20,6 +20,8 @@ class vtkDataArray;
 class vtkDataSet;
 class PostSurfacePipeline;
 struct PostPreparedSurface;
+class QCheckBox;
+class QDoubleSpinBox;
 class QLabel;
 namespace Ui
 {
@@ -132,6 +134,16 @@ class NephogramSettingWidget : public BasePage
     int m_contourCacheLevels{0};
     double m_contourCacheMin{0.0};
     double m_contourCacheMax{0.0};
+
+    // 变形云图（Warp by Displacement）+ 未变形线框 + 快捷锁色标
+    QCheckBox* m_warpCheck{nullptr};
+    QDoubleSpinBox* m_warpScaleSpin{nullptr};
+    QCheckBox* m_undeformedWireCheck{nullptr};
+    QCheckBox* m_lockColorRangeCheck{nullptr};
+    vtkSmartPointer<vtkActor> m_undeformedActor;
+    vtkSmartPointer<vtkDataSet> buildWarpedDisplayData(vtkDataSet* input) const;
+    void updateUndeformedWireframeOverlay(vtkDataSet* originalSurface);
+    void clearUndeformedWireframeOverlay();
 };
 
 #endif

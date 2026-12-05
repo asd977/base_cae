@@ -2710,6 +2710,8 @@ void Solver::initAction()
                        {
                            onSlopeStabilityAction();
                        });
+    em.registerHandler(QStringLiteral("solver.process.stop_request"), this,
+                       [this](const QVariantMap&) { stopSolverExecutable(); });
     em.registerHandler(PublicConstants::kActionSpecificationCheckKey,
                        [this](const QVariantMap&)
                        {
@@ -7306,6 +7308,7 @@ void Solver::consumeSolverOutput()
 
 void Solver::handleSolverProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
+    EventManager::instance().sendEvent(QStringLiteral("solver.process.finished"));
     if (!m_solverProcess) return;
     m_solverProcess->disconnect(this);
     for (auto* timer : m_solverProcess->findChildren<QTimer*>()) timer->stop();
@@ -8643,6 +8646,7 @@ void Solver::notifySolverFinished()
 
 void Solver::stopSolverExecutable()
 {
+    EventManager::instance().sendEvent(QStringLiteral("solver.process.finished"));
     if (m_batchActive)
     {
         if (m_root && !m_batchCurrentUuid.isEmpty())
@@ -9174,6 +9178,11 @@ bool Solver::launchSolverExecutable(ProjectNode* analysisNode, const QString& an
             });
 
     m_solverProcess->start();
+    {
+        QVariantMap evData;
+        evData.insert(QStringLiteral("name"), m_activeAnalysisName.isEmpty() ? QStringLiteral("有限元计算") : m_activeAnalysisName);
+        EventManager::instance().sendEvent(QStringLiteral("solver.process.started"), evData);
+    }
     if (!m_solverProcess->waitForStarted(5000))
     {
         qCWarning(caeSolverLog) << analysisType << "计算程序启动失败:" << m_solverProcess->errorString();

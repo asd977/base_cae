@@ -58,7 +58,11 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
 
     bool importGeneratedSmeshMesh(const QString& vtkPath, QString* errMsg = nullptr) override;
     bool importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> grid, const QString& vtkPath,
-                                  QString* errMsg = nullptr);
+                                  QString* errMsg = nullptr,
+                                  const QString& geometryStamp = QString());
+    bool mergeGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> subGrid, const QString& vtkPath,
+                                 const QSet<int>& replacedSolidIds, const QString& geometryStamp,
+                                 QString* errMsg = nullptr);
 
     MshPickMap mshPickMapSolid();
     QString matypePhysicalName(int matype, int dim = 3) const override;
@@ -115,6 +119,8 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     Q_INVOKABLE void addMeshVolumeControl();
     Q_INVOKABLE void addMeshFaceControl();
     Q_INVOKABLE void addMeshEdgeControl();
+    Q_INVOKABLE void autoCreateDomainSubmeshes();
+    Q_INVOKABLE void generateSingleDomainSubmesh(const QString& uuid);
     Q_INVOKABLE void generateSmeshSubmesh(const QString& uuid);
     Q_INVOKABLE void markMeshControlsChangedForPlan(const QString& planUuid);
     Q_INVOKABLE void refreshMeshUiState();
@@ -177,6 +183,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     vtkSmartPointer<vtkUnstructuredGrid> m_importedGrid;
     bool m_hasGrid = false;
     QString m_sourceFileName;
+    QString m_meshGeometryStamp;
 
     VisualWidgetService* m_visualWidgetService = nullptr;
     GridEditingWidget* m_gridEditingWidget = nullptr;

@@ -4,6 +4,8 @@
 
 #include <vtkSmartPointer.h>
 
+#include <QSet>
+#include <QJsonArray>
 #include <QString>
 #include <QVector>
 #include <QVector3D>
@@ -48,9 +50,38 @@ struct SmeshMeshingRequest
     bool conformalizeRegions = true;
     bool allGeometry = true;
     QVector<SmeshEntityReference> geometryScope;
+    bool automaticSweep = false;
+    int autoDecomposeStrategies = SmeshMeshOptions::All;
+    QVector<SmeshEntityReference> autoDecomposeExcluded;
+    bool allowTetFallback = false;
+    bool previewAutomaticPlan = false;
     std::function<void(const QString&)> progress;
     std::shared_ptr<std::atomic_bool> cancelled;
     SmeshWorkflowSettings workflow;
+};
+
+enum class SmeshAutoMethod { MappedHex, Sweep, RadialPrism, Tetrahedron, ManualSweep, ManualTetrahedron, NeedsInput };
+
+struct SmeshAutoRegion
+{
+    int regionId = 0;
+    int solidIndex = 0; // 1-based solid index inside prepared meshShape
+    SmeshAutoMethod method = SmeshAutoMethod::NeedsInput;
+    bool requiredMethod = false;
+    qint64 estimatedCells = 0;
+    bool highDensityRisk = false;
+    QString reason;
+};
+
+struct SmeshAutoPlan
+{
+    QVector<SmeshAutoRegion> regions;
+    int reusedAnalyses = 0;
+    qint64 elapsedMs = 0;
+    qint64 totalEstimatedCells = 0;
+    int highDensityRiskCount = 0;
+    bool executable = true;
+    QString retryReason;
 };
 
 struct SmeshMeshingResult
@@ -66,9 +97,15 @@ struct SmeshMeshingResult
     int conformalRegionCount = 0;
     int sharedInterfaceCount = 0;
     bool conformalized = false;
+    qint64 hexahedra = 0;
+    qint64 tetrahedra = 0;
+    qint64 prisms = 0;
+    qint64 pyramids = 0;
+    SmeshAutoPlan automaticPlan;
+    QJsonArray previewBlockEdges; // sampled internal auxiliary edges, only for preview
+    QJsonArray previewBlockFaces; // display tessellation of actual shared cutting faces
 
-    // Hex8 (Tet split) quality summary. For non-Hex8 meshes these keep
-    // their default values.
+    // Quality summary for Tet-to-Hex conversion and automatic volume meshes.
     int invalidElementCount = 0;
     double minScaledJacobian = 1.0;
 };
@@ -94,6 +131,22 @@ class SmeshMeshGenerator
                          QString* errMsg = nullptr);
     static void requestCancellation(const std::shared_ptr<std::atomic_bool>& cancelled);
 
+    static bool writeVtk(vtkUnstructuredGrid* grid, const QString& fileName,
+                         QString* errMsg = nullptr);
     static bool writeNastran(vtkUnstructuredGrid* grid, const QString& fileName,
-                             QString* errMsg = nullptr);
+                             QString* errMsg = nullptr,
+                             const std::shared_ptr<std::atomic_bool>& cancelled = {});
+
+  private:
+    static bool generateSinglePass(const SmeshMeshingRequest& request, SmeshMeshingResult* result,
+                                   QString* errMsg);
+    static bool generateStagedByDomains(const SmeshMeshingRequest& request, SmeshMeshingResult* result,
+                                        QString* errMsg, bool* handled);
+    static bool generateOnce(const SmeshMeshingRequest& request, SmeshMeshingResult* result,
+                             QString* errMsg, bool* retryWithTet,
+                             const QSet<int>& excludedMappedSolids = {},
+                             const QSet<int>& excludedSweepSolids = {},
+                             QSet<int>* failedSolidsOut = nullptr,
+                             bool enableAutoDecompose = true,
+                             const QSet<int>& triangleSweepSolids = {});
 };

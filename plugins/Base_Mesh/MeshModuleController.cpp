@@ -20,7 +20,11 @@
 #include "MeshEdgeControlWidget.h"
 #include "MeshSmeshSweepWidget.h"
 #include "MeshSmeshPartitionWidget.h"
+#include "SmeshMeshGenerator.h"
+#include "core/MeshDomainClassifier.h"
+#include "core/SmeshGridMerger.h"
 #include <PickManager.h>
+#include <HighlightOverlay.h>
 #include <ProjectNode.h>
 #include <PublicConstants.h>
 #include <PublicVariables.h>
@@ -48,6 +52,7 @@
 #include <vtkDataSetSurfaceFilter.h>
 #include <vtkExtractCells.h>
 #include <vtkFieldData.h>
+#include <vtkHexahedron.h>
 #include <vtkIdList.h>
 #include <vtkIdTypeArray.h>
 #include <vtkIntArray.h>
@@ -59,8 +64,11 @@
 #include <vtkPointData.h>
 #include <vtkPoints.h>
 #include <vtkProperty.h>
+#include <vtkPyramid.h>
+#include <vtkTetra.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkUnstructuredGridReader.h>
+#include <vtkWedge.h>
 #include <vtkXMLPolyDataReader.h>
 #include <vtkXMLPolyDataWriter.h>
 #include <vtkXMLUnstructuredGridReader.h>
@@ -69,26 +77,35 @@
 #include <vtkVariant.h>
 
 #include <QByteArray>
+#include <QCheckBox>
 #include <QColor>
+#include <QComboBox>
 #include <QCoreApplication>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QHeaderView>
+#include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QSet>
 #include <QStringList>
+#include <QTableWidget>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#include <QVBoxLayout>
 #include <QVector>
 #include <algorithm>
 #include <cmath>
@@ -97,6 +114,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 
@@ -277,6 +295,17 @@ static QString meshVtkWritablePath(const QString& path)
     if (!shortDir.isEmpty())
         return QDir(shortDir).filePath(info.fileName());
     return path;
+}
+
+static QString generatedMeshGeometryStamp(vtkUnstructuredGrid* grid)
+{
+    if (!grid || !grid->GetCellData()->GetArray("src_part"))
+        return {};
+    auto* stamp = vtkStringArray::SafeDownCast(grid->GetFieldData()->GetAbstractArray("SmeshGeometryStamp"));
+    if (!stamp || stamp->GetNumberOfValues() != 1)
+        return {};
+    const auto value = QString::fromStdString(stamp->GetValue(0));
+    return value.startsWith(QStringLiteral("brep-v1:")) ? value : QString{};
 }
 
 static bool meshGridHasCurrentIiinTopologySchema(vtkUnstructuredGrid* grid)
@@ -2543,18 +2572,192 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
 
     const bool hasMatype = srcCellData && srcCellData->GetArray("MATYPE");
     const bool hasLayer = srcCellData && srcCellData->GetArray("LAYER");
+    vtkDataArray* origCellArr = srcCellData ? srcCellData->GetArray("vtkOriginalCellIds") : nullptr;
+    vtkDataArray* matypeArr = srcCellData ? srcCellData->GetArray("MATYPE") : nullptr;
+    vtkDataArray* layerArr = srcCellData ? srcCellData->GetArray("LAYER") : nullptr;
 
-    QHash<QByteArray, QVector<MeshDisplayFaceRef>> faceMap;
-    faceMap.reserve(static_cast<int>(grid->GetNumberOfCells() * 3));
+    struct LinearFaceKey
+    {
+        vtkIdType v[4] = {-1, -1, -1, -1};
+        bool operator==(const LinearFaceKey& o) const noexcept
+        {
+            return v[0] == o.v[0] && v[1] == o.v[1] && v[2] == o.v[2] && v[3] == o.v[3];
+        }
+    };
+    struct LinearFaceKeyHash
+    {
+        std::size_t operator()(const LinearFaceKey& k) const noexcept
+        {
+            std::size_t h = static_cast<std::size_t>(k.v[0]);
+            h ^= static_cast<std::size_t>(k.v[1]) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<std::size_t>(k.v[2]) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<std::size_t>(k.v[3]) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct LinearFaceRef
+    {
+        vtkIdType cellId = -1;
+        vtkIdType originalCellId = -1;
+        vtkIdType pts[4] = {-1, -1, -1, -1};
+        int matype = 0;
+        int layer = 0;
+        uint8_t originalFaceId = 0;
+        uint8_t npts = 0;
+    };
+    struct LinearFaceSlot
+    {
+        LinearFaceRef first;
+        LinearFaceRef second;
+        uint8_t count = 0;
+    };
 
     const vtkIdType nCells = grid->GetNumberOfCells();
+    std::unordered_map<LinearFaceKey, LinearFaceSlot, LinearFaceKeyHash> linearFaceMap;
+    std::unordered_map<LinearFaceKey, std::vector<LinearFaceRef>, LinearFaceKeyHash> linearOverflow;
+    linearFaceMap.reserve(static_cast<std::size_t>(nCells) * 2 + 16);
+
+    QHash<QByteArray, QVector<MeshDisplayFaceRef>> faceMap;
+
+    auto sortFaceKey = [](const vtkIdType* pts, int npts) noexcept -> LinearFaceKey
+    {
+        LinearFaceKey key;
+        if (npts == 3)
+        {
+            vtkIdType a = pts[0], b = pts[1], c = pts[2];
+            if (a > b) std::swap(a, b);
+            if (b > c) std::swap(b, c);
+            if (a > b) std::swap(a, b);
+            key.v[0] = a; key.v[1] = b; key.v[2] = c; key.v[3] = -1;
+        }
+        else
+        {
+            vtkIdType a = pts[0], b = pts[1], c = pts[2], d = pts[3];
+            if (a > b) std::swap(a, b);
+            if (c > d) std::swap(c, d);
+            if (a > c) std::swap(a, c);
+            if (b > d) std::swap(b, d);
+            if (b > c) std::swap(b, c);
+            key.v[0] = a; key.v[1] = b; key.v[2] = c; key.v[3] = d;
+        }
+        return key;
+    };
+
+    auto emitLinearFace = [&](const LinearFaceRef& ref)
+    {
+        const vtkIdType newCellId = polys->GetNumberOfCells();
+        polys->InsertNextCell(static_cast<vtkIdType>(ref.npts));
+        for (uint8_t k = 0; k < ref.npts; ++k)
+            polys->InsertCellPoint(ref.pts[k]);
+        if (srcCellData && out->GetCellData())
+            out->GetCellData()->CopyData(srcCellData, ref.cellId, newCellId);
+        originalCellIds->InsertNextValue(ref.originalCellId);
+        originalFaceIds->InsertNextValue(ref.originalFaceId);
+        originalFaceKeys->InsertNextValue((static_cast<vtkIdType>(ref.originalCellId) << 4) |
+                                          (static_cast<vtkIdType>(ref.originalFaceId) & 0xF));
+    };
+
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
-        if (!meshDisplayCellPassesDisplayFilter(grid, cid, customFilter, ketypes, matypes, layers,
+        if (customFilter &&
+            !meshDisplayCellPassesDisplayFilter(grid, cid, customFilter, ketypes, matypes, layers,
                                                 regionFilter, selectionFilter, &cellSelections))
             continue;
 
+        const int cellType = grid->GetCellType(cid);
+        if (cellType == VTK_TETRA || cellType == VTK_HEXAHEDRON ||
+            cellType == VTK_WEDGE || cellType == VTK_PYRAMID)
+        {
+            vtkIdType nCellPts = 0;
+            const vtkIdType* cellPts = nullptr;
+            grid->GetCellPoints(cid, nCellPts, cellPts);
+            if (!cellPts)
+                continue;
+
+            const vtkIdType origCid = (origCellArr && cid < origCellArr->GetNumberOfTuples())
+                ? static_cast<vtkIdType>(origCellArr->GetTuple1(cid)) : cid;
+            const int matypeVal = (matypeArr && cid < matypeArr->GetNumberOfTuples())
+                ? static_cast<int>(matypeArr->GetTuple1(cid)) : 0;
+            const int layerVal = (layerArr && cid < layerArr->GetNumberOfTuples())
+                ? static_cast<int>(layerArr->GetTuple1(cid)) : 0;
+
+            const int nFaces = (cellType == VTK_TETRA) ? 4
+                             : (cellType == VTK_HEXAHEDRON) ? 6 : 5;
+            for (int fi = 0; fi < nFaces; ++fi)
+            {
+                const vtkIdType* localIds = nullptr;
+                int fPts = 0;
+                switch (cellType)
+                {
+                case VTK_TETRA:
+                    localIds = vtkTetra::GetFaceArray(fi);
+                    fPts = 3;
+                    break;
+                case VTK_HEXAHEDRON:
+                    localIds = vtkHexahedron::GetFaceArray(fi);
+                    fPts = 4;
+                    break;
+                case VTK_WEDGE:
+                    localIds = vtkWedge::GetFaceArray(fi);
+                    fPts = (fi < 2) ? 3 : 4;
+                    break;
+                case VTK_PYRAMID:
+                    localIds = vtkPyramid::GetFaceArray(fi);
+                    fPts = (fi == 0) ? 4 : 3;
+                    break;
+                default:
+                    break;
+                }
+                if (!localIds || fPts < 3)
+                    continue;
+
+                LinearFaceRef fref;
+                fref.cellId = cid;
+                fref.originalCellId = origCid;
+                fref.matype = matypeVal;
+                fref.layer = layerVal;
+                fref.originalFaceId = static_cast<uint8_t>(fi);
+                fref.npts = static_cast<uint8_t>(fPts);
+                bool validIdx = true;
+                for (int k = 0; k < fPts; ++k)
+                {
+                    if (localIds[k] < 0 || localIds[k] >= nCellPts) { validIdx = false; break; }
+                    fref.pts[k] = cellPts[localIds[k]];
+                }
+                if (!validIdx)
+                    continue;
+
+                const LinearFaceKey key = sortFaceKey(fref.pts, fPts);
+                auto [it, inserted] = linearFaceMap.try_emplace(key);
+                auto& slot = it->second;
+                if (inserted || slot.count == 0)
+                {
+                    slot.first = fref;
+                    slot.count = 1;
+                }
+                else if (slot.count == 1)
+                {
+                    slot.second = fref;
+                    slot.count = 2;
+                }
+                else
+                {
+                    auto& vec = linearOverflow[key];
+                    if (vec.empty())
+                    {
+                        vec.push_back(slot.first);
+                        vec.push_back(slot.second);
+                    }
+                    vec.push_back(fref);
+                    slot.count = 3;
+                }
+            }
+            continue;
+        }
+
         const int dim = meshDisplayCellDimensionFast(grid, cid);
+        if (dim != 2 && dim != 3)
+            continue;
         vtkCell* cell = grid->GetCell(cid);
         if (!cell)
             continue;
@@ -2582,9 +2785,6 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
             continue;
         }
 
-        if (dim != 3)
-            continue;
-
         const int nFaces = cell->GetNumberOfFaces();
         for (int fi = 0; fi < nFaces; ++fi)
         {
@@ -2609,6 +2809,48 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
             // faceMap 使用完整高阶面点集作为 key，用于正确识别相邻单元共享面；
             // 写入 vtkPolyData 时再拆成若干一阶显示小面，避免高阶点乱连。
             faceMap[meshDisplayFaceKey(pids)].push_back(one);
+        }
+    }
+
+    auto diffLinearDomain = [&](const LinearFaceRef& a, const LinearFaceRef& b) noexcept -> bool
+    {
+        return (hasLayer && a.layer != b.layer) || (hasMatype && a.matype != b.matype);
+    };
+
+    for (const auto& entry : linearFaceMap)
+    {
+        const LinearFaceSlot& slot = entry.second;
+        if (slot.count == 1)
+        {
+            emitLinearFace(slot.first);
+        }
+        else if (slot.count == 2)
+        {
+            if (diffLinearDomain(slot.first, slot.second))
+            {
+                emitLinearFace(slot.first);
+                emitLinearFace(slot.second);
+            }
+        }
+        else if (slot.count >= 3)
+        {
+            const auto ovIt = linearOverflow.find(entry.first);
+            if (ovIt == linearOverflow.end()) continue;
+            const auto& owners = ovIt->second;
+            for (std::size_t i = 0; i < owners.size(); ++i)
+            {
+                bool visibleInterface = false;
+                for (std::size_t j = 0; j < owners.size(); ++j)
+                {
+                    if (i != j && diffLinearDomain(owners[i], owners[j]))
+                    {
+                        visibleInterface = true;
+                        break;
+                    }
+                }
+                if (visibleInterface)
+                    emitLinearFace(owners[i]);
+            }
         }
     }
 
@@ -2983,9 +3225,10 @@ void MeshModuleController::initTreeMenu()
                             dimension=page->meshingDimension();
                         if(dimension==3) {
                             ContextMenuHub::addAction(menu,this,tr("添加体网格设置"),[this,uuid]{addSmeshSubmesh(3,uuid);});
+                            ContextMenuHub::addAction(menu,this,tr("按特征自动分域…"),[this]{autoCreateDomainSubmeshes();});
                             ContextMenuHub::addAction(menu,this,tr("添加四面体域网格"),[this]{addSmeshTet();});
-                            ContextMenuHub::addAction(menu,this,tr("添加扫掠网格"),[this]{addSmeshSweep();});
-                            ContextMenuHub::addAction(menu,this,tr("扫掠分块"),[this]{addSmeshPartition();});
+                            ContextMenuHub::addAction(menu,this,tr("添加扫掠/六面体设置"),[this]{addSmeshSweep();});
+                            ContextMenuHub::addAction(menu,this,tr("辅助分块"),[this]{addSmeshPartition();});
                             ContextMenuHub::addAction(menu,this,tr("体细化控制"),[this]{addMeshVolumeControl();});
                         }
                         if(dimension>=2) {
@@ -2994,6 +3237,8 @@ void MeshModuleController::initTreeMenu()
                             ContextMenuHub::addAction(menu,this,tr("边细化控制"),[this]{addMeshEdgeControl();});
                         }
                     } else if(dimension==3) {
+                        if(kind=="SmeshVolumeSubmesh")
+                            ContextMenuHub::addAction(menu,this,tr("仅生成此域（增量）"),[this,uuid]{generateSingleDomainSubmesh(uuid);});
                         ContextMenuHub::addAction(menu,this,tr("添加面网格设置"),[this,uuid]{addSmeshSubmesh(2,uuid);});
                     }
                     if(dimension>=2)
@@ -3486,7 +3731,8 @@ bool MeshModuleController::loadProject()
         {
             auto cachedGrid = readMeshGridCache(binaryCachePath);
             if (cachedGrid && cachedGrid->GetNumberOfCells() > 0 &&
-                (legacyVtk || meshGridHasCurrentIiinTopologySchema(cachedGrid)))
+                (legacyVtk || meshGridHasCurrentIiinTopologySchema(cachedGrid) ||
+                 !generatedMeshGeometryStamp(cachedGrid).isEmpty()))
             {
                 grid = cachedGrid;
             }
@@ -3519,6 +3765,7 @@ bool MeshModuleController::loadProject()
         }
 
         m_importedGrid = grid;
+        m_meshGeometryStamp = generatedMeshGeometryStamp(grid);
         if (normalizeRodElementLayers(m_importedGrid))
             writeMeshGridCache(binaryCachePath, m_importedGrid);
         if (!hasSavedVerticalAxis)
@@ -3716,8 +3963,9 @@ bool MeshModuleController::loadProject()
 
     auto createPageByKind = [this](const QString& kind) -> BasePage*
     {
-        if (kind == "GlobalMeshing")
-            return new MeshGlobalMeshingWidget();
+        if (kind == "GlobalMeshing") {
+            auto* page = new MeshGlobalMeshingWidget(); bindSmeshPage(page); return page;
+        }
 
         if (kind == "SingleMeshing")
             return new MeshSingleMeshingWidget();
@@ -3879,7 +4127,9 @@ bool MeshModuleController::loadProject()
         auto* parent = findDirectChildByKind(m_gridNode, "GlobalMeshing");
         if (!parent)
         {
-            parent = new ProjectNode(tr("整体剖分"), QUuid::createUuid().toString(), new MeshGlobalMeshingWidget());
+            auto* gw = new MeshGlobalMeshingWidget();
+            bindSmeshPage(gw);
+            parent = new ProjectNode(tr("整体剖分"), QUuid::createUuid().toString(), gw);
             parent->setData(0, ProjectNode::RoleModule, "Mesh");
             parent->setData(0, ProjectNode::RoleKind, "GlobalMeshing");
             parent->setData(0, ProjectNode::RoleUuid, parent->getUuid());
@@ -4019,6 +4269,7 @@ void MeshModuleController::closeProject()
     m_importedGrid = nullptr;
     m_hasGrid = false;
     m_sourceFileName.clear();
+    m_meshGeometryStamp.clear();
     m_verticalAxis = 2;
     m_previewSurfaceMapper = nullptr;
     m_previewSurfaceActor = nullptr;
@@ -4507,6 +4758,8 @@ void MeshModuleController::importGridFile(const QString& fileName)
     normalizeRodElementLayers(m_importedGrid);
     m_hasGrid = true;
     m_sourceFileName = fileName;
+    m_meshGeometryStamp.clear();
+    m_importedGrid->GetFieldData()->RemoveArray("SmeshGeometryStamp");
 
     if (ext == "vtk")
     {
@@ -4588,7 +4841,8 @@ bool MeshModuleController::importGeneratedSmeshMesh(const QString& vtkPath, QStr
 }
 
 bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> grid,
-                                                     const QString& vtkPath, QString* errMsg)
+                                                     const QString& vtkPath, QString* errMsg,
+                                                     const QString& geometryStamp)
 {
     if (!grid || grid->GetNumberOfCells() == 0)
     {
@@ -4601,6 +4855,14 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
     m_importedGrid = std::move(grid);
     m_hasGrid = true;
     m_sourceFileName = vtkPath;
+    m_meshGeometryStamp = geometryStamp;
+    m_importedGrid->GetFieldData()->RemoveArray("SmeshGeometryStamp");
+    if (!geometryStamp.isEmpty()) {
+        auto stamp = vtkSmartPointer<vtkStringArray>::New();
+        stamp->SetName("SmeshGeometryStamp");
+        stamp->InsertNextValue(geometryStamp.toStdString());
+        m_importedGrid->GetFieldData()->AddArray(stamp);
+    }
 
     // Snapshot custom Selection groups before resetting the map so remeshing
     // preserves their identity, metadata, and spatial reference bounds while
@@ -4623,6 +4885,9 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
         }
     }
 
+    QElapsedTimer importTotalTimer;
+    importTotalTimer.start();
+
     // A generated SMESH VTK is a new mesh, not a reload of the previous
     // previous imported mesh. Keeping the old map here left stale Physical ids,
     // boundary points and cell ids behind, so UI combo boxes targeted data
@@ -4631,11 +4896,14 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
     smeshPickMap.materialGroupCategory = QStringLiteral("REGION");
     smeshPickMap.excavationGroupCategory = QStringLiteral("REGION");
     MeshGridIO::instance().setMeshMap(smeshPickMap);
+    QElapsedTimer stageTimer;
+    stageTimer.start();
     {
         vtkSmartPointer<vtkUnstructuredGrid> tmpLine;
         vtkSmartPointer<vtkUnstructuredGrid> tmpNonLine;
         splitGridByDim(m_importedGrid, tmpLine, tmpNonLine);
     }
+    const qint64 splitMs = stageTimer.restart();
 
     syncPickMapGroupingFromGrid(m_importedGrid);
     if (!preservedSelections.isEmpty())
@@ -4649,13 +4917,60 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
         }
         MeshGridIO::instance().setMeshMap(updatedMap);
     }
+    const qint64 syncMs = stageTimer.restart();
     meshDisplayPreferSourceColors(m_importedGrid);
     displayCurrentGrid(true);
+    const qint64 displayMs = stageTimer.restart();
     openGridDisplayControlPage();
     updateQualityCheckContext(true);
     PickManager::instance().resetProjectState();
     EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
+    const qint64 postMs = stageTimer.elapsed();
+    if (auto* out = ServiceRegistry::instance().getService<OutputService>())
+    {
+        out->outputLog(
+            QStringLiteral("[网格耗时][导入与显示] 总计 %1 ms（维度拆分 %2 ms，分组与边界标签 %3 ms，外表面与渲染 %4 ms，面板与质量上下文 %5 ms）")
+                .arg(importTotalTimer.elapsed())
+                .arg(splitMs)
+                .arg(syncMs)
+                .arg(displayMs)
+                .arg(postMs));
+    }
     return true;
+}
+
+bool MeshModuleController::mergeGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> subGrid,
+                                                   const QString& vtkPath,
+                                                   const QSet<int>& replacedSolidIds,
+                                                   const QString& geometryStamp,
+                                                   QString* errMsg)
+{
+    if (!subGrid || subGrid->GetNumberOfCells() == 0) {
+        if (errMsg) *errMsg = QStringLiteral("生成的域网格数据为空。");
+        return false;
+    }
+    auto* incomingRegions = subGrid->GetCellData()->GetArray("src_part");
+    QSet<int> actualSolidIds;
+    if (incomingRegions && incomingRegions->GetNumberOfTuples() == subGrid->GetNumberOfCells()) {
+        for (vtkIdType i = 0; i < incomingRegions->GetNumberOfTuples(); ++i)
+            actualSolidIds.insert(static_cast<int>(incomingRegions->GetTuple1(i)));
+    }
+    if (actualSolidIds != replacedSolidIds || actualSolidIds.isEmpty()) {
+        if (errMsg) *errMsg = tr("生成的网格与目标域不一致，原网格已保留。");
+        return false;
+    }
+    if (!m_hasGrid || !m_importedGrid || m_importedGrid->GetNumberOfCells() == 0)
+        return importGeneratedSmeshGrid(std::move(subGrid), vtkPath, errMsg, geometryStamp);
+
+    if (geometryStamp.isEmpty() || m_meshGeometryStamp != geometryStamp ||
+        !m_importedGrid->GetCellData()->GetArray("src_part")) {
+        if (errMsg) *errMsg = tr("无法确认现有网格与当前几何的域对应关系，原网格已保留。请先重新生成整体网格。");
+        return false;
+    }
+    auto merged = SmeshGridMerger::mergeBySrcPart(m_importedGrid, subGrid, replacedSolidIds, errMsg);
+    if (!merged || (!vtkPath.isEmpty() && !SmeshMeshGenerator::writeVtk(merged, vtkPath, errMsg)))
+        return false;
+    return importGeneratedSmeshGrid(std::move(merged), vtkPath, errMsg, geometryStamp);
 }
 MshPickMap MeshModuleController::mshPickMapSolid()
 {
@@ -4715,6 +5030,7 @@ void MeshModuleController::onMeshGlobal()
         return;
     }
     MeshGlobalMeshingWidget* w = new MeshGlobalMeshingWidget();
+    bindSmeshPage(w);
     auto* node = new ProjectNode("整体剖分", QUuid::createUuid().toString(), (BasePage*)w);
     node->setData(0, ProjectNode::RoleModule, "Mesh");
     node->setData(0, ProjectNode::RoleKind, "GlobalMeshing");
@@ -5110,6 +5426,7 @@ void MeshModuleController::runQualityCheck()
 
     auto runtime = std::make_shared<GridQualityRuntime>();
     runtime->options = options;
+    auto badElementIds = std::make_shared<QSet<qint64>>();
 
     const auto outputLog = [](const QString& message) {
         const QString text = message.trimmed();
@@ -5251,7 +5568,7 @@ void MeshModuleController::runQualityCheck()
         }
     };
 
-    const auto consumeOutput = [runtime, processPrompts, outputLog](const QByteArray& bytes,
+    const auto consumeOutput = [runtime, processPrompts, outputLog, badElementIds](const QByteArray& bytes,
                                                                     bool flushRemainder) {
         runtime->outputBytes.append(bytes);
         QStringList decodedLines;
@@ -5278,8 +5595,28 @@ void MeshModuleController::runQualityCheck()
         if (!decodedLines.isEmpty())
         {
             outputLog(decodedLines.join(QLatin1Char('\n')));
+            static const QRegularExpression badElemRe(
+                QStringLiteral("(?:IELEM|ELEMENT|ELEM|单元)\s*[=:#]?\s*(\d+)"),
+                QRegularExpression::CaseInsensitiveOption);
             for (const QString& line : decodedLines)
+            {
+                if (line.contains(QStringLiteral("JACOBI"), Qt::CaseInsensitive) ||
+                    line.contains(QStringLiteral("雅可比")) ||
+                    line.contains(QStringLiteral("畸变")) ||
+                    line.contains(QStringLiteral("负体积")) ||
+                    line.contains(QStringLiteral("ERROR"), Qt::CaseInsensitive) ||
+                    line.contains(QStringLiteral("WARN"), Qt::CaseInsensitive))
+                {
+                    auto it = badElemRe.globalMatch(line);
+                    while (it.hasNext())
+                    {
+                        bool ok = false;
+                        const qint64 eid = it.next().captured(1).toLongLong(&ok);
+                        if (ok && eid > 0) badElementIds->insert(eid - 1); // 1-based Fortran -> 0-based VTK
+                    }
+                }
                 processPrompts(line);
+            }
         }
     };
 
@@ -5290,7 +5627,7 @@ void MeshModuleController::runQualityCheck()
     connect(process,
             QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this,
-            [this, process, runtime, restoreIiidir, consumeOutput, outputLog, iiinPath, inputDir]
+            [this, process, runtime, restoreIiidir, consumeOutput, outputLog, iiinPath, inputDir, badElementIds]
             (int exitCode, QProcess::ExitStatus exitStatus)
             {
                 consumeOutput(process->readAllStandardOutput(), true);
@@ -5314,6 +5651,34 @@ void MeshModuleController::runQualityCheck()
                     runtime->options.checkCase != 0 || runtime->highestStep >= 19;
                 const bool checkCompleted = processSucceeded && !runtime->reportedError
                                             && fullCheckCompleted;
+
+                // 若检测到坏单元，通过统一 HighlightOverlay 在三维视口以亮洋红色高亮定位
+                if (!badElementIds->isEmpty() && m_importedGrid && m_importedGrid->GetNumberOfCells() > 0)
+                {
+                    QVector<qint64> badList;
+                    badList.reserve(badElementIds->size());
+                    for (qint64 cid : *badElementIds)
+                        if (cid >= 0 && cid < m_importedGrid->GetNumberOfCells())
+                            badList.push_back(cid);
+                    if (!badList.isEmpty())
+                    {
+                        HighlightStyle badStyle;
+                        badStyle.r = 0.92; badStyle.g = 0.12; badStyle.b = 0.65;
+                        badStyle.opacity = 0.88;
+                        badStyle.edgeVisible = true;
+                        badStyle.edgeR = 1.0; badStyle.edgeG = 0.9; badStyle.edgeB = 0.1;
+                        badStyle.lineWidth = 2.4;
+                        HighlightOverlay::instance().setMeshCells(
+                            QStringLiteral("mesh.quality.bad"), QStringLiteral("elements"),
+                            QStringLiteral("网格"), QStringLiteral("质量异常单元"),
+                            m_importedGrid, badList, badStyle, true);
+                        outputLog(QStringLiteral("[网格质量] 已在三维视口以高亮洋红色定位 %1 个异常单元。").arg(badList.size()));
+                    }
+                }
+                else
+                {
+                    HighlightOverlay::instance().clearChannel(QStringLiteral("mesh.quality.bad"), true);
+                }
 
                 if (processSucceeded && !runtime->reportedError
                     && runtime->options.applyCorrections)
@@ -5795,8 +6160,7 @@ void MeshModuleController::splitGridByDim(vtkUnstructuredGrid* src,
     const vtkIdType nCells = src->GetNumberOfCells();
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
-        vtkCell* c = src->GetCell(cid);
-        if (!c)
+        if (src->GetCellType(cid) == VTK_EMPTY_CELL)
             continue;
 
         const int dim = meshDisplayCellDimensionFast(src, cid);
@@ -5812,22 +6176,29 @@ void MeshModuleController::splitGridByDim(vtkUnstructuredGrid* src,
 
     auto sourceWithIds = meshDisplayCopyWithFullCellIds(src);
 
-    if (lineIds->GetNumberOfIds() > 0)
+    if (lineIds->GetNumberOfIds() == 0 && nonLineIds->GetNumberOfIds() == nCells)
     {
-        auto ex = vtkSmartPointer<vtkExtractCells>::New();
-        ex->SetInputData(sourceWithIds);
-        ex->SetCellList(lineIds);
-        ex->Update();
-        outLine = vtkUnstructuredGrid::SafeDownCast(ex->GetOutput());
+        outNonLine = sourceWithIds;
     }
-
-    if (nonLineIds->GetNumberOfIds() > 0)
+    else
     {
-        auto ex = vtkSmartPointer<vtkExtractCells>::New();
-        ex->SetInputData(sourceWithIds);
-        ex->SetCellList(nonLineIds);
-        ex->Update();
-        outNonLine = vtkUnstructuredGrid::SafeDownCast(ex->GetOutput());
+        if (lineIds->GetNumberOfIds() > 0)
+        {
+            auto ex = vtkSmartPointer<vtkExtractCells>::New();
+            ex->SetInputData(sourceWithIds);
+            ex->SetCellList(lineIds);
+            ex->Update();
+            outLine = vtkUnstructuredGrid::SafeDownCast(ex->GetOutput());
+        }
+
+        if (nonLineIds->GetNumberOfIds() > 0)
+        {
+            auto ex = vtkSmartPointer<vtkExtractCells>::New();
+            ex->SetInputData(sourceWithIds);
+            ex->SetCellList(nonLineIds);
+            ex->Update();
+            outNonLine = vtkUnstructuredGrid::SafeDownCast(ex->GetOutput());
+        }
     }
 
            // splitGridByDim 只做维度拆分，不再追加 MATYPE/LAYER/Physical 分组表面。
@@ -5948,48 +6319,224 @@ static void rebuildSmeshBoundaryTagSets(MshPickMap& pick,
         std::vector<vtkIdType> pointIds;
     };
 
+    struct BoundaryEntityKey
+    {
+        vtkIdType v[4] = {-1, -1, -1, -1};
+        bool operator==(const BoundaryEntityKey& o) const noexcept
+        {
+            return v[0] == o.v[0] && v[1] == o.v[1] && v[2] == o.v[2] && v[3] == o.v[3];
+        }
+    };
+    struct BoundaryEntityKeyHash
+    {
+        std::size_t operator()(const BoundaryEntityKey& k) const noexcept
+        {
+            std::size_t h = static_cast<std::size_t>(k.v[0]);
+            h ^= static_cast<std::size_t>(k.v[1]) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<std::size_t>(k.v[2]) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= static_cast<std::size_t>(k.v[3]) * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    auto makeBoundaryEntityKey = [](const vtkIdType* sortedIds, int count) noexcept -> BoundaryEntityKey
+    {
+        BoundaryEntityKey key;
+        for (int i = 0; i < count && i < 4; ++i)
+            key.v[i] = sortedIds[i];
+        return key;
+    };
+
+    const vtkIdType nGridPoints = grid->GetNumberOfPoints();
+    bool needDim[3] = {false, false, false};
+    std::vector<uint8_t> pointDimMask(static_cast<std::size_t>(nGridPoints), 0);
+    const int componentCount = nativeFacets->GetNumberOfComponents();
+    const vtkIdType nNativeTuples = nativeFacets->GetNumberOfTuples();
+    for (vtkIdType tuple = 0; tuple < nNativeTuples; ++tuple)
+    {
+        const int bDim = static_cast<int>(std::llround(nativeFacets->GetComponent(tuple, 0)));
+        const int bId = static_cast<int>(std::llround(nativeFacets->GetComponent(tuple, 1)));
+        const int pCount = static_cast<int>(std::llround(nativeFacets->GetComponent(tuple, 2)));
+        if (bDim <= 0 || bDim >= meshDim || bId <= 0 || pCount <= 0 || pCount > componentCount - 3)
+            continue;
+        bool valid = true;
+        for (int i = 0; i < pCount; ++i)
+        {
+            const vtkIdType pid = static_cast<vtkIdType>(std::llround(nativeFacets->GetComponent(tuple, 3 + i)));
+            if (pid < 0 || pid >= nGridPoints)
+            {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) continue;
+        needDim[bDim] = true;
+        const uint8_t bit = static_cast<uint8_t>(1u << bDim);
+        for (int i = 0; i < pCount; ++i)
+        {
+            const vtkIdType pid = static_cast<vtkIdType>(std::llround(nativeFacets->GetComponent(tuple, 3 + i)));
+            pointDimMask[static_cast<std::size_t>(pid)] |= bit;
+        }
+    }
+
     QVector<FacetRef> gridEntities[3];
-    std::map<std::vector<vtkIdType>, QVector<int>> exactEntityIndices[3];
+    std::unordered_map<BoundaryEntityKey, QVector<int>, BoundaryEntityKeyHash> exactLinearIndices[3];
+    std::map<std::vector<vtkIdType>, QVector<int>> exactPolyIndices[3];
     QHash<vtkIdType, QVector<int>> entityIndicesByPoint[3];
+    bool pointIndexBuilt[3] = {false, false, false};
+
+    auto registerBoundaryCandidate = [&](int entityDimension,
+                                         vtkIdType cellId,
+                                         int localId,
+                                         const vtkIdType* rawPts,
+                                         int nPts)
+    {
+        FacetRef ref;
+        ref.cellId = cellId;
+        ref.localId = localId;
+        ref.pointIds.assign(rawPts, rawPts + nPts);
+        std::sort(ref.pointIds.begin(), ref.pointIds.end());
+
+        const int index = gridEntities[entityDimension].size();
+        gridEntities[entityDimension].push_back(ref);
+        if (nPts <= 4)
+        {
+            exactLinearIndices[entityDimension][makeBoundaryEntityKey(ref.pointIds.data(), nPts)]
+                .push_back(index);
+        }
+        else
+        {
+            exactPolyIndices[entityDimension][ref.pointIds].push_back(index);
+        }
+    };
 
     auto appendEntity = [&](int entityDimension,
                             vtkIdType cellId,
                             int localId,
                             vtkCell* entity)
     {
-        if (entityDimension <= 0 || entityDimension >= meshDim || !entity ||
-            entity->GetNumberOfPoints() <= 0)
-        {
+        if (entityDimension <= 0 || entityDimension >= meshDim || !needDim[entityDimension] || !entity)
             return;
+        const vtkIdType nPts = entity->GetNumberOfPoints();
+        if (nPts <= 0)
+            return;
+        const uint8_t bit = static_cast<uint8_t>(1u << entityDimension);
+        std::vector<vtkIdType> tmpPts;
+        tmpPts.reserve(static_cast<std::size_t>(nPts));
+        for (vtkIdType i = 0; i < nPts; ++i)
+        {
+            const vtkIdType pid = entity->GetPointId(i);
+            if (pid < 0 || pid >= nGridPoints || (pointDimMask[static_cast<std::size_t>(pid)] & bit) == 0)
+                return;
+            tmpPts.push_back(pid);
         }
-
-        FacetRef ref;
-        ref.cellId = cellId;
-        ref.localId = localId;
-        ref.pointIds.reserve(static_cast<std::size_t>(entity->GetNumberOfPoints()));
-        for (vtkIdType i = 0; i < entity->GetNumberOfPoints(); ++i)
-            ref.pointIds.push_back(entity->GetPointId(i));
-        std::sort(ref.pointIds.begin(), ref.pointIds.end());
-
-        const int index = gridEntities[entityDimension].size();
-        gridEntities[entityDimension].push_back(ref);
-        exactEntityIndices[entityDimension][ref.pointIds].push_back(index);
-        for (vtkIdType pointId : ref.pointIds)
-            entityIndicesByPoint[entityDimension][pointId].push_back(index);
+        registerBoundaryCandidate(entityDimension, cellId, localId, tmpPts.data(), static_cast<int>(tmpPts.size()));
     };
 
-    for (vtkIdType cellId = 0; cellId < grid->GetNumberOfCells(); ++cellId)
+    if (needDim[1] || needDim[2])
     {
-        vtkCell* cell = grid->GetCell(cellId);
-        if (!cell || cell->GetCellDimension() != meshDim)
-            continue;
-
-        for (int localEdge = 0; localEdge < cell->GetNumberOfEdges(); ++localEdge)
-            appendEntity(1, cellId, localEdge, cell->GetEdge(localEdge));
-        if (meshDim == 3)
+        const vtkIdType nCells = grid->GetNumberOfCells();
+        for (vtkIdType cellId = 0; cellId < nCells; ++cellId)
         {
-            for (int localFace = 0; localFace < cell->GetNumberOfFaces(); ++localFace)
-                appendEntity(2, cellId, localFace, cell->GetFace(localFace));
+            const int cellType = grid->GetCellType(cellId);
+            if (meshDim == 3 && (cellType == VTK_TETRA || cellType == VTK_HEXAHEDRON ||
+                                 cellType == VTK_WEDGE || cellType == VTK_PYRAMID))
+            {
+                vtkIdType nCellPts = 0;
+                const vtkIdType* cellPts = nullptr;
+                grid->GetCellPoints(cellId, nCellPts, cellPts);
+                if (!cellPts)
+                    continue;
+
+                if (needDim[1])
+                {
+                    const int nEdges = (cellType == VTK_TETRA) ? 6
+                                     : (cellType == VTK_HEXAHEDRON) ? 12
+                                     : (cellType == VTK_WEDGE) ? 9 : 8;
+                    for (int le = 0; le < nEdges; ++le)
+                    {
+                        const vtkIdType* eIds =
+                            (cellType == VTK_TETRA) ? vtkTetra::GetEdgeArray(le)
+                          : (cellType == VTK_HEXAHEDRON) ? vtkHexahedron::GetEdgeArray(le)
+                          : (cellType == VTK_WEDGE) ? vtkWedge::GetEdgeArray(le)
+                                                    : vtkPyramid::GetEdgeArray(le);
+                        if (!eIds || eIds[0] < 0 || eIds[0] >= nCellPts || eIds[1] < 0 || eIds[1] >= nCellPts)
+                            continue;
+                        const vtkIdType p0 = cellPts[eIds[0]];
+                        const vtkIdType p1 = cellPts[eIds[1]];
+                        if (p0 < 0 || p0 >= nGridPoints || (pointDimMask[static_cast<std::size_t>(p0)] & 2u) == 0 ||
+                            p1 < 0 || p1 >= nGridPoints || (pointDimMask[static_cast<std::size_t>(p1)] & 2u) == 0)
+                            continue;
+                        const vtkIdType ePts[2] = {p0, p1};
+                        registerBoundaryCandidate(1, cellId, le, ePts, 2);
+                    }
+                }
+                if (needDim[2])
+                {
+                    const int nFaces = (cellType == VTK_TETRA) ? 4
+                                     : (cellType == VTK_HEXAHEDRON) ? 6 : 5;
+                    for (int lf = 0; lf < nFaces; ++lf)
+                    {
+                        const vtkIdType* fIds = nullptr;
+                        int fPtsCount = 0;
+                        switch (cellType)
+                        {
+                        case VTK_TETRA:
+                            fIds = vtkTetra::GetFaceArray(lf);
+                            fPtsCount = 3;
+                            break;
+                        case VTK_HEXAHEDRON:
+                            fIds = vtkHexahedron::GetFaceArray(lf);
+                            fPtsCount = 4;
+                            break;
+                        case VTK_WEDGE:
+                            fIds = vtkWedge::GetFaceArray(lf);
+                            fPtsCount = (lf < 2) ? 3 : 4;
+                            break;
+                        case VTK_PYRAMID:
+                            fIds = vtkPyramid::GetFaceArray(lf);
+                            fPtsCount = (lf == 0) ? 4 : 3;
+                            break;
+                        default:
+                            break;
+                        }
+                        if (!fIds || fPtsCount < 3) continue;
+                        vtkIdType fPts[4];
+                        bool allInBoundary = true;
+                        for (int k = 0; k < fPtsCount; ++k)
+                        {
+                            if (fIds[k] < 0 || fIds[k] >= nCellPts) { allInBoundary = false; break; }
+                            const vtkIdType pid = cellPts[fIds[k]];
+                            if (pid < 0 || pid >= nGridPoints || (pointDimMask[static_cast<std::size_t>(pid)] & 4u) == 0)
+                            {
+                                allInBoundary = false;
+                                break;
+                            }
+                            fPts[k] = pid;
+                        }
+                        if (allInBoundary)
+                            registerBoundaryCandidate(2, cellId, lf, fPts, fPtsCount);
+                    }
+                }
+                continue;
+            }
+
+            if (meshDisplayCellDimensionFast(grid, cellId) != meshDim)
+                continue;
+            vtkCell* cell = grid->GetCell(cellId);
+            if (!cell || cell->GetCellDimension() != meshDim)
+                continue;
+
+            if (needDim[1])
+            {
+                for (int localEdge = 0; localEdge < cell->GetNumberOfEdges(); ++localEdge)
+                    appendEntity(1, cellId, localEdge, cell->GetEdge(localEdge));
+            }
+            if (meshDim == 3 && needDim[2])
+            {
+                for (int localFace = 0; localFace < cell->GetNumberOfFaces(); ++localFace)
+                    appendEntity(2, cellId, localFace, cell->GetFace(localFace));
+            }
         }
     }
 
@@ -6012,8 +6559,7 @@ static void rebuildSmeshBoundaryTagSets(MshPickMap& pick,
         return pick.tagSets[key];
     };
 
-    const int componentCount = nativeFacets->GetNumberOfComponents();
-    for (vtkIdType tuple = 0; tuple < nativeFacets->GetNumberOfTuples(); ++tuple)
+    for (vtkIdType tuple = 0; tuple < nNativeTuples; ++tuple)
     {
         const int boundaryDimension = static_cast<int>(
             std::llround(nativeFacets->GetComponent(tuple, 0)));
@@ -6032,7 +6578,7 @@ static void rebuildSmeshBoundaryTagSets(MshPickMap& pick,
         {
             const vtkIdType pointId = static_cast<vtkIdType>(
                 std::llround(nativeFacets->GetComponent(tuple, 3 + i)));
-            if (pointId < 0 || pointId >= grid->GetNumberOfPoints())
+            if (pointId < 0 || pointId >= nGridPoints)
             {
                 valid = false;
                 break;
@@ -6052,10 +6598,29 @@ static void rebuildSmeshBoundaryTagSets(MshPickMap& pick,
         if (boundaryDimension == 0)
             continue;
 
-        QVector<int> matchingEntities =
-            exactEntityIndices[boundaryDimension][nativePointIds];
+        QVector<int> matchingEntities;
+        if (nativePointIds.size() <= 4)
+        {
+            const auto foundIt = exactLinearIndices[boundaryDimension].find(
+                makeBoundaryEntityKey(nativePointIds.data(), static_cast<int>(nativePointIds.size())));
+            if (foundIt != exactLinearIndices[boundaryDimension].end())
+                matchingEntities = foundIt->second;
+        }
+        else
+        {
+            matchingEntities = exactPolyIndices[boundaryDimension][nativePointIds];
+        }
         if (matchingEntities.isEmpty() && !nativePointIds.empty())
         {
+            if (!pointIndexBuilt[boundaryDimension])
+            {
+                pointIndexBuilt[boundaryDimension] = true;
+                for (int idx = 0; idx < gridEntities[boundaryDimension].size(); ++idx)
+                {
+                    for (vtkIdType pid : gridEntities[boundaryDimension].at(idx).pointIds)
+                        entityIndicesByPoint[boundaryDimension][pid].push_back(idx);
+                }
+            }
             // Tet4 -> Hex8 splits a native edge or triangle into smaller mesh
             // entities. The generator extends the native point set with the
             // generated midpoints/centre, so every child remains a subset.
@@ -6313,25 +6878,22 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
     auto* groupNameArr =
         vtkStringArray::SafeDownCast(grid->GetCellData()->GetAbstractArray("GroupName"));
 
-    // QHash 插入新分组时可能移动已有值，不能跨单元缓存 tagSets 内的指针。
-    // 只缓存分组键，每次追加单元都通过键取得当前有效的 MeshTagSet。
-    QHash<quint64, MeshTagKey> matTagCache;
-    QHash<quint64, MeshTagKey> layTagCache;
-    QHash<quint64, MeshTagKey> regTagCache;
-    QHash<quint64, MeshTagKey> originalMatTagCache;
-
-    auto getOrCreateTag = [&](const QString& category, int dim, int id, QHash<quint64, MeshTagKey>& cache, vtkIdType cid) -> const MeshTagKey&
+    struct CellBucket
     {
-        const quint64 ckey = (static_cast<quint64>(dim) << 32) | static_cast<quint64>(static_cast<quint32>(id));
-        auto it = cache.find(ckey);
-        if (it != cache.end())
-            return it.value();
+        MeshTagKey key;
+        QVector<MeshIdType> cellIds;
+    };
+    QHash<quint64, CellBucket> matBuckets;
+    QHash<quint64, CellBucket> origMatBuckets;
+    QHash<quint64, CellBucket> layBuckets;
+    QHash<quint64, CellBucket> regBuckets;
 
+    auto ensureTagKey = [&](const QString& category, int dim, int id, vtkIdType cid) -> MeshTagKey
+    {
         MeshTagKey key;
         key.category = category;
         key.dim = dim;
         key.id = id;
-
         if (!pick.tagSets.contains(key))
         {
             MeshTagSet set;
@@ -6348,11 +6910,28 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
             set.name = !savedLabel.isEmpty() ? savedLabel
                 : (groupName.isEmpty() ? QString("%1=%2").arg(category).arg(id) : groupName);
             set.source = "GridCellData";
-
             pick.tagSets.insert(key, set);
         }
+        return key;
+    };
 
-        return *cache.insert(ckey, key);
+    auto appendToBucket = [&](QHash<quint64, CellBucket>& buckets,
+                              const QString& category,
+                              int dim,
+                              int id,
+                              vtkIdType cid,
+                              QVector<MeshTagKey>& cellTags)
+    {
+        const quint64 ckey = (static_cast<quint64>(dim) << 32) | static_cast<quint64>(static_cast<quint32>(id));
+        auto it = buckets.find(ckey);
+        if (it == buckets.end())
+        {
+            CellBucket b;
+            b.key = ensureTagKey(category, dim, id, cid);
+            it = buckets.insert(ckey, std::move(b));
+        }
+        it.value().cellIds.push_back(static_cast<MeshIdType>(cid));
+        cellTags.push_back(it.value().key);
     };
 
     auto* dimArr = grid->GetCellData() ? grid->GetCellData()->GetArray("CELL_DIM") : nullptr;
@@ -6379,35 +6958,34 @@ static void syncPickMapGroupingFromGrid(vtkUnstructuredGrid* grid)
         tags.reserve(3);
 
         if (mat > 0)
-        {
-            const auto& key = getOrCreateTag(QStringLiteral("MATYPE"), cellDim, mat, matTagCache, cid);
-            pick.tagSets[key].cellIds.push_back(static_cast<MeshIdType>(cid));
-            tags.push_back(key);
-        }
+            appendToBucket(matBuckets, QStringLiteral("MATYPE"), cellDim, mat, cid, tags);
         if (originalMatArr && cellDim == meshDim && cid < originalMatArr->GetNumberOfTuples())
         {
             const int original = static_cast<int>(originalMatArr->GetTuple1(cid));
             if (original > 0)
-            {
-                const auto& key = getOrCreateTag(QLatin1String(kOriginalMatypeCategory), cellDim,
-                                                 original, originalMatTagCache, cid);
-                pick.tagSets[key].cellIds.push_back(cid);
-                tags.push_back(key);
-            }
+                appendToBucket(origMatBuckets, QLatin1String(kOriginalMatypeCategory), cellDim, original, cid, tags);
         }
         if (lay != 0)
-        {
-            const auto& key = getOrCreateTag(QStringLiteral("LAYER"), cellDim, lay, layTagCache, cid);
-            pick.tagSets[key].cellIds.push_back(static_cast<MeshIdType>(cid));
-            tags.push_back(key);
-        }
+            appendToBucket(layBuckets, QStringLiteral("LAYER"), cellDim, lay, cid, tags);
         if (region > 0)
-        {
-            const auto& key = getOrCreateTag(QStringLiteral("REGION"), cellDim, region, regTagCache, cid);
-            pick.tagSets[key].cellIds.push_back(static_cast<MeshIdType>(cid));
-            tags.push_back(key);
-        }
+            appendToBucket(regBuckets, QStringLiteral("REGION"), cellDim, region, cid, tags);
     }
+
+    auto flushBuckets = [&](QHash<quint64, CellBucket>& buckets)
+    {
+        for (auto it = buckets.begin(); it != buckets.end(); ++it)
+        {
+            auto& targetIds = pick.tagSets[it.value().key].cellIds;
+            const auto& srcIds = it.value().cellIds;
+            targetIds.reserve(targetIds.size() + srcIds.size());
+            for (MeshIdType cid : srcIds)
+                targetIds.push_back(cid);
+        }
+    };
+    flushBuckets(matBuckets);
+    flushBuckets(origMatBuckets);
+    flushBuckets(layBuckets);
+    flushBuckets(regBuckets);
 
     // 保留并重建已有 Physical / Selection 域标签的 cellId -> tags 反查，
     // 同时刷新 transient SELECTION_GROUP 单元标量数组供“按自定义网格组”着色使用。
@@ -8682,17 +9260,102 @@ QVector<VolumeControlRule> MeshModuleController::volumeControlRules() const
 }
 void MeshModuleController::bindSmeshPage(BasePage* page)
 {
+    if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(page)) {
+        connect(global,&MeshGlobalMeshingWidget::logMessage,this,[](const QString& text){
+            if(auto* out=ServiceRegistry::instance().getService<OutputService>())out->outputLog(text);
+        });
+        connect(global,&MeshGlobalMeshingWidget::configureDecomposeRequested,this,[this]{
+            addSmeshPartition();
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            auto* pNode=root?findDirectChildByKind(root,QStringLiteral("SmeshPartition")):nullptr;
+            if(auto* partition=pNode?dynamic_cast<MeshSmeshPartitionWidget*>(pNode->getPage()):nullptr)
+                partition->openAutoTab();
+        });
+        connect(global,&MeshGlobalMeshingWidget::configurePartitionForVolumeRequested,this,[this](int volumeId){
+            addSmeshPartition();
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            auto* pNode=root?findDirectChildByKind(root,QStringLiteral("SmeshPartition")):nullptr;
+            if(auto* partition=pNode?dynamic_cast<MeshSmeshPartitionWidget*>(pNode->getPage()):nullptr)
+                partition->openManualTab(volumeId);
+        });
+        connect(global,&MeshGlobalMeshingWidget::assignRegionalMethodRequested,this,[this](int volumeId){
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(!root) return;
+            ProjectNode* sNode=findDirectChildByKind(root,QStringLiteral("SmeshSweep"));
+            if(!sNode) {
+                addSmeshSweep();
+                sNode=findDirectChildByKind(root,QStringLiteral("SmeshSweep"));
+            }
+            if(auto* sweep=sNode?dynamic_cast<MeshSmeshSweepWidget*>(sNode->getPage()):nullptr) {
+                sweep->addOrSelectRegionalMethod(volumeId);
+                if(auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>())
+                    pm->setCurrentItem(sNode);
+            }
+        });
+        connect(global,&MeshGlobalMeshingWidget::markVolumeForceTetRequested,this,[this,global](int volumeId){
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(!root) return;
+            ProjectNode* tetSubNode=nullptr;
+            for(auto* child:root->getChildren()) {
+                if(auto* sub=dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
+                    if(sub->settings().dimension==3 && sub->settings().algorithmMode==SmeshMeshOptions::ForceTet) {
+                        tetSubNode=child;
+                        break;
+                    }
+                }
+            }
+            if(!tetSubNode) {
+                addSmeshSubmesh(3, root->getUuid());
+                const auto children=root->getChildren();
+                if(!children.isEmpty()) tetSubNode=children.last();
+                if(auto* sub=tetSubNode?dynamic_cast<MeshSmeshSubmeshWidget*>(tetSubNode->getPage()):nullptr)
+                    sub->setDisplayName(tr("四面体区域"));
+            }
+            if(auto* sub=tetSubNode?dynamic_cast<MeshSmeshSubmeshWidget*>(tetSubNode->getPage()):nullptr) {
+                sub->addForceTetVolume(volumeId);
+                if(auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>())
+                    pm->setCurrentItem(root);
+                QMetaObject::invokeMethod(global, [global]{global->previewAutomaticPlan();}, Qt::QueuedConnection);
+            }
+        });
+        connect(global,&MeshGlobalMeshingWidget::autoCreateDomainSubmeshesRequested,
+                this,&MeshModuleController::autoCreateDomainSubmeshes);
+    }
     if(auto* sub=dynamic_cast<MeshSmeshSubmeshWidget*>(page)) {
         sub->setAvailableEntities([this,sub](int dim){return availableSubmeshEntities(sub->getUuid(),dim);});
         sub->setReservedVolumeIds([this]{return sweptCadVolumeIds();});
         connect(sub,&MeshSmeshSubmeshWidget::computeRequested,this,&MeshModuleController::generateSmeshSubmesh);
-        connect(sub,&MeshSmeshSubmeshWidget::configurationChanged,this,[sub]{
+        connect(sub,&MeshSmeshSubmeshWidget::computeSingleDomainRequested,this,&MeshModuleController::generateSingleDomainSubmesh);
+        connect(sub,&MeshSmeshSubmeshWidget::configurationChanged,this,[this,sub]{
             auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
             if(auto* node=pm?pm->findNodeByUuid(sub->getUuid()):nullptr)node->setText(0,sub->settings().name);
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+                global->invalidateAutomaticPreviewCache();
         });
     }
     if(auto* sweep=dynamic_cast<MeshSmeshSweepWidget*>(page)) {
-        connect(sweep,&MeshSmeshSweepWidget::partitionRequested,this,&MeshModuleController::addSmeshPartition);
+        connect(sweep,&MeshSmeshSweepWidget::partitionRequested,this,[this]{
+            addSmeshPartition();
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            auto* pNode=root?findDirectChildByKind(root,QStringLiteral("SmeshPartition")):nullptr;
+            if(auto* partition=pNode?dynamic_cast<MeshSmeshPartitionWidget*>(pNode->getPage()):nullptr)
+                partition->openAutoTab();
+        });
+        connect(sweep,&MeshSmeshSweepWidget::previewRequested,this,[sweep](MeshControlSelectionPresentation* presentation){
+            auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
+            auto* node=pm?pm->findNodeByUuid(sweep->getUuid()):nullptr;
+            if(auto* parent=node?dynamic_cast<ProjectNode*>(node->parent()):nullptr)
+                if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(parent->getPage()))
+                    global->previewAutomaticPlan(sweep, presentation);
+        });
+        connect(sweep,&MeshSmeshSweepWidget::autoPreviewRestoreRequested,this,[sweep](MeshControlSelectionPresentation* presentation){
+            auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
+            auto* node=pm?pm->findNodeByUuid(sweep->getUuid()):nullptr;
+            if(auto* parent=node?dynamic_cast<ProjectNode*>(node->parent()):nullptr)
+                if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(parent->getPage()))
+                    global->restoreAutomaticPreview(sweep, presentation);
+        });
         connect(sweep,&MeshSmeshSweepWidget::computeRequested,this,[this,sweep]{
             auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
             auto* node=pm?pm->findNodeByUuid(sweep->getUuid()):nullptr;
@@ -8703,17 +9366,40 @@ void MeshModuleController::bindSmeshPage(BasePage* page)
             auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
             if(auto* node=pm?pm->findNodeByUuid(sweep->getUuid()):nullptr)node->setText(0,sweep->settings().name);
             refreshVolumeScopeOwnership();
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+                global->invalidateAutomaticPreviewCache();
         });
     }
     if(auto* partition=dynamic_cast<MeshSmeshPartitionWidget*>(page)) {
         connect(partition,&MeshSmeshPartitionWidget::logMessage,this,[](const QString& text){
             if(auto* out=ServiceRegistry::instance().getService<OutputService>())out->outputLog(text);
         });
-        connect(partition,&MeshSmeshPartitionWidget::partitionChanged,this,[this,partition]{
+        connect(partition,&MeshSmeshPartitionWidget::partitionChanged,this,[this]{
             if(!m_gridNode)return;
+            auto* globalNode=findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing"));
+            if(auto* global=globalNode?dynamic_cast<MeshGlobalMeshingWidget*>(globalNode->getPage()):nullptr) {
+                global->refreshDecomposeSummary();
+                global->invalidateAutomaticPreviewCache();
+            }
             for(auto* root:m_gridNode->getChildren())for(auto* child:root->getChildren())
                 if(auto* sweep=dynamic_cast<MeshSmeshSweepWidget*>(child->getPage()))
                     sweep->invalidatePartitionTasks();
+        });
+        connect(partition,&MeshSmeshPartitionWidget::autoDecomposeChanged,this,[this]{
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+                global->refreshDecomposeSummary();
+        });
+        connect(partition,&MeshSmeshPartitionWidget::autoPreviewRequested,this,[this,partition](MeshControlSelectionPresentation* presentation){
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+                global->previewAutomaticPlan(partition, presentation);
+        });
+        connect(partition,&MeshSmeshPartitionWidget::autoPreviewRestoreRequested,this,[this,partition](MeshControlSelectionPresentation* presentation){
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+                global->restoreAutomaticPreview(partition, presentation);
         });
     }
 }
@@ -8799,7 +9485,7 @@ void MeshModuleController::addSmeshSweep()
     if(!globalPage)return;
     if(globalPage->meshingDimension()!=3){QMessageBox::warning(nullptr,tr("扫掠网格"),tr("请先在整体剖分中选择三维体网格。"));return;}
     auto* page=new MeshSmeshSweepWidget();
-    const QString prefix=tr("扫掠网格");
+    const QString prefix=tr("扫掠/六面体设置");
     QSet<QString> names;
     for(auto* child:global->getChildren())names.insert(child->text(0));
     int number=1;
@@ -8823,7 +9509,7 @@ void MeshModuleController::addSmeshPartition()
     auto* node=findDirectChildByKind(root,"SmeshPartition");
     if(!node) {
         auto* page=new MeshSmeshPartitionWidget();bindSmeshPage(page);
-        node=new ProjectNode(tr("扫掠分块"),QUuid::createUuid().toString(),page);
+        node=new ProjectNode(tr("辅助分块"),QUuid::createUuid().toString(),page);
         node->setData(0,ProjectNode::RoleUuid,node->getUuid());node->setData(0,ProjectNode::RoleKind,"SmeshPartition");
         node->setData(0,ProjectNode::RoleModule,"Mesh");root->addChild(node);root->setExpanded(true);
         page->setMeshPlanIdentity(root->getUuid(),root->text(0));
@@ -8833,13 +9519,228 @@ void MeshModuleController::addSmeshPartition()
 
 void MeshModuleController::generateSmeshSubmesh(const QString& uuid)
 {
-    auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();auto* node=pm?pm->findNodeByUuid(uuid):nullptr;
+    auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
+    auto* node=uuid.isEmpty() && m_gridNode
+        ? findDirectChildByKind(m_gridNode, QStringLiteral("GlobalMeshing"))
+        : pm?pm->findNodeByUuid(uuid):nullptr;
     const bool singleVolume=node && node->data(0,ProjectNode::RoleKind).toString()=="SmeshVolumeSubmesh";
     for(auto* current=node;current;current=dynamic_cast<ProjectNode*>(current->parent()))
         if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(current->getPage())){
             global->generateSubmesh(singleVolume?uuid:QString());
             return;
         }
+}
+
+void MeshModuleController::generateSingleDomainSubmesh(const QString& uuid)
+{
+    auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
+    auto* node = pm ? pm->findNodeByUuid(uuid) : nullptr;
+    if (!node || node->data(0, ProjectNode::RoleKind).toString() != QStringLiteral("SmeshVolumeSubmesh"))
+        return;
+    for (auto* current = node; current; current = dynamic_cast<ProjectNode*>(current->parent())) {
+        if (auto* global = dynamic_cast<MeshGlobalMeshingWidget*>(current->getPage())) {
+            global->generateDomainSubmesh(uuid, node->getPage());
+            return;
+        }
+    }
+}
+
+void MeshModuleController::autoCreateDomainSubmeshes()
+{
+    if (!m_gridNode)
+        return;
+    auto* root = findDirectChildByKind(m_gridNode, QStringLiteral("GlobalMeshing"));
+    if (!root) {
+        onMeshGlobal();
+        root = findDirectChildByKind(m_gridNode, QStringLiteral("GlobalMeshing"));
+    }
+    auto* global = root ? dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()) : nullptr;
+    if (!global || global->meshingDimension() != 3) {
+        QMessageBox::information(nullptr, tr("按特征自动分域"), tr("请先在「整体剖分」中选择三维体网格。"));
+        return;
+    }
+    auto* pre = ServiceRegistry::instance().getService<PreProcessingService>();
+    auto snap = pre ? pre->nativeCadSnapshot() : std::shared_ptr<const NativeCadSnapshot>{};
+    if (!snap || snap->shape.IsNull() || snap->entities[3].Extent() <= 0) {
+        QMessageBox::warning(nullptr, tr("按特征自动分域"), tr("请先导入或创建三维实体几何模型。"));
+        return;
+    }
+
+    QVector<int> scopeIds;
+    if (!global->usesAllGeometry()) {
+        for (int id : global->selectedGeometryIds())
+            if (id > 0) scopeIds.push_back(id);
+    }
+    const QSet<int> reservedSweeps = sweptCadVolumeIds();
+    const int initialTargetFineness =
+        (snap->entities[3].Extent() >= 20 || snap->entities[2].Extent() >= 1000)
+            ? 0
+            : std::clamp(global->saveJson().value(QStringLiteral("smesh_fineness")).toInt(2), 0, 2);
+    MeshDomainClassificationResult classified =
+        MeshDomainClassifier::classify(*snap, scopeIds, reservedSweeps, initialTargetFineness);
+    if (classified.groups.isEmpty()) {
+        QMessageBox::information(nullptr, tr("按特征自动分域"), tr("当前可选范围内没有可分域的三维实体（可能已全部由扫掠任务占用）。"));
+        return;
+    }
+
+    QList<ProjectNode*> existingDomainNodes;
+    for (auto* child : root->getChildren()) {
+        if (child && child->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("SmeshVolumeSubmesh"))
+            existingDomainNodes.push_back(child);
+    }
+
+    QDialog dialog(global->isVisible() ? global : nullptr);
+    dialog.setWindowTitle(tr("按特征自动分域预览"));
+    dialog.resize(840, 460);
+    auto* layout = new QVBoxLayout(&dialog);
+
+    auto* densityRow = new QHBoxLayout();
+    densityRow->addWidget(new QLabel(tr("目标网格粗细："), &dialog));
+    auto* finenessCombo = new QComboBox(&dialog);
+    finenessCombo->addItem(tr("很粗（推荐大装配）"), 0);
+    finenessCombo->addItem(tr("粗"), 1);
+    finenessCombo->addItem(tr("标准"), 2);
+    const int comboIdx = finenessCombo->findData(initialTargetFineness);
+    if (comboIdx >= 0)
+        finenessCombo->setCurrentIndex(comboIdx);
+    densityRow->addWidget(finenessCombo);
+    densityRow->addStretch();
+    layout->addLayout(densityRow);
+
+    auto* intro = new QLabel(&dialog);
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    auto* table = new QTableWidget(&dialog);
+    table->setColumnCount(8);
+    table->setHorizontalHeaderLabels({
+        tr("节点名称"), tr("几何体数"), tr("特征类型"), tr("尺度范围"),
+        tr("建议最大 / 最小尺寸"), tr("细化程度"), tr("曲率细化"), tr("预估单元")
+    });
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+
+    const QStringList finenessNames{tr("很粗"), tr("粗"), tr("中等"), tr("细"), tr("很细")};
+    auto* stagedModeCheck = new QCheckBox(
+        tr("使用非共形分批快速模式（取消勾选「统一共享拓扑（Partition）」，相邻域不共节点，仅用于快速预览）"),
+        &dialog);
+    auto populatePreview = [&](int tf) {
+        classified = MeshDomainClassifier::classify(*snap, scopeIds, reservedSweeps, tf);
+        stagedModeCheck->setChecked(false);
+        intro->setText(
+            tr("已根据拓扑特征（规则六面体 / 简单扫掠 / 多孔板 / 复杂曲面）与几何尺度识别出以下 %1 个独立网格域（总预估单元约 %2）。\n"
+               "确认后将在「整体剖分」下创建对应的「体网格设置」树节点，所有参数均可独立修改，并支持单域快速增量生成。")
+                .arg(classified.groups.size()).arg(classified.totalEstimatedCells));
+        table->setRowCount(classified.groups.size());
+        for (int i = 0; i < classified.groups.size(); ++i) {
+            const auto& g = classified.groups[i];
+            auto* nameItem = new QTableWidgetItem(g.name);
+            nameItem->setToolTip(g.summary);
+            table->setItem(i, 0, nameItem);
+            table->setItem(i, 1, new QTableWidgetItem(QString::number(g.solidUiIds.size())));
+            table->setItem(i, 2, new QTableWidgetItem(MeshDomainClassifier::domainClassName(g.domainClass)));
+            table->setItem(i, 3, new QTableWidgetItem(QStringLiteral("%1 ~ %2").arg(g.minExtent, 0, 'g', 4).arg(g.maxExtent, 0, 'g', 4)));
+            const QString minText = (g.recommendedMinMode == 1)
+                ? QString::number(g.recommendedMinSize, 'g', 4)
+                : tr("自动");
+            table->setItem(i, 4, new QTableWidgetItem(QStringLiteral("%1 / %2")
+                                                        .arg(g.recommendedMaxSize, 0, 'g', 4)
+                                                        .arg(minText)));
+            table->setItem(i, 5, new QTableWidgetItem(finenessNames.value(std::clamp(g.recommendedFineness, 0, 4))));
+            const QString curvLabel = g.recommendedSurfaceCurvature == 0
+                ? tr("关闭")
+                : (g.recommendedFineness == 0 ? tr("启用（很粗防孔爆）") : tr("启用"));
+            table->setItem(i, 6, new QTableWidgetItem(curvLabel));
+            table->setItem(i, 7, new QTableWidgetItem(QString::number(g.estimatedCells)));
+        }
+    };
+    populatePreview(initialTargetFineness);
+    connect(finenessCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog,
+            [&](int idx) {
+                populatePreview(finenessCombo->itemData(idx).toInt());
+            });
+    layout->addWidget(table, 1);
+
+    auto* replaceCheck = new QCheckBox(
+        tr("替换现有的 %1 个「体网格设置」节点").arg(existingDomainNodes.size()), &dialog);
+    replaceCheck->setChecked(!existingDomainNodes.isEmpty());
+    replaceCheck->setVisible(!existingDomainNodes.isEmpty());
+    layout->addWidget(replaceCheck);
+    layout->addWidget(stagedModeCheck);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("创建分域节点"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    if (replaceCheck->isChecked()) {
+        for (ProjectNode* oldNode : existingDomainNodes) {
+            if (oldNode) removeSmeshNode(oldNode->getUuid());
+        }
+    }
+
+    QSet<QString> usedNames;
+    for (auto* child : root->getChildren())
+        usedNames.insert(child->text(0));
+
+    auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
+    ProjectNode* firstCreated = nullptr;
+    bool hasComplexCurved = false;
+    for (const auto& g : classified.groups) {
+        if (g.domainClass == MeshDomainClass::ComplexCurved)
+            hasComplexCurved = true;
+        QString nodeName = g.name;
+        int suffix = 2;
+        while (usedNames.contains(nodeName))
+            nodeName = QStringLiteral("%1-%2").arg(g.name).arg(suffix++);
+        usedNames.insert(nodeName);
+
+        auto* page = new MeshSmeshSubmeshWidget(3);
+        bindSmeshPage(page);
+        auto* node = new ProjectNode(nodeName, QUuid::createUuid().toString(), page);
+        node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+        node->setData(0, ProjectNode::RoleKind, QStringLiteral("SmeshVolumeSubmesh"));
+        node->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
+        root->addChild(node);
+        page->applyDomainPreset(nodeName, g.solidUiIds, g.recommendedMaxSize,
+                                g.recommendedMinMode, g.recommendedMinSize,
+                                g.recommendedFineness, g.recommendedSurfaceCurvature,
+                                g.recommendedAlgorithmMode, g.recommendedOptimize);
+        node->setText(0, page->settings().name);
+        if (!firstCreated)
+            firstCreated = node;
+    }
+
+    root->setExpanded(true);
+    bool enabledFallbackForCurved = false;
+    if (hasComplexCurved && !global->allowTetFallback()) {
+        global->setAllowTetFallback(true);
+        enabledFallbackForCurved = true;
+    }
+    bool disabledPartitionForStaged = false;
+    if (stagedModeCheck->isChecked() && global->autoPartition()) {
+        global->setAutoPartition(false);
+        disabledPartitionForStaged = true;
+    }
+    global->invalidateAutomaticPreviewCache();
+    if (pm && firstCreated)
+        pm->setCurrentItem(firstCreated);
+    if (auto* out = ServiceRegistry::instance().getService<OutputService>()) {
+        if (enabledFallbackForCurved)
+            out->outputLog(tr("检测到复杂曲面域，已自动勾选「允许四面体回退」以支持混合网格划分。"));
+        if (disabledPartitionForStaged)
+            out->outputLog(tr("已切换为按域独立分批调度（取消勾选「统一共享拓扑（Partition）」）；若需相邻域严格共节点，可在「整体剖分」中手动重新勾选。"));
+        out->outputLog(tr("已自动创建 %1 个体网格分域节点（总计 %2 个几何体，预估总单元 %3）：点击任意节点可调参或执行“仅生成此域（增量）”。")
+                           .arg(classified.groups.size()).arg(classified.solids.size()).arg(classified.totalEstimatedCells));
+    }
 }
 
 void MeshModuleController::removeSmeshNode(const QString& uuid)
@@ -8854,6 +9755,9 @@ void MeshModuleController::removeSmeshNode(const QString& uuid)
     }
     if(node->data(0,ProjectNode::RoleKind).toString()=="SmeshPartition") {
         MeshSmeshWorkflowState::replacePartitionRulesForPlan(parent->getUuid(),{});
+        MeshSmeshWorkflowState::setAutoDecomposeConfigForPlan(parent->getUuid(),{});
+        if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(parent->getPage()))
+            global->refreshDecomposeSummary();
         for(auto* sibling:parent->getChildren())if(auto* sweep=dynamic_cast<MeshSmeshSweepWidget*>(sibling->getPage()))
             sweep->invalidatePartitionTasks();
     }
@@ -8906,6 +9810,7 @@ bool MeshModuleController::collectSmeshWorkflow(const QString& meshUuid,SmeshWor
     // Detect duplicate ownership before filtering out tasks with no valid
     // direction. An unconfigured row must also belong to only one node.
     QSet<QString> sweepAssignments;
+    QSet<int> regionalMethodAssigned;
     std::function<bool(ProjectNode*,QString)> walk=[&](ProjectNode* node,QString parentUuid){
         for(auto* child:node->getChildren()) {
             if(auto* page=dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
@@ -8919,6 +9824,22 @@ bool MeshModuleController::collectSmeshWorkflow(const QString& meshUuid,SmeshWor
                 for(int id:sub.entityIds){SmeshEntityReference ref;if(!capture(sub.dimension,id,ref))return false;sub.entities.push_back(ref);}
                 settings.submeshes.push_back(sub);if(!walk(child,sub.uuid))return false;
             } else if(auto* page=dynamic_cast<MeshSmeshSweepWidget*>(child->getPage())) {
+                for (const auto& rm : page->regionalMethods()) {
+                    if (rm.volumeUiId <= 0) continue;
+                    if (regionalMethodAssigned.contains(rm.volumeUiId)) {
+                        error = tr("几何体 %1 被多个扫掠/六面体设置重复指定了目标算法。").arg(rm.volumeUiId);
+                        return false;
+                    }
+                    regionalMethodAssigned.insert(rm.volumeUiId);
+                    SmeshRegionalMethodSettings item;
+                    item.name = page->settings().name;
+                    item.volumeUiId = rm.volumeUiId;
+                    if (!capture(3, rm.volumeUiId, item.volume)) return false;
+                    item.algorithmMode = rm.algorithmMode;
+                    item.allowAutoDecompose = rm.allowAutoDecompose;
+                    item.maxSize = rm.maxSize > 0.0 ? rm.maxSize : -1.0;
+                    settings.regionalMethods.push_back(item);
+                }
                 // All sweep nodes belong to the same conforming parent mesh.
                 // A newly created, still empty node does not invalidate
                 // other configured nodes. Per-node layer/size parameters are
@@ -9125,6 +10046,8 @@ bool MeshModuleController::collectSmeshWorkflow(const QString& meshUuid,SmeshWor
         if (!MeshEntityIdParser::parseEntityIds(rule.edgeIds, ids, parseErr) || ids.isEmpty())
             continue;
         SmeshSubmeshSettings sub;
+        sub.uuid = QStringLiteral("edge-control-%1").arg(settings.submeshes.size());
+        sub.name = tr("边网格控制");
         sub.parentUuid = root->getUuid();
         sub.dimension = 1;
         sub.edgeSegments = rule.divisions;
@@ -9152,6 +10075,8 @@ bool MeshModuleController::collectSmeshWorkflow(const QString& meshUuid,SmeshWor
         if (!hasSpecial)
             continue;
         SmeshSubmeshSettings sub;
+        sub.uuid = QStringLiteral("face-control-%1").arg(settings.submeshes.size());
+        sub.name = tr("面网格控制");
         sub.parentUuid = root->getUuid();
         sub.dimension = 2;
         if (rule.minimumSizeMode == 1 && rule.manualMinimumSize > 0.0)

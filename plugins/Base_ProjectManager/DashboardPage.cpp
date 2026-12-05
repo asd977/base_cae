@@ -2,6 +2,7 @@
 #include <ContextMenuHub.h>
 #include <EventManager.h>
 #include <PublicConstants.h>
+#include <QCoreApplication>
 #include <QMenu>
 #include <QTreeWidget>
 
@@ -131,8 +132,14 @@ void DashboardPage::refreshDashboard()
             QPushButton* btn = new QPushButton(info.text, m_scrollContainer);
             btn->setIcon(QIcon(info.iconPath));
             btn->setCursor(Qt::PointingHandCursor);
-            connect(btn, &QPushButton::clicked, this, [info]() {
+            connect(btn, &QPushButton::clicked, this, [this, info]() {
                 EventManager::instance().sendEvent(info.event);
+                if (info.event == PublicConstants::kEventQuitApp) {
+                    if (QWidget* topWin = window())
+                        topWin->close();
+                    else
+                        QCoreApplication::quit();
+                }
             });
             m_actionsLayout->addWidget(btn, row, col);
             col++;
@@ -164,7 +171,12 @@ void DashboardPage::refreshDashboard()
                 btn->setIcon(act->icon());
             }
             btn->setCursor(Qt::PointingHandCursor);
-            connect(btn, &QPushButton::clicked, act, &QAction::trigger);
+            if (QMenu* subMenu = act->menu()) {
+                subMenu->setParent(btn, subMenu->windowFlags());
+                btn->setMenu(subMenu);
+            } else {
+                connect(btn, &QPushButton::clicked, act, &QAction::trigger);
+            }
             m_actionsLayout->addWidget(btn, row, col);
 
             col++;

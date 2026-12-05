@@ -39,6 +39,18 @@
 #include <QVariant>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QTimer>
+#include <QStatusBar>
+#include <QPushButton>
+#include <QProgressBar>
+#include <QElapsedTimer>
+#include <services/VisualWidgetService.h>
+#include <PickManager.h>
+#include <QTextEdit>
+#include <QShortcut>
+#include <QPlainTextEdit>
+#include <QLineEdit>
+#include <QAbstractSpinBox>
 
 // SARibbon
 #include "SARibbonApplicationButton.h"
@@ -334,6 +346,63 @@ UiFrame::UiFrame(QWidget* parent, SARibbonMainWindowStyles style)
                                              {
                                                  this->storeUiState();
                                              });
+
+    // 常驻状态栏求解进度与一键停止条（空闲自动隐藏）
+    {
+        auto* bar = statusBar();
+        auto* solverBar = new QWidget(bar);
+        auto* sLayout = new QHBoxLayout(solverBar);
+        sLayout->setContentsMargins(6, 0, 6, 0);
+        sLayout->setSpacing(8);
+
+        auto* progress = new QProgressBar(solverBar);
+        progress->setRange(0, 0);
+        progress->setFixedSize(110, 14);
+        auto* label = new QLabel(QStringLiteral("正在计算..."), solverBar);
+        auto* stopBtn = new QPushButton(QStringLiteral("停止计算"), solverBar);
+        stopBtn->setFixedHeight(20);
+        stopBtn->setStyleSheet(QStringLiteral(
+            "QPushButton { background-color: #d9363e; color: white; border: none; border-radius: 3px; padding: 0 8px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #ff4d4f; }"));
+        sLayout->addWidget(progress);
+        sLayout->addWidget(label);
+        sLayout->addWidget(stopBtn);
+        solverBar->hide();
+        bar->addPermanentWidget(solverBar);
+
+        auto* elapsed = new QElapsedTimer();
+        auto* tickTimer = new QTimer(this);
+        tickTimer->setInterval(1000);
+        auto* activeName = new QString();
+
+        connect(tickTimer, &QTimer::timeout, this, [label, elapsed, activeName]() {
+            const qint64 secs = elapsed->elapsed() / 1000;
+            const qint64 mm = secs / 60;
+            const qint64 ss = secs % 60;
+            label->setText(QStringLiteral("正在计算：%1（已耗时 %2:%3）")
+                               .arg(*activeName)
+                               .arg(mm, 2, 10, QLatin1Char('0'))
+                               .arg(ss, 2, 10, QLatin1Char('0')));
+        });
+        connect(stopBtn, &QPushButton::clicked, this, []() {
+            EventManager::instance().sendEvent(QStringLiteral("solver.process.stop_request"));
+        });
+        EventManager::instance().registerHandler(
+            QStringLiteral("solver.process.started"), this,
+            [solverBar, label, elapsed, tickTimer, activeName](const QVariantMap& data) {
+                *activeName = data.value(QStringLiteral("name"), QStringLiteral("有限元计算")).toString();
+                elapsed->start();
+                label->setText(QStringLiteral("正在计算：%1（已耗时 00:00）").arg(*activeName));
+                solverBar->show();
+                tickTimer->start();
+            });
+        auto hideSolverBar = [solverBar, tickTimer](const QVariantMap&) {
+            tickTimer->stop();
+            solverBar->hide();
+        };
+        EventManager::instance().registerHandler(QStringLiteral("solver.process.finished"), this, hideSolverBar);
+        EventManager::instance().registerHandler(PublicConstants::kEventSolverFinished, this, hideSolverBar);
+    }
 
     // 2. 如果你使用的是 ads::CDockManager，它会接管中央区域
     // 你需要针对 Dock 容器设置，否则背景会被覆盖
@@ -1443,11 +1512,60 @@ void UiFrame::buildRibbonAppButton()
     auto* actSave = makeAction(this, ":/resources/menu/minimal/app-save.svg", "保存工程");
     auto* actExit = makeAction(this, ":/resources/menu/minimal/app-exit.svg", "退出");
 
+    actNew->setShortcut(QKeySequence::New);
+    actOpen->setShortcut(QKeySequence::Open);
+    actSave->setShortcut(QKeySequence::Save);
+    actNew->setShortcutContext(Qt::WindowShortcut);
+    actOpen->setShortcutContext(Qt::WindowShortcut);
+    actSave->setShortcutContext(Qt::WindowShortcut);
+    addAction(actNew);
+    addAction(actOpen);
+    addAction(actSave);
+
     m_applicationMenu->addAction(actNew);
     m_applicationMenu->addAction(actOpen);
     m_applicationMenu->addAction(actSave);
     m_applicationMenu->addSeparator();
     m_applicationMenu->addAction(actExit);
+
+    auto isTextInputFocused = []() -> bool {
+        QWidget* fw = QApplication::focusWidget();
+        return fw && (qobject_cast<QLineEdit*>(fw) || qobject_cast<QTextEdit*>(fw) ||
+                      qobject_cast<QPlainTextEdit*>(fw) || qobject_cast<QAbstractSpinBox*>(fw));
+    };
+
+    auto* scUndo = new QShortcut(QKeySequence::Undo, this);
+    scUndo->setContext(Qt::WindowShortcut);
+    connect(scUndo, &QShortcut::activated, this, [isTextInputFocused]() {
+        if (!isTextInputFocused())
+            EventManager::instance().sendEvent(PublicConstants::kActionGeomUndo);
+    });
+
+    auto* scRedo = new QShortcut(QKeySequence::Redo, this);
+    scRedo->setContext(Qt::WindowShortcut);
+    connect(scRedo, &QShortcut::activated, this, [isTextInputFocused]() {
+        if (!isTextInputFocused())
+            EventManager::instance().sendEvent(PublicConstants::kActionGeomRedo);
+    });
+
+    auto* scFit = new QShortcut(QKeySequence(Qt::Key_Space), this);
+    scFit->setContext(Qt::WindowShortcut);
+    connect(scFit, &QShortcut::activated, this, [isTextInputFocused]() {
+        QWidget* fw = QApplication::focusWidget();
+        if (isTextInputFocused() || (fw && qobject_cast<QAbstractButton*>(fw)))
+            return;
+        if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+            visual->resetCamera(true);
+    });
+
+    auto* scEsc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    scEsc->setContext(Qt::WindowShortcut);
+    connect(scEsc, &QShortcut::activated, this, [isTextInputFocused]() {
+        if (isTextInputFocused())
+            return;
+        if (PickManager::instance().hasActivePolygon())
+            PickManager::instance().cancelActivePolygon();
+    });
 
     bindEvent(this, actNew, PublicConstants::kActionNewProject);
     bindEvent(this, actOpen, PublicConstants::kActionOpenProject);
@@ -2057,17 +2175,25 @@ void UiFrame::buildRibbonTabs()
                 makeAction(this, ":/resources/menu/minimal/post-curve.svg", "&曲线");
             auto* actComparison =
                 makeAction(this, ":/resources/menu/minimal/post-curve.svg", "工况对比");
+            auto* actProbe =
+                makeAction(this, ":/resources/menu/minimal/post-config.svg", "&点探针");
+            auto* actExport =
+                makeAction(this, ":/resources/menu/minimal/app-save.svg", "&数据导出");
 
             addActionToPanel(panel, actIso, 3);
             addActionToPanel(panel, actIsoS, 3);
             addActionToPanel(panel, actXY, 3);
             addActionToPanel(panel, actComparison, 3);
+            addActionToPanel(panel, actProbe, 2);
+            addActionToPanel(panel, actExport, 2);
 
             bindEvent(this, actIso, PublicConstants::kActionPostProcessIsosurface);
             bindEvent(this, actIsoS,
                       PublicConstants::kActionPostProcessIsosurfaceSegmentation);
             bindEvent(this, actXY, PublicConstants::kActionPostProcessXyPlot);
             bindEvent(this, actComparison, PublicConstants::kActionPostProcessComparison);
+            bindEvent(this, actProbe, PublicConstants::kActionPostProcessPickPhysical);
+            bindEvent(this, actExport, PublicConstants::kActionPostProcessDataExport);
         }
 
     }

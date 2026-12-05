@@ -70,6 +70,16 @@ public:
 
     bool showingGeometry() const { return m_mode != MeshDisplayMode::Result; }
 
+    void setSelectionHighlightEnabled(bool enabled)
+    {
+        m_highlightEnabled = enabled;
+        if (!enabled) {
+            if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>())
+                geometry->clearEntityHighlight();
+        }
+        syncHighlight();
+    }
+
     void enter(bool showReferenceMesh = false)
     {
         if (m_active)
@@ -274,7 +284,7 @@ private:
     {
         if (!m_active || !m_selectionDefined) return;
         if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>()) {
-            if (showingGeometry() && !m_selectedIds.isEmpty())
+            if (m_highlightEnabled && showingGeometry() && !m_selectedIds.isEmpty())
                 geometry->highlightEntities(m_selectionDimension, m_selectedIds, false);
             else
                 geometry->clearEntityHighlight();
@@ -312,6 +322,7 @@ private:
     ActorState m_trialPreview;
     QPointer<QComboBox> m_selector;
     bool m_selectionDefined = false;
+    bool m_highlightEnabled = true;
     int m_selectionDimension = 3;
     QList<int> m_selectedIds;
 };

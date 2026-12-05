@@ -10,4 +10,7 @@ or configure CMake with:
 
     -DCAE_SLOPE_ENGINE_EXECUTABLE=<absolute path to SlopeEngine.exe>
 
-The build deploys it to runtime/solver/SlopeEngine/SlopeEngine.exe.
+To copy the executable into the build runtime's solver/SlopeEngine directory,
+run the explicit deployment target:
+
+    cmake --build <build-directory> --target CAE_DEPLOY_SLOPE_ENGINE

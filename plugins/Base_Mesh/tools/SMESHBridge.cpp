@@ -12,8 +12,11 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepClass3d.hxx>
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
+#include <Message_ProgressIndicator.hxx>
 #include <gp_Vec.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
@@ -24,6 +27,7 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Shell.hxx>
 #include <TopoDS_Solid.hxx>
 
 #include <SMDS_Mesh.hxx>
@@ -39,17 +43,22 @@
 #include <SMESH_Hypothesis.hxx>
 #include <SMESH_Mesh.hxx>
 #include <SMESH_MeshEditor.hxx>
+#include <SMESH_MesherHelper.hxx>
 #include <SMESH_HypoFilter.hxx>
 #include <SMESHDS_Mesh.hxx>
 #include <StdMeshers_Cartesian_3D.hxx>
 #include <StdMeshers_CartesianParameters3D.hxx>
+#include <StdMeshers_CompositeHexa_3D.hxx>
+#include <StdMeshers_Hexa_3D.hxx>
 #include <StdMeshers_LocalLength.hxx>
 #include <StdMeshers_MEFISTO_2D.hxx>
+#include <StdMeshers_NumberOfLayers.hxx>
 #include <StdMeshers_NumberOfSegments.hxx>
 #include <StdMeshers_Prism_3D.hxx>
 #include <StdMeshers_Projection_1D2D.hxx>
 #include <StdMeshers_ProjectionSource2D.hxx>
 #include <StdMeshers_Quadrangle_2D.hxx>
+#include <StdMeshers_RadialPrism_3D.hxx>
 #include <StdMeshers_Regular_1D.hxx>
 #include <StdMeshers_ViscousLayers.hxx>
 #include <StdMeshers_ViscousLayers2D.hxx>
@@ -102,6 +111,101 @@
 
 namespace
 {
+std::atomic<bool> g_netgenCancelRequested{false};
+// Do not take ComputeLock from the UI thread: the worker owns it for the
+// entire native Compute. Guard only the lifetime of active engine/mesh/algo handles.
+std::mutex g_activeNetgenMutex;
+SMESH_Gen* g_activeGen = nullptr;
+SMESH_Mesh* g_activeMesh = nullptr;
+TopoDS_Shape g_activeShape;
+std::vector<SMESH_Algo*> g_activeNetgenAlgos;
+
+void checkNativeCancel(const char* stage)
+{
+    if (g_netgenCancelRequested.load(std::memory_order_acquire))
+        throw std::runtime_error(std::string("SMESH_CANCELLED: ") + (stage ? stage : "cancelled"));
+}
+
+class NativeCancelProgressIndicator final : public Message_ProgressIndicator
+{
+public:
+    Standard_Boolean UserBreak() override
+    {
+        return g_netgenCancelRequested.load(std::memory_order_acquire) ? Standard_True : Standard_False;
+    }
+protected:
+    void Show(const Message_ProgressScope&, const Standard_Boolean) override {}
+};
+
+// SALOME's SMESH_Gen::CancelCompute() sets _compute_canceled to abort the outer
+// submesh loop, while each SMESH_Algo::CancelCompute() signals the active engine
+// (including NETGEN's netgen::multithread.terminate).
+void cancelActiveNetgenAlgorithms()
+{
+    std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+    if (g_activeGen && g_activeMesh && !g_activeShape.IsNull())
+        g_activeGen->CancelCompute(*g_activeMesh, g_activeShape);
+    for (SMESH_Algo* algorithm : g_activeNetgenAlgos)
+        if (algorithm) algorithm->CancelCompute();
+}
+
+class NativeNetgenCancellationScope
+{
+public:
+    NativeNetgenCancellationScope(SMESH_Gen* gen, SMESH_Mesh* mesh, const TopoDS_Shape& shape,
+                                  const std::vector<std::unique_ptr<SMESH_Hypothesis>>& hypotheses)
+    {
+        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+        g_activeGen = gen;
+        g_activeMesh = mesh;
+        g_activeShape = shape;
+        for (const auto& hypothesis : hypotheses) {
+            if (SMESH_Algo* algorithm = dynamic_cast<SMESH_Algo*>(hypothesis.get()))
+                g_activeNetgenAlgos.push_back(algorithm);
+        }
+        // A cancel arriving during geometry setup must also reach SMESH_Gen and all algorithms.
+        if (g_netgenCancelRequested.load(std::memory_order_acquire)) {
+            if (g_activeGen && g_activeMesh && !g_activeShape.IsNull())
+                g_activeGen->CancelCompute(*g_activeMesh, g_activeShape);
+            for (SMESH_Algo* algorithm : g_activeNetgenAlgos)
+                if (algorithm) algorithm->CancelCompute();
+        }
+    }
+    void updateShape(const TopoDS_Shape& shape)
+    {
+        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+        g_activeShape = shape;
+        if (g_netgenCancelRequested.load(std::memory_order_acquire)) {
+            if (g_activeGen && g_activeMesh && !g_activeShape.IsNull())
+                g_activeGen->CancelCompute(*g_activeMesh, g_activeShape);
+            for (SMESH_Algo* algorithm : g_activeNetgenAlgos)
+                if (algorithm) algorithm->CancelCompute();
+        }
+    }
+    ~NativeNetgenCancellationScope()
+    {
+        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+        g_activeGen = nullptr;
+        g_activeMesh = nullptr;
+        g_activeShape.Nullify();
+        g_activeNetgenAlgos.clear();
+    }
+    NativeNetgenCancellationScope(const NativeNetgenCancellationScope&) = delete;
+    NativeNetgenCancellationScope& operator=(const NativeNetgenCancellationScope&) = delete;
+};
+
+template <typename... Args>
+bool runCancellableCompute(SMESH_Gen* gen, SMESH_Mesh& mesh, const TopoDS_Shape& shape,
+                           NativeNetgenCancellationScope& cancelScope, Args&&... args)
+{
+    checkNativeCancel("cancelled before SMESH Compute");
+    gen->PrepareCompute(mesh, shape);
+    cancelScope.updateShape(shape);
+    const bool ok = gen->Compute(mesh, shape, std::forward<Args>(args)...);
+    checkNativeCancel("SMESH Compute cancelled");
+    return ok;
+}
+
 // Some newer NETGENPlugin builds expose NETGENPlugin_Hypothesis::SetNbThreads,
 // while the Windows standalone SMESH 9.9.x packages often do not. Select
 // this at compile time against the actually installed header. Do NOT run
@@ -141,6 +245,345 @@ bool configureNativeNetgenThreads(Hypothesis* hyp, const int count)
         (void)count;
         return false;
     }
+}
+
+void configureNetgenOptSteps(NETGENPlugin_Hypothesis* hyp, const int fineness)
+{
+    if (!hyp) return;
+    const int steps = (fineness == NETGENPlugin_Hypothesis::VeryCoarse) ? 1
+                    : (fineness == NETGENPlugin_Hypothesis::Coarse) ? 2 : 3;
+    hyp->SetNbSurfOptSteps(steps);
+    hyp->SetNbVolOptSteps(steps);
+}
+
+bool triMinSineForQuadSplit(const gp_Vec& a, const gp_Vec& b, const gp_Vec& c, const gp_Vec& refN, double& minSine)
+{
+    const gp_Vec e01 = b - a;
+    const gp_Vec e12 = c - b;
+    const gp_Vec e20 = a - c;
+    const double l01 = e01.Magnitude();
+    const double l12 = e12.Magnitude();
+    const double l20 = e20.Magnitude();
+    if (l01 <= 1.0e-12 || l12 <= 1.0e-12 || l20 <= 1.0e-12)
+        return false;
+    const gp_Vec triN = e01.Crossed(c - a);
+    const double triArea2 = triN.Magnitude();
+    if (triArea2 <= 1.0e-18 || triN.Dot(refN) <= 0.0)
+        return false;
+    minSine = std::min({
+        triArea2 / (l01 * l20),
+        triArea2 / (l01 * l12),
+        triArea2 / (l12 * l20)
+    });
+    return true;
+}
+
+bool chooseBestQuadSplitDiag13(const gp_Vec p[4], const gp_Vec& refN)
+{
+    double s13a = -1.0, s13b = -1.0;
+    const bool ok13 = triMinSineForQuadSplit(p[0], p[1], p[2], refN, s13a) &&
+                      triMinSineForQuadSplit(p[0], p[2], p[3], refN, s13b);
+    double s24a = -1.0, s24b = -1.0;
+    const bool ok24 = triMinSineForQuadSplit(p[1], p[2], p[3], refN, s24a) &&
+                      triMinSineForQuadSplit(p[1], p[3], p[0], refN, s24b);
+    const double score13 = ok13 ? std::min(s13a, s13b) : -1.0;
+    const double score24 = ok24 ? std::min(s24a, s24b) : -1.0;
+    return score13 >= score24;
+}
+
+int repairConcaveSweepSourceQuads(SMESH_Mesh* mesh, const TopoDS_Shape& sourceFace,
+                                  double minCornerJacThreshold = 0.20)
+{
+    if (!mesh || sourceFace.IsNull() || sourceFace.ShapeType() != TopAbs_FACE)
+        return 0;
+    auto* sub = mesh->GetSubMesh(sourceFace);
+    if (!sub || !sub->IsMeshComputed())
+        return 0;
+    auto* subDS = sub->GetSubMeshDS();
+    if (!subDS)
+        return 0;
+
+    auto nodeVec = [](const SMDS_MeshNode* n) { return gp_Vec(n->X(), n->Y(), n->Z()); };
+    const bool isPlanar =
+        BRepAdaptor_Surface(TopoDS::Face(sourceFace), false).GetType() == GeomAbs_Plane;
+
+    gp_Vec faceAvgNormal(0.0, 0.0, 0.0);
+    if (isPlanar)
+    {
+        auto it = subDS->GetElements();
+        while (it->more())
+        {
+            const SMDS_MeshElement* elem = it->next();
+            if (!elem || elem->GetType() != SMDSAbs_Face) continue;
+            const int n = elem->NbCornerNodes();
+            if (n < 3) continue;
+            const gp_Vec p0 = nodeVec(elem->GetNode(0));
+            const gp_Vec p1 = nodeVec(elem->GetNode(1));
+            const gp_Vec p2 = nodeVec(elem->GetNode(2));
+            faceAvgNormal += (p1 - p0).Crossed(p2 - p0);
+        }
+    }
+
+    TIDSortedElemSet badDiag13;
+    TIDSortedElemSet badDiag24;
+    {
+        auto it = subDS->GetElements();
+        while (it->more())
+        {
+            const SMDS_MeshElement* elem = it->next();
+            if (!elem || elem->GetType() != SMDSAbs_Face || elem->NbCornerNodes() != 4)
+                continue;
+            const gp_Vec p[4] = {
+                nodeVec(elem->GetNode(0)),
+                nodeVec(elem->GetNode(1)),
+                nodeVec(elem->GetNode(2)),
+                nodeVec(elem->GetNode(3))
+            };
+            gp_Vec c[4];
+            gp_Vec sumC(0.0, 0.0, 0.0);
+            for (int k = 0; k < 4; ++k)
+            {
+                c[k] = (p[(k + 1) & 3] - p[k]).Crossed(p[(k + 3) & 3] - p[k]);
+                sumC += c[k];
+            }
+            gp_Vec refN = (isPlanar && faceAvgNormal.Magnitude() > 1.0e-18) ? faceAvgNormal : sumC;
+            const double refMag = refN.Magnitude();
+            if (refMag <= 1.0e-18)
+            {
+                badDiag13.insert(elem);
+                continue;
+            }
+            refN /= refMag;
+
+            double minCornerJac = 1.0;
+            for (int k = 0; k < 4; ++k)
+            {
+                const double lNext = (p[(k + 1) & 3] - p[k]).Magnitude();
+                const double lPrev = (p[(k + 3) & 3] - p[k]).Magnitude();
+                const double denom = lNext * lPrev;
+                const double jac = (denom > 1.0e-18) ? (c[k].Dot(refN) / denom) : -1.0;
+                minCornerJac = std::min(minCornerJac, jac);
+            }
+            if (minCornerJac > minCornerJacThreshold)
+                continue;
+
+            if (chooseBestQuadSplitDiag13(p, refN))
+                badDiag13.insert(elem);
+            else
+                badDiag24.insert(elem);
+        }
+    }
+
+    const int repairedCount = static_cast<int>(badDiag13.size() + badDiag24.size());
+    if (repairedCount > 0)
+    {
+        SMESH_MeshEditor editor(mesh);
+        if (!badDiag13.empty())
+            editor.QuadToTri(badDiag13, true);
+        if (!badDiag24.empty())
+            editor.QuadToTri(badDiag24, false);
+    }
+    return repairedCount;
+}
+
+double computeHexMinScaledJacobian(const SMDS_MeshElement* hex)
+{
+    if (!hex || hex->NbCornerNodes() != 8)
+        return 1.0;
+    const auto& order = SMDS_MeshCell::toVtkOrder(hex->GetVtkType());
+    gp_Vec p[8];
+    for (int v = 0; v < 8; ++v)
+    {
+        const SMDS_MeshNode* n = hex->GetNode(order.empty() ? v : order.at(v));
+        if (!n) return -1.0;
+        p[v] = gp_Vec(n->X(), n->Y(), n->Z());
+    }
+    auto cornerJac = [](const gp_Vec& a, const gp_Vec& b, const gp_Vec& c) -> double
+    {
+        const double denom = a.Magnitude() * b.Magnitude() * c.Magnitude();
+        if (!(denom > 1.0e-18)) return -1.0;
+        return a.Crossed(b).Dot(c) / denom;
+    };
+    const double j0 = cornerJac(p[1] - p[0], p[3] - p[0], p[4] - p[0]);
+    const double j1 = cornerJac(p[2] - p[1], p[0] - p[1], p[5] - p[1]);
+    const double j2 = cornerJac(p[3] - p[2], p[1] - p[2], p[6] - p[2]);
+    const double j3 = cornerJac(p[0] - p[3], p[2] - p[3], p[7] - p[3]);
+    const double j4 = cornerJac(p[7] - p[4], p[5] - p[4], p[0] - p[4]);
+    const double j5 = cornerJac(p[4] - p[5], p[6] - p[5], p[1] - p[5]);
+    const double j6 = cornerJac(p[5] - p[6], p[7] - p[6], p[2] - p[6]);
+    const double j7 = cornerJac(p[6] - p[7], p[4] - p[7], p[3] - p[7]);
+    const gp_Vec e1 = (p[1] - p[0]) + (p[2] - p[3]) + (p[5] - p[4]) + (p[6] - p[7]);
+    const gp_Vec e2 = (p[3] - p[0]) + (p[2] - p[1]) + (p[7] - p[4]) + (p[6] - p[5]);
+    const gp_Vec e3 = (p[4] - p[0]) + (p[5] - p[1]) + (p[6] - p[2]) + (p[7] - p[3]);
+    const double jc = cornerJac(e1, e2, e3);
+    return std::min({j0, j1, j2, j3, j4, j5, j6, j7, jc});
+}
+
+int repairNegativeJacobianSweepHexColumns(SMESH_Mesh* mesh,
+                                          const TopoDS_Shape& solid,
+                                          const TopoDS_Shape& sourceFace,
+                                          int layers)
+{
+    if (!mesh || solid.IsNull() || sourceFace.IsNull())
+        return 0;
+    auto* solidSub = mesh->GetSubMesh(solid);
+    auto* sourceSub = mesh->GetSubMesh(sourceFace);
+    if (!solidSub || !sourceSub || !solidSub->IsMeshComputed() || !sourceSub->IsMeshComputed())
+        return 0;
+    auto* solidDS = solidSub->GetSubMeshDS();
+    auto* sourceDS = sourceSub->GetSubMeshDS();
+    if (!solidDS || !sourceDS)
+        return 0;
+
+    std::vector<const SMDS_MeshElement*> badHexes;
+    {
+        auto it = solidDS->GetElements();
+        while (it->more())
+        {
+            const SMDS_MeshElement* elem = it->next();
+            if (!elem || elem->GetType() != SMDSAbs_Volume || elem->NbCornerNodes() != 8)
+                continue;
+            const double jac = computeHexMinScaledJacobian(elem);
+            if (!std::isfinite(jac) || jac <= 1.0e-6)
+                badHexes.push_back(elem);
+        }
+    }
+    if (badHexes.empty())
+        return 0;
+
+    using QuadKey = std::array<smIdType, 4>;
+    auto makeQuadKey = [](smIdType a, smIdType b, smIdType c, smIdType d) -> QuadKey
+    {
+        QuadKey k{a, b, c, d};
+        std::sort(k.begin(), k.end());
+        return k;
+    };
+
+    std::map<QuadKey, const SMDS_MeshElement*> sourceQuadByNodes;
+    {
+        auto it = sourceDS->GetElements();
+        while (it->more())
+        {
+            const SMDS_MeshElement* f = it->next();
+            if (!f || f->GetType() != SMDSAbs_Face || f->NbCornerNodes() != 4)
+                continue;
+            const QuadKey k = makeQuadKey(f->GetNode(0)->GetID(), f->GetNode(1)->GetID(),
+                                          f->GetNode(2)->GetID(), f->GetNode(3)->GetID());
+            sourceQuadByNodes[k] = f;
+        }
+    }
+    if (sourceQuadByNodes.empty())
+        return 0;
+
+    static constexpr int kHexFaces[6][4] = {
+        {0, 1, 2, 3}, {4, 5, 6, 7},
+        {0, 1, 5, 4}, {1, 2, 6, 5},
+        {2, 3, 7, 6}, {3, 0, 4, 7}
+    };
+    static constexpr int kOppositeFace[6] = {1, 0, 4, 5, 2, 3};
+    const auto& hexOrder = SMDS_MeshCell::toVtkOrder(VTK_HEXAHEDRON);
+
+    auto hexFaceKey = [&](const SMDS_MeshElement* hex, int fi) -> QuadKey
+    {
+        smIdType ids[4];
+        for (int k = 0; k < 4; ++k)
+        {
+            const int v = kHexFaces[fi][k];
+            ids[k] = hex->GetNode(hexOrder.empty() ? v : hexOrder.at(v))->GetID();
+        }
+        return makeQuadKey(ids[0], ids[1], ids[2], ids[3]);
+    };
+
+    std::map<QuadKey, std::vector<const SMDS_MeshElement*>> hexByQuadFace;
+    {
+        auto it = solidDS->GetElements();
+        while (it->more())
+        {
+            const SMDS_MeshElement* elem = it->next();
+            if (!elem || elem->GetType() != SMDSAbs_Volume || elem->NbCornerNodes() != 8)
+                continue;
+            for (int fi = 0; fi < 6; ++fi)
+                hexByQuadFace[hexFaceKey(elem, fi)].push_back(elem);
+        }
+    }
+
+    const int maxHops = std::max(layers + 2, 8);
+    std::set<const SMDS_MeshElement*> offendingSourceQuads;
+    for (const SMDS_MeshElement* bad : badHexes)
+    {
+        bool found = false;
+        for (int startFace = 0; startFace < 6 && !found; ++startFace)
+        {
+            const SMDS_MeshElement* curHex = bad;
+            int curOutFace = startFace;
+            for (int hop = 0; hop <= maxHops; ++hop)
+            {
+                const QuadKey fk = hexFaceKey(curHex, curOutFace);
+                const auto srcIt = sourceQuadByNodes.find(fk);
+                if (srcIt != sourceQuadByNodes.end())
+                {
+                    offendingSourceQuads.insert(srcIt->second);
+                    found = true;
+                    break;
+                }
+                const auto adjIt = hexByQuadFace.find(fk);
+                if (adjIt == hexByQuadFace.end() || adjIt->second.size() != 2)
+                    break;
+                const SMDS_MeshElement* nextHex =
+                    (adjIt->second[0] == curHex) ? adjIt->second[1] : adjIt->second[0];
+                if (!nextHex)
+                    break;
+                int enteredFace = -1;
+                for (int nfi = 0; nfi < 6; ++nfi)
+                {
+                    if (hexFaceKey(nextHex, nfi) == fk)
+                    {
+                        enteredFace = nfi;
+                        break;
+                    }
+                }
+                if (enteredFace < 0)
+                    break;
+                curHex = nextHex;
+                curOutFace = kOppositeFace[enteredFace];
+            }
+        }
+    }
+
+    if (offendingSourceQuads.empty())
+        return 0;
+
+    auto nodeVec = [](const SMDS_MeshNode* n) { return gp_Vec(n->X(), n->Y(), n->Z()); };
+    TIDSortedElemSet splitDiag13;
+    TIDSortedElemSet splitDiag24;
+    for (const SMDS_MeshElement* q : offendingSourceQuads)
+    {
+        const gp_Vec p[4] = {
+            nodeVec(q->GetNode(0)), nodeVec(q->GetNode(1)),
+            nodeVec(q->GetNode(2)), nodeVec(q->GetNode(3))
+        };
+        gp_Vec refN(0.0, 0.0, 0.0);
+        for (int k = 0; k < 4; ++k)
+            refN += (p[(k + 1) & 3] - p[k]).Crossed(p[(k + 3) & 3] - p[k]);
+        const double mag = refN.Magnitude();
+        if (mag <= 1.0e-18)
+        {
+            splitDiag13.insert(q);
+            continue;
+        }
+        refN /= mag;
+        if (chooseBestQuadSplitDiag13(p, refN))
+            splitDiag13.insert(q);
+        else
+            splitDiag24.insert(q);
+    }
+
+    SMESH_MeshEditor editor(mesh);
+    if (!splitDiag13.empty())
+        editor.QuadToTri(splitDiag13, true);
+    if (!splitDiag24.empty())
+        editor.QuadToTri(splitDiag24, false);
+    return static_cast<int>(offendingSourceQuads.size());
 }
 
 class ComputeLock
@@ -206,6 +649,52 @@ std::filesystem::path utf8Path(const char* value)
 #else
     return std::filesystem::path(value);
 #endif
+}
+
+TopoDS_Shape readCachedBridgeBrepShape(const std::filesystem::path& path)
+{
+    if (path.empty())
+        throw std::runtime_error("Empty BREP path");
+    std::error_code ec;
+    const auto normalized = std::filesystem::weakly_canonical(path, ec);
+    const std::string keyPath = (ec ? path : normalized).string();
+    const auto fileSize = std::filesystem::file_size(path, ec);
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    const long long mtimeTicks = ec ? 0LL : static_cast<long long>(mtime.time_since_epoch().count());
+
+    static std::mutex cacheMutex;
+    static std::string cachedKeyPath;
+    static std::uintmax_t cachedFileSize = 0;
+    static long long cachedMtimeTicks = 0;
+    static TopoDS_Shape cachedShape;
+
+    if (!ec && fileSize > 0)
+    {
+        const std::lock_guard<std::mutex> lock(cacheMutex);
+        if (!cachedShape.IsNull() &&
+            cachedKeyPath == keyPath &&
+            cachedFileSize == fileSize &&
+            cachedMtimeTicks == mtimeTicks)
+        {
+            return cachedShape;
+        }
+    }
+
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open BREP geometry");
+    TopoDS_Shape shape;
+    BRep_Builder builder;
+    BRepTools::Read(shape, input, builder);
+    if (!shape.IsNull() && !ec && fileSize > 0)
+    {
+        const std::lock_guard<std::mutex> lock(cacheMutex);
+        cachedKeyPath = keyPath;
+        cachedFileSize = fileSize;
+        cachedMtimeTicks = mtimeTicks;
+        cachedShape = shape;
+    }
+    return shape;
 }
 
 // SMESH operates directly on OCC topology. A shape index refers to the exact
@@ -314,10 +803,72 @@ vtkSmartPointer<vtkIntArray> caeBoundaryFacets(const SMESH_Mesh& mesh, const Poi
     return facets;
 }
 
+template <typename NodeMap>
+std::vector<vtkIdType> resolveVtkCellNodeIds(const SMDS_MeshElement* cell, const NodeMap& nodeMap)
+{
+    const int count = cell->NbNodes();
+    SMDS_VolumeTool tool(cell, /*ignoreCentralNodes=*/true);
+    const bool useOriented = !cell->IsQuadratic() &&
+                             tool.GetVolumeType() != SMDS_VolumeTool::UNKNOWN &&
+                             tool.NbNodes() == count;
+    if (useOriented && !tool.IsForward())
+        tool.Inverse();
+    const SMDS_MeshNode** orientedNodes = useOriented ? tool.GetNodes() : nullptr;
+    const auto& vtkOrder = SMDS_MeshCell::toVtkOrder(cell->GetVtkType());
+    const bool isLinearWedge = (static_cast<int>(cell->GetVtkType()) == VTK_WEDGE && count == 6);
+    static constexpr int kWedgeInwardOrder[6] = {0, 2, 1, 3, 5, 4};
+    std::vector<vtkIdType> ids(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i)
+    {
+        const int orderIndex = isLinearWedge ? kWedgeInwardOrder[i] : i;
+        const int smdsIndex = vtkOrder.empty() ? orderIndex : vtkOrder.at(orderIndex);
+        const SMDS_MeshNode* node = orientedNodes ? orientedNodes[smdsIndex] : cell->GetNode(smdsIndex);
+        const auto found = nodeMap.find(node);
+        if (found == nodeMap.end()) throw std::runtime_error("Invalid SMESH cell connectivity");
+        ids[static_cast<std::size_t>(i)] = static_cast<vtkIdType>(found->second);
+    }
+    return ids;
+}
+
+// Legacy VTK requires big-endian binary values on all host architectures.
+class BinaryVtkBuffer
+{
+public:
+    explicit BinaryVtkBuffer(std::ofstream& output) : out_(output) {}
+    ~BinaryVtkBuffer() { flush(); }
+
+    void int32(std::int32_t value) { appendBigEndian(value); }
+    void float64(double value) { appendBigEndian(value); }
+    void flush()
+    {
+        if (size_)
+        {
+            out_.write(buffer_.data(), static_cast<std::streamsize>(size_));
+            size_ = 0;
+        }
+    }
+private:
+    template<typename T> void appendBigEndian(T value)
+    {
+        unsigned char bytes[sizeof(T)];
+        std::memcpy(bytes, &value, sizeof(T));
+        const std::uint16_t one = 1;
+        if (*reinterpret_cast<const unsigned char*>(&one))
+            std::reverse(bytes, bytes + sizeof(T));
+        if (size_ + sizeof(T) > buffer_.size()) flush();
+        std::memcpy(buffer_.data() + size_, bytes, sizeof(T));
+        size_ += sizeof(T);
+    }
+    std::ofstream& out_;
+    std::array<char, 1 << 16> buffer_{};
+    std::size_t size_ = 0;
+};
+
 void writeLegacyVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
                     const std::map<int, int>& regions = {},
                     bool markPrismsAsBoundaryLayer = false,
-                    const std::vector<std::pair<int,int>>& uiFaceMap = {})
+                    const std::vector<std::pair<int,int>>& uiFaceMap = {},
+                    bool binary = false)
 {
     if (path.empty()) return;
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
@@ -329,6 +880,8 @@ void writeLegacyVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
 
     std::vector<const SMDS_MeshNode*> nodes;
     std::unordered_map<const SMDS_MeshNode*, std::size_t> nodeIds;
+    nodes.reserve(static_cast<std::size_t>(mesh.NbNodes()));
+    nodeIds.reserve(static_cast<std::size_t>(mesh.NbNodes()));
     SMDS_NodeIteratorPtr nodeIt = data->nodesIterator();
     while (nodeIt->more())
     {
@@ -338,6 +891,7 @@ void writeLegacyVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
     }
 
     std::vector<const SMDS_MeshElement*> cells;
+    cells.reserve(static_cast<std::size_t>(mesh.NbVolumes()));
     std::size_t cellStorage = 0;
     SMDS_VolumeIteratorPtr volumeIt = data->volumesIterator();
     while (volumeIt->more())
@@ -349,26 +903,144 @@ void writeLegacyVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
         cellStorage += 1 + static_cast<std::size_t>(cell->NbNodes());
     }
 
+    if (binary)
+    {
+        const auto maxInt = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+        if (cellStorage > maxInt || cells.size() > maxInt || nodes.size() > maxInt)
+            throw std::runtime_error("Legacy VTK 32-bit cell storage limit exceeded");
+
+        out << "# vtk DataFile Version 3.0\nTMSR standalone SMESH sweep\nBINARY\n"
+               "DATASET UNSTRUCTURED_GRID\nPOINTS " << nodes.size() << " double\n";
+        {
+            BinaryVtkBuffer bin(out);
+            std::size_t nodeCounter = 0;
+            for (const auto* node : nodes)
+            {
+                if ((nodeCounter++ & 8191u) == 0 &&
+                    g_netgenCancelRequested.load(std::memory_order_relaxed))
+                    throw std::runtime_error("SMESH_CANCELLED: VTK export interrupted");
+                bin.float64(node->X());
+                bin.float64(node->Y());
+                bin.float64(node->Z());
+            }
+            bin.flush();
+        }
+        out << "\nCELLS " << cells.size() << ' ' << cellStorage << '\n';
+        {
+            BinaryVtkBuffer bin(out);
+            std::size_t cellCounter = 0;
+            for (const auto* cell : cells)
+            {
+                if ((cellCounter++ & 8191u) == 0 &&
+                    g_netgenCancelRequested.load(std::memory_order_relaxed))
+                    throw std::runtime_error("SMESH_CANCELLED: VTK export interrupted");
+                const std::vector<vtkIdType> ids = resolveVtkCellNodeIds(cell, nodeIds);
+                bin.int32(static_cast<std::int32_t>(ids.size()));
+                for (const vtkIdType id : ids) bin.int32(static_cast<std::int32_t>(id));
+            }
+            bin.flush();
+        }
+        out << "\nCELL_TYPES " << cells.size() << '\n';
+        {
+            BinaryVtkBuffer bin(out);
+            for (const auto* cell : cells) bin.int32(static_cast<std::int32_t>(cell->GetVtkType()));
+            bin.flush();
+        }
+        auto connectivity = vtkSmartPointer<vtkIdTypeArray>::New();
+        auto descriptors = vtkSmartPointer<vtkDoubleArray>::New();
+        cadBoundaryMetadata(mesh, nodeIds, connectivity, descriptors);
+        out << "\nFIELD FieldData " << (uiFaceMap.empty() ? 3 : 4)
+            << "\nCadBoundaryConnectivity 1 " << connectivity->GetNumberOfValues() << " int\n";
+        {
+            BinaryVtkBuffer bin(out);
+            for (vtkIdType i = 0; i < connectivity->GetNumberOfValues(); ++i)
+                bin.int32(static_cast<std::int32_t>(connectivity->GetValue(i)));
+            bin.flush();
+        }
+        out << "\nCadBoundaryDescriptors 6 " << descriptors->GetNumberOfTuples() << " double\n";
+        {
+            BinaryVtkBuffer bin(out);
+            for (vtkIdType i = 0; i < descriptors->GetNumberOfTuples(); ++i)
+                for (int c = 0; c < 6; ++c)
+                    bin.float64(descriptors->GetComponent(i, c));
+            bin.flush();
+        }
+        if (!uiFaceMap.empty())
+        {
+            out << "\nCadFaceUiMap 2 " << uiFaceMap.size() << " int\n";
+            BinaryVtkBuffer bin(out);
+            for (const auto& [shapeId, uiId] : uiFaceMap)
+            {
+                bin.int32(shapeId);
+                bin.int32(uiId);
+            }
+            bin.flush();
+        }
+        auto nativeFacets = caeBoundaryFacets(mesh, nodeIds, 3);
+        out << "\nSmeshBoundaryFacets 23 " << nativeFacets->GetNumberOfTuples() << " int\n";
+        {
+            BinaryVtkBuffer bin(out);
+            for (vtkIdType i = 0; i < nativeFacets->GetNumberOfValues(); ++i)
+                bin.int32(nativeFacets->GetValue(i));
+            bin.flush();
+        }
+        if (!regions.empty() || markPrismsAsBoundaryLayer)
+        {
+            out << "\nCELL_DATA " << cells.size() << '\n';
+            if (!regions.empty())
+            {
+                out << "SCALARS matype int 1\nLOOKUP_TABLE default\n";
+                BinaryVtkBuffer bin(out);
+                for (const auto* cell : cells)
+                {
+                    const auto it = regions.find(cell->GetShapeID());
+                    bin.int32(it == regions.end() ? 0 : it->second);
+                }
+                bin.flush();
+                out << '\n';
+            }
+            if (markPrismsAsBoundaryLayer)
+            {
+                out << "SCALARS BoundaryLayerAddedCell int 1\nLOOKUP_TABLE default\n";
+                BinaryVtkBuffer bin(out);
+                for (const auto* cell : cells)
+                    bin.int32(cell->GetEntityType() == SMDSEntity_Penta ? 1 : 0);
+                bin.flush();
+                out << '\n';
+            }
+        }
+        out.flush();
+        if (!out) throw std::runtime_error("Failed while writing binary VTK output");
+        return;
+    }
+
     out << "# vtk DataFile Version 3.0\nTMSR standalone SMESH sweep\nASCII\n"
            "DATASET UNSTRUCTURED_GRID\nPOINTS " << nodes.size() << " double\n";
     out << std::setprecision(17);
-    for (const SMDS_MeshNode* node : nodes)
-        out << node->X() << ' ' << node->Y() << ' ' << node->Z() << '\n';
+    {
+        std::size_t nodeCounter = 0;
+        for (const SMDS_MeshNode* node : nodes)
+        {
+            if ((nodeCounter++ & 8191u) == 0 &&
+                g_netgenCancelRequested.load(std::memory_order_relaxed))
+                throw std::runtime_error("SMESH_CANCELLED: VTK export interrupted");
+            out << node->X() << ' ' << node->Y() << ' ' << node->Z() << '\n';
+        }
+    }
 
     out << "CELLS " << cells.size() << ' ' << cellStorage << '\n';
-    for (const SMDS_MeshElement* cell : cells)
     {
-        const int count = cell->NbNodes();
-        const auto& vtkOrder = SMDS_MeshCell::toVtkOrder(cell->GetVtkType());
-        out << count;
-        for (int i = 0; i < count; ++i)
+        std::size_t cellCounter = 0;
+        for (const SMDS_MeshElement* cell : cells)
         {
-            const int smdsIndex = vtkOrder.empty() ? i : vtkOrder.at(i);
-            const auto found = nodeIds.find(cell->GetNode(smdsIndex));
-            if (found == nodeIds.end()) throw std::runtime_error("Invalid SMESH cell connectivity");
-            out << ' ' << found->second;
+            if ((cellCounter++ & 8191u) == 0 &&
+                g_netgenCancelRequested.load(std::memory_order_relaxed))
+                throw std::runtime_error("SMESH_CANCELLED: VTK export interrupted");
+            const std::vector<vtkIdType> ids = resolveVtkCellNodeIds(cell, nodeIds);
+            out << ids.size();
+            for (const vtkIdType id : ids) out << ' ' << id;
+            out << '\n';
         }
-        out << '\n';
     }
     out << "CELL_TYPES " << cells.size() << '\n';
     for (const SMDS_MeshElement* cell : cells) out << int(cell->GetVtkType()) << '\n';
@@ -417,42 +1089,6 @@ void writeLegacyVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
     out.flush();
     if (!out) throw std::runtime_error("Failed while writing VTK output");
 }
-
-// Fast, streaming legacy VTK writer for large native NETGEN meshes. Keep the
-// old ASCII writer for the sweep/mixed paths; binary is enabled for NETGEN only.
-// Legacy VTK requires big-endian binary values on all host architectures.
-class BinaryVtkBuffer
-{
-public:
-    explicit BinaryVtkBuffer(std::ofstream& output) : out_(output) {}
-    ~BinaryVtkBuffer() { flush(); }
-
-    void int32(std::int32_t value) { appendBigEndian(value); }
-    void float64(double value) { appendBigEndian(value); }
-    void flush()
-    {
-        if (size_)
-        {
-            out_.write(buffer_.data(), static_cast<std::streamsize>(size_));
-            size_ = 0;
-        }
-    }
-private:
-    template<typename T> void appendBigEndian(T value)
-    {
-        unsigned char bytes[sizeof(T)];
-        std::memcpy(bytes, &value, sizeof(T));
-        const std::uint16_t one = 1;
-        if (*reinterpret_cast<const unsigned char*>(&one))
-            std::reverse(bytes, bytes + sizeof(T));
-        if (size_ + sizeof(T) > buffer_.size()) flush();
-        std::memcpy(buffer_.data() + size_, bytes, sizeof(T));
-        size_ += sizeof(T);
-    }
-    std::ofstream& out_;
-    std::array<char, 1 << 16> buffer_{};
-    std::size_t size_ = 0;
-};
 
 void writeNetgenBinaryVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
                           const std::map<int, int>& regions, bool markPrismsAsBoundaryLayer,
@@ -673,17 +1309,8 @@ void writeBodyFittedVtk(const SMESH_Mesh& mesh, const std::filesystem::path& pat
 
         if (!cell->IsPoly())
         {
-            const int count = cell->NbNodes();
-            std::vector<vtkIdType> ids(static_cast<std::size_t>(count));
-            const auto& vtkOrder = SMDS_MeshCell::toVtkOrder(cell->GetVtkType());
-            for (int i = 0; i < count; ++i)
-            {
-                const int smdsIndex = vtkOrder.empty() ? i : vtkOrder.at(i);
-                const auto found = pointIds.find(cell->GetNode(smdsIndex));
-                if (found == pointIds.end()) throw std::runtime_error("Invalid SMESH cell connectivity");
-                ids[static_cast<std::size_t>(i)] = found->second;
-            }
-            grid->InsertNextCell(static_cast<int>(cell->GetVtkType()), count, ids.data());
+            const std::vector<vtkIdType> ids = resolveVtkCellNodeIds(cell, pointIds);
+            grid->InsertNextCell(static_cast<int>(cell->GetVtkType()), static_cast<vtkIdType>(ids.size()), ids.data());
         }
         else
         {
@@ -768,6 +1395,8 @@ public:
     void ProcessEvent(int, int eventType, SMESH_subMesh* sub,
         SMESH_subMeshEventListenerData*, const SMESH_Hypothesis*) override
     {
+        if (g_netgenCancelRequested.load(std::memory_order_acquire))
+            cancelActiveNetgenAlgorithms();
         if (reported_ || eventType != SMESH_subMesh::COMPUTE_EVENT ||
             sub->GetComputeState() != SMESH_subMesh::COMPUTE_OK || !sub->IsMeshComputed()) return;
         reported_ = true;
@@ -801,52 +1430,6 @@ std::string computeError(SMESH_Mesh& mesh, const TopoDS_Shape& shape)
 }
 }
 
-namespace {
-std::atomic<bool> g_netgenCancelRequested{false};
-// Do not take ComputeLock from the UI thread: the worker owns it for the
-// entire native Compute. Guard only the lifetime of active algorithm pointers.
-std::mutex g_activeNetgenMutex;
-std::vector<SMESH_Algo*> g_activeNetgenAlgos;
-
-// SALOME's NETGENPlugin CancelCompute() forwards the stop request to the
-// actual NETGEN engine (netgen::multithread.terminate). The former bridge
-// checked cancellation only AFTER the blocking SMESH_Gen::Compute returned.
-void cancelActiveNetgenAlgorithms()
-{
-    std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
-    for (SMESH_Algo* algorithm : g_activeNetgenAlgos)
-        if (algorithm) algorithm->CancelCompute();
-}
-
-class NativeNetgenCancellationScope
-{
-public:
-    explicit NativeNetgenCancellationScope(const std::vector<std::unique_ptr<SMESH_Hypothesis>>& hypotheses)
-    {
-        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
-        for (const auto& hypothesis : hypotheses) {
-            SMESH_Algo* algorithm = dynamic_cast<SMESH_Algo*>(hypothesis.get());
-            if (algorithm &&
-                (dynamic_cast<NETGENPlugin_NETGEN_2D*>(algorithm) ||
-                 dynamic_cast<NETGENPlugin_NETGEN_2D_ONLY*>(algorithm) ||
-                 dynamic_cast<NETGENPlugin_NETGEN_2D3D*>(algorithm) ||
-                 dynamic_cast<NETGENPlugin_NETGEN_3D*>(algorithm)))
-                g_activeNetgenAlgos.push_back(algorithm);
-        }
-        // A cancel arriving during geometry setup must also reach the engine.
-        if (g_netgenCancelRequested.load(std::memory_order_acquire))
-            for (SMESH_Algo* algorithm : g_activeNetgenAlgos)
-                algorithm->CancelCompute();
-    }
-    ~NativeNetgenCancellationScope()
-    {
-        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
-        g_activeNetgenAlgos.clear();
-    }
-    NativeNetgenCancellationScope(const NativeNetgenCancellationScope&) = delete;
-    NativeNetgenCancellationScope& operator=(const NativeNetgenCancellationScope&) = delete;
-};
-}
 extern "C" CAE_SMESH_API void cae_smesh_reset_cancel()
 {
     g_netgenCancelRequested.store(false, std::memory_order_release);
@@ -963,8 +1546,12 @@ extern "C" CAE_SMESH_API int cae_smesh_sweep(const CaeSMESHSweepRequest* request
 
         if (!gen->CheckAlgoState(*mesh, solid))
             throw std::runtime_error("SMESH algorithm/hypothesis state is invalid for this Volume");
-        if (!gen->Compute(*mesh, solid))
-            throw std::runtime_error("StdMeshers_Prism_3D failed to compute the selected existing Volume");
+        {
+            NativeNetgenCancellationScope cancelScope(gen, mesh.get(), solid, hypotheses);
+            const bool sweepOk = runCancellableCompute(gen, *mesh, solid, cancelScope);
+            if (!sweepOk)
+                throw std::runtime_error("StdMeshers_Prism_3D failed to compute the selected existing Volume");
+        }
 
         result->nodes = mesh->NbNodes();
         result->triangles = mesh->NbTriangles();
@@ -1058,8 +1645,12 @@ extern "C" CAE_SMESH_API int cae_smesh_body_fitted(const CaeSMESHBodyFittedReque
         requireHypothesis(*mesh, shape, *params, "CartesianParameters3D");
         if (!gen->CheckAlgoState(*mesh, shape))
             throw std::runtime_error("SMESH Body Fitting algorithm/hypothesis state is invalid");
-        if (!gen->Compute(*mesh, shape))
-            throw std::runtime_error("SMESH Body Fitting failed" + computeError(*mesh, shape));
+        {
+            NativeNetgenCancellationScope cancelScope(gen, mesh.get(), shape, hypotheses);
+            const bool bodyOk = runCancellableCompute(gen, *mesh, shape, cancelScope);
+            if (!bodyOk)
+                throw std::runtime_error("SMESH Body Fitting failed" + computeError(*mesh, shape));
+        }
 
         result->nodes = mesh->NbNodes();
         result->solids = solids.Extent();
@@ -1223,13 +1814,16 @@ extern "C" CAE_SMESH_API int cae_smesh_viscous_layers(const CaeSMESHViscousReque
 
         // All algorithms/hypotheses are configured before the first Compute,
         // matching the stable SMESH SubMesh lifecycle used by the Sweep path.
+        NativeNetgenCancellationScope cancelScope(gen, mesh.get(), shape, hypotheses);
         for (int i = 1; i <= solids.Extent(); ++i)
         {
+            checkNativeCancel("cancelled before Tet solid Compute");
             const TopoDS_Shape solid = solids(i);
             if (!gen->CheckAlgoState(*mesh, solid))
                 throw std::runtime_error("SMESH NETGEN/ViscousLayers hypothesis state is invalid on solid " +
                                          std::to_string(i));
-            if (!gen->Compute(*mesh, solid, SMESH_Gen::SHAPE_ONLY))
+            const bool tetOk = runCancellableCompute(gen, *mesh, solid, cancelScope, SMESH_Gen::SHAPE_ONLY);
+            if (!tetOk)
                 throw std::runtime_error("SMESH NETGEN + ViscousLayers failed on solid " +
                                          std::to_string(i) + computeError(*mesh, solid));
         }
@@ -1577,13 +2171,8 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
         const bool reuse = !persistentKey.empty() && g_nativeTetSession &&
             g_nativeTetSession->key == persistentKey;
         TopoDS_Shape shape;
-        BRep_Builder builder;
         if (reusePreparation) shape = g_nativeCadPreparation->inputShape;
-        else {
-            std::ifstream input(utf8Path(request->brepPathUtf8), std::ios::binary);
-            if (!input) throw std::runtime_error("Cannot open BREP geometry");
-            BRepTools::Read(shape, input, builder);
-        }
+        else shape = readCachedBridgeBrepShape(utf8Path(request->brepPathUtf8));
         if (shape.IsNull()) throw std::runtime_error("Cannot read BREP geometry");
         // Reuse the original OCC TShapes as well as the SMESH_Mesh: a new
         // BREP import has different topology object identities.
@@ -1654,6 +2243,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
         for(int id:boundarySolids)if(!mainSolids.empty() && !mainSolids.count(id))
             throw std::invalid_argument("Boundary-layer target Solid is outside Mesh Main Shape");
         if (!mainSolids.empty() && int(mainSolids.size()) < solids.Extent()) {
+            BRep_Builder builder;
             TopoDS_Compound compound;
             builder.MakeCompound(compound);
             for (int index : mainSolids) builder.Add(compound, solids(index));
@@ -1841,7 +2431,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                     partition.SetRunParallel(true);
                     partition.SetFuzzyValue(fuzzy);
                     for (int index : domainIndices) partition.AddArgument(solids(index));
-                    partition.Perform();
+                    checkNativeCancel("cancelled before OCC Partition");
+                    Handle(NativeCancelProgressIndicator) occCancel = new NativeCancelProgressIndicator();
+                    partition.Perform(occCancel->Start());
+                    checkNativeCancel("OCC Partition cancelled");
                     if (partition.HasErrors() || partition.Shape().IsNull())
                         throw std::runtime_error("Automatic CAD Partition failed; repair/partition geometry in the Geometry module before meshing");
                     const TopoDS_Shape partitioned = partition.Shape();
@@ -2105,6 +2698,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
         {
             (void)configureNativeNetgenThreads(hyp, configuredThreads);
             hyp->SetFineness(static_cast<NETGENPlugin_Hypothesis::Fineness>(fineness));
+            configureNetgenOptSteps(hyp, fineness);
             if (fineness == NETGENPlugin_Hypothesis::UserDefined)
             {
                 hyp->SetGrowthRate(local && local->growthRate > 0.0 ? local->growthRate : request->growthRate);
@@ -2139,6 +2733,47 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
         // never force N otherwise-identical 3D Solid hypotheses. Use the root
         // for complete jobs; partial/incremental jobs and BL retain the proven
         // conservative per-Solid path to avoid invalidating shared interfaces.
+        std::map<int, int> solidComponentId;
+        int disconnectedComponentCount = 0;
+        {
+            std::vector<int> ufParent(static_cast<std::size_t>(solids.Extent() + 1));
+            for (int i = 0; i <= solids.Extent(); ++i)
+                ufParent[i] = i;
+            auto ufFind = [&](int x) {
+                while (ufParent[x] != x) {
+                    ufParent[x] = ufParent[ufParent[x]];
+                    x = ufParent[x];
+                }
+                return x;
+            };
+            TopTools_IndexedDataMapOfShapeListOfShape vertexSolids;
+            TopExp::MapShapesAndAncestors(mainShape, TopAbs_VERTEX, TopAbs_SOLID, vertexSolids);
+            for (int vi = 1; vi <= vertexSolids.Extent(); ++vi) {
+                const auto& owners = vertexSolids.FindFromIndex(vi);
+                int firstSolid = 0;
+                for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
+                    const int sidx = solids.FindIndex(it.Value());
+                    if (sidx <= 0 || (!mainSolids.empty() && !mainSolids.count(sidx)))
+                        continue;
+                    if (firstSolid == 0) {
+                        firstSolid = ufFind(sidx);
+                    } else {
+                        const int otherRoot = ufFind(sidx);
+                        if (otherRoot != firstSolid)
+                            ufParent[otherRoot] = firstSolid;
+                    }
+                }
+            }
+            std::set<int> uniqueComponents;
+            for (int i = 1; i <= solids.Extent(); ++i) {
+                if (!mainSolids.empty() && !mainSolids.count(i))
+                    continue;
+                const int comp = ufFind(i);
+                solidComponentId[i] = comp;
+                uniqueComponents.insert(comp);
+            }
+            disconnectedComponentCount = static_cast<int>(uniqueComponents.size());
+        }
         bool allParentSurfaces = !surfaceSolids.empty() && surfaceSolids.size() == std::size_t(mainCount);
         if (allParentSurfaces && !mainSolids.empty())
             for (const int index : mainSolids)
@@ -2147,7 +2782,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             session->volumeAlgorithmInstalled;
         const bool unifiedParentSurface = splitSurfaceAndVolume && !partial && !surfaceOnly &&
             !request->boundaryLayerEnabled && perSolidOptions.empty() && perSolidPrecision.empty() && !hasVolumeSize &&
-            allParentSurfaces && parentSessionCompatible;
+            allParentSurfaces && parentSessionCompatible && disconnectedComponentCount <= 1;
         // Use a parent 3D algorithm for every complete, non-BL split job.
         // Only a genuinely different Solid policy needs a local 3D SubMesh.
         // This is the native inheritance model exercised by trelau/SMESH's
@@ -2466,7 +3101,8 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             std::ostringstream config;config<<std::setprecision(17)<<hyp->GetMaxSize()<<':'<<hyp->GetMinSize()
                 <<':'<<hyp->GetFineness()<<':'<<hyp->GetGrowthRate()<<':'<<hyp->GetNbSegPerEdge()
                 <<':'<<hyp->GetNbSegPerRadius()<<':'<<hyp->GetOptimize()<<':'<<hyp->GetSurfaceCurvature()
-                <<':'<<hyp->GetChordalErrorEnabled()<<':'<<(hyp->GetChordalErrorEnabled()?hyp->GetChordalError():0.0);
+                <<':'<<hyp->GetChordalErrorEnabled()<<':'<<(hyp->GetChordalErrorEnabled()?hyp->GetChordalError():0.0)
+                <<":comp:"<<solidComponentId[i];
             domainBatches[config.str()].push_back({i,solid,hyp});
             notify(std::string(u8"[SMESH整域尺寸] 实体 ")+std::to_string(i)+
                 " SurfaceMax="+std::to_string(hyp->GetMaxSize())+
@@ -2500,6 +3136,45 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             requireHypothesis(*mesh,scope,*algorithm,"NETGEN domain/group 1D-2D algorithm");
             requireHypothesis(*mesh,scope,*defaults.front().hypothesis,"NETGEN domain/group surface parameters");
             for(const auto& entry:defaults)session->surfaceScopes[entry.index]=scope;
+        }
+        if (disconnectedComponentCount > 1 && splitSurfaceAndVolume && !partial && !surfaceOnly) {
+            std::map<int, std::vector<int>> isolatedComponents;
+            for (int idx = 1; idx <= solids.Extent(); ++idx) {
+                if (!mainSolids.empty() && !mainSolids.count(idx))
+                    continue;
+                if (surfaceSolids.count(idx) ||
+                    session->solidConfiguration.count(idx) ||
+                    session->surfaceScopes.count(idx))
+                    continue;
+                isolatedComponents[solidComponentId[idx]].push_back(idx);
+            }
+            for (const auto& kv : isolatedComponents) {
+                const auto& compSolids = kv.second;
+                TopTools_IndexedMapOfShape skin;
+                for (const int idx : compSolids)
+                    TopExp::MapShapes(solids(idx), TopAbs_FACE, skin);
+                TopoDS_Compound group;
+                BRep_Builder builder;
+                builder.MakeCompound(group);
+                for (int f = 1; f <= skin.Extent(); ++f)
+                    builder.Add(group, skin(f));
+                const TopoDS_Shape scope = group;
+                auto* algorithm = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
+                auto* hyp = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
+                hyp->SetMaxSize(request->maxSize);
+                hyp->SetMinSize(std::min(request->minSize, request->maxSize));
+                applyNetgenFineness(hyp, request->fineness);
+                hyp->SetOptimize(request->optimize != 0);
+                hyp->SetSurfaceCurvature(request->surfaceCurvature != 0);
+                hyp->SetChordalErrorEnabled(chordalErrorEnabled);
+                if (chordalErrorEnabled)
+                    hyp->SetChordalError(chordalError);
+                hyp->SetQuadAllowed(false);
+                requireHypothesis(*mesh, scope, *algorithm, "NETGEN isolated component 1D-2D algorithm");
+                requireHypothesis(*mesh, scope, *hyp, "NETGEN isolated component surface parameters");
+                for (const int idx : compSolids)
+                    session->surfaceScopes[idx] = scope;
+            }
         }
         if(!domainBatches.empty()) {
             nativeOrder.clear();domainPriority=nativeDomainPriority();
@@ -2991,10 +3666,9 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
         // while SMESH_Gen::Compute() is blocking this worker thread. They
         // belong to this native session and must be unregistered before it
         // can be destroyed/replaced.
-        NativeNetgenCancellationScope activeCancellation(session->hypotheses);
+        NativeNetgenCancellationScope activeCancellation(gen, mesh, mainShape, session->hypotheses);
         const auto requireNotCancelled = [&]() {
-            if (g_netgenCancelRequested.load(std::memory_order_acquire))
-                throw std::runtime_error("SMESH_CANCELLED: NETGEN native cancel requested");
+            checkNativeCancel("NETGEN native cancel requested");
         };
         requireNotCancelled();
         const auto computeStarted = std::chrono::steady_clock::now();
@@ -3026,8 +3700,8 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             // A null set means a normal (unlimited-dimension) Compute.
             const auto volumesBefore=mesh->NbVolumes();
             TSetOfInt previewShapes;
-            const bool surfaceComputed = gen->Compute(*mesh,target,flags,::MeshDim_2D,&previewShapes);
-            requireNotCancelled();
+            const bool surfaceComputed = runCancellableCompute(gen, *mesh, target, activeCancellation,
+                                                               flags, ::MeshDim_2D, &previewShapes);
             if (!surfaceComputed)
                 throw std::runtime_error("SMESH surface preview failed"+computeError(*mesh,target));
             if(mesh->NbVolumes()!=volumesBefore)
@@ -3099,7 +3773,9 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             TopoDS_Compound group;BRep_Builder builder;builder.MakeCompound(group);
             for(const auto& entry:wallIdsBySolid)builder.Add(group,solids(entry.first));
             notify(u8"[SMESH边界层子网格] 先使用公开 Compute 计算加层域组，再由父 Mesh 计算其余域；层与体填充均由原版 SMESH 执行。");
-            if(!gen->Compute(*mesh,group,SMESH_Gen::SHAPE_ONLY)) {
+            const bool layerComputed = runCancellableCompute(gen, *mesh, group, activeCancellation,
+                                                             SMESH_Gen::SHAPE_ONLY);
+            if(!layerComputed) {
                 for(const auto& entry:wallIdsBySolid) {
                     const auto failure=mesh->GetSubMesh(solids(entry.first))->GetComputeError();
                     if(failure&&!failure->IsOK())recordFailedSolid(entry.first);
@@ -3150,10 +3826,9 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             }
             requireNotCancelled();
             computeLayeredScope();
-            requireNotCancelled();
-            const bool computed=groupedSelection?gen->Compute(*mesh,computeShape,SMESH_Gen::SHAPE_ONLY)
-                :gen->Compute(*mesh,computeShape);
-            requireNotCancelled();
+            const bool computed = groupedSelection
+                ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
+                : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
             if (!computed) {
                 bool failedLayerDomain=false,failedOtherDomain=false;
                 for(int i=1;i<=solids.Extent();++i)if(isSelected(i)) {
@@ -3196,9 +3871,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             }
             if(!parentCompute)computeLayeredScope();
             requireNotCancelled();
+            if (!parentCompute) activeCancellation.updateShape(solid);
             const bool solidComputed = parentCompute
                 ? mesh->GetSubMesh(solid)->IsMeshComputed()
-                : gen->Compute(*mesh, solid, SMESH_Gen::SHAPE_ONLY);
+                : runCancellableCompute(gen, *mesh, solid, activeCancellation, SMESH_Gen::SHAPE_ONLY);
             requireNotCancelled();
             if (!solidComputed)
             {
@@ -3863,7 +4539,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 !domainPrecision.emplace(c.solidShapeIndex,c).second)
                 throw std::invalid_argument("Invalid/duplicate mixed Solid chordal precision");
         }
-        auto configureMixedNetgen = [&](NETGENPlugin_Hypothesis* hyp, double maxSize, int domain = 0) {
+        const int requestedThreads = requestedNetgenThreads();
+        const bool nativeSerialFlag = std::getenv("SALOME_NETGEN_DISABLE_MULTITHREADING") != nullptr;
+        const int configuredMixedThreads = nativeSerialFlag ? 1 : requestedThreads;
+        auto configureMixedNetgen = [&](NETGENPlugin_Hypothesis* hyp, double maxSize, int domain = 0, bool emitLog = true) {
+            (void)configureNativeNetgenThreads(hyp, configuredMixedThreads);
             const auto it=domainNetgen.find(domain);
             const auto* c=it==domainNetgen.end()?nullptr:&it->second;
             const int fineness=c && c->fineness>=0?c->fineness:request->netgenFineness;
@@ -3875,6 +4555,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             hyp->SetMaxSize(maxSize);
             hyp->SetMinSize(minimum);
             hyp->SetFineness(static_cast<NETGENPlugin_Hypothesis::Fineness>(fineness));
+            configureNetgenOptSteps(hyp, fineness);
             if (fineness == NETGENPlugin_Hypothesis::UserDefined) {
                 hyp->SetGrowthRate(c && c->growthRate > 0 ? c->growthRate : request->netgenGrowthRate);
                 hyp->SetNbSegPerEdge(c && c->nbSegPerEdge > 0 ? c->nbSegPerEdge : request->netgenNbSegPerEdge);
@@ -3887,23 +4568,43 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const double errorValue=precision==domainPrecision.end()?chordalError:precision->second.chordalError;
             hyp->SetChordalErrorEnabled(enabled);
             if(enabled)hyp->SetChordalError(errorValue);
-            if(domain>0)log("[SMESH SubMesh] Solid="+std::to_string(domain)+
+            if(domain>0 && emitLog)log("[SMESH SubMesh] Solid="+std::to_string(domain)+
                 " Max="+std::to_string(maxSize)+" Min="+std::to_string(minimum)+
                 " Fineness="+std::to_string(fineness)+" Curvature="+(curvature?"ON":"OFF")+
                 " Optimize="+(optimize?"ON":"OFF")+" Chordal="+(enabled?std::to_string(errorValue):std::string("OFF")));
         };
-        auto configureSweepSource = [&](NETGENPlugin_Hypothesis_2D* hyp,double size) {
-            hyp->SetMaxSize(size);hyp->SetMinSize(0.0);
-            hyp->SetFineness(NETGENPlugin_Hypothesis::Moderate);
-            hyp->SetSurfaceCurvature(true);hyp->SetOptimize(true);
+        auto configureSweepSource = [&](NETGENPlugin_Hypothesis_2D* hyp, double size, int domain = 0) {
+            (void)configureNativeNetgenThreads(hyp, configuredMixedThreads);
+            const auto it = domain > 0 ? domainNetgen.find(domain) : domainNetgen.end();
+            const auto* c = it == domainNetgen.end() ? nullptr : &it->second;
+            const int effFineness = (c && c->fineness >= 0 && c->fineness <= 5)
+                ? c->fineness : static_cast<int>(NETGENPlugin_Hypothesis::Moderate);
+            const bool effCurvature = (c && c->surfaceCurvature >= 0) ? (c->surfaceCurvature != 0) : true;
+            const bool effOptimize = (c && c->optimize >= 0) ? (c->optimize != 0) : true;
+            const double effMin = (c && c->automaticMinSize == 0 && c->manualMinSize > 0.0)
+                ? std::min(c->manualMinSize, size) : 0.0;
+            hyp->SetMaxSize(size);
+            hyp->SetMinSize(effMin);
+            hyp->SetFineness(static_cast<NETGENPlugin_Hypothesis::Fineness>(effFineness));
+            configureNetgenOptSteps(hyp, effFineness);
+            if (effFineness == NETGENPlugin_Hypothesis::UserDefined && c) {
+                hyp->SetGrowthRate(c->growthRate > 0 ? c->growthRate : request->netgenGrowthRate);
+                hyp->SetNbSegPerEdge(c->nbSegPerEdge > 0 ? c->nbSegPerEdge : request->netgenNbSegPerEdge);
+                hyp->SetNbSegPerRadius(c->nbSegPerRadius > 0 ? c->nbSegPerRadius : request->netgenNbSegPerRadius);
+            }
+            hyp->SetSurfaceCurvature(effCurvature);
+            hyp->SetOptimize(effOptimize);
+            if (c) {
+                log("[SMESH SweepSource SubMesh] Solid=" + std::to_string(domain) +
+                    " Max=" + std::to_string(size) + " Min=" + std::to_string(effMin) +
+                    " Fineness=" + std::to_string(effFineness) +
+                    " Curvature=" + (effCurvature ? "ON" : "OFF") +
+                    " Optimize=" + (effOptimize ? "ON" : "OFF"));
+            }
         };
         log("Sweep source uses its SubMesh SourceSize and native Moderate surface parameters; root Tet settings do not change source precision.");
         if (preferHex) log("Policy: Sweep source follows configured QuadAllowed; Hex/Prism retained, remaining regions Tet with Pyramid transitions.");
-        TopoDS_Shape imported;
-        BRep_Builder builder;
-        std::ifstream input(utf8Path(request->brepPathUtf8), std::ios::binary);
-        if (!input) throw std::runtime_error("Cannot open BREP");
-        BRepTools::Read(imported, input, builder);
+        TopoDS_Shape imported = readCachedBridgeBrepShape(utf8Path(request->brepPathUtf8));
         if (imported.IsNull()) throw std::runtime_error("Empty BREP");
         TopTools_IndexedMapOfShape originals;
         TopExp::MapShapes(imported, TopAbs_SOLID, originals);
@@ -3911,12 +4612,14 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         for(const auto& item:domainNetgen)
             if(item.first>originals.Extent())throw std::invalid_argument("Mixed SubMesh options reference an unknown original solid");
 
-        struct Sweep { int original; int label; TopoDS_Shape solid, source, target; CaeSMESHSweepRequest settings; };
+        struct Sweep { int original; int label; bool mappedHex; bool radialPrism; TopoDS_Shape solid, source, target; CaeSMESHSweepRequest settings; };
         std::vector<Sweep> sweeps;
         std::set<int> sweepOriginals;
         for (int i = 0; i < request->sweepCount; ++i)
         {
             const auto& req = request->sweeps[i];
+            const bool isMappedHex = (req.quadrangleSource == 2);
+            const bool isRadialPrism = (req.quadrangleSource == 3);
             if (req.layers < 1 || !std::isfinite(req.sourceSize) || req.sourceSize <= 0)
                 throw std::runtime_error("Invalid sweep layers/source size");
             int match = req.volumeShapeIndex;
@@ -3927,21 +4630,24 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 throw std::runtime_error("Sweep Solid topology index is outside input BREP");
             if (!sweepOriginals.insert(match).second)
                 throw std::runtime_error("Duplicate sweep task for V" + std::to_string(label));
-            Sweep s{match, label, originals(match), {}, {}, req};
-            s.source = indexedShape(imported, TopAbs_FACE, req.sourceShapeIndex, "Mixed Sweep Source");
-            s.target = indexedShape(imported, TopAbs_FACE, req.targetShapeIndex, "Mixed Sweep Target");
-            TopTools_IndexedMapOfShape ownedFaces;
-            TopExp::MapShapes(s.solid, TopAbs_FACE, ownedFaces);
-            if (!ownedFaces.Contains(s.source) || !ownedFaces.Contains(s.target))
-                throw std::runtime_error("Mixed Sweep Source/Target does not belong to selected solid");
-            if (s.source.IsNull() || s.target.IsNull() || s.source.IsSame(s.target))
-                throw std::runtime_error("Cannot map Source/Target for sweep V" + std::to_string(label));
-            TopTools_IndexedMapOfShape sourceWires;
-            TopExp::MapShapes(s.source, TopAbs_WIRE, sourceWires);
-            if (!preferHex && req.quadrangleSource && sourceWires.Extent() != 1)
-                throw std::runtime_error("Sweep V" + std::to_string(label) + " source has " +
-                    std::to_string(sourceWires.Extent()) + " boundary wires. Quadrangle_2D mapping cannot mesh this source; "
-                    "partition the block or explicitly choose a triangle source. No automatic Tet fallback was applied.");
+            Sweep s{match, label, isMappedHex, isRadialPrism, originals(match), {}, {}, req};
+            if (!isMappedHex && !isRadialPrism)
+            {
+                s.source = indexedShape(imported, TopAbs_FACE, req.sourceShapeIndex, "Mixed Sweep Source");
+                s.target = indexedShape(imported, TopAbs_FACE, req.targetShapeIndex, "Mixed Sweep Target");
+                TopTools_IndexedMapOfShape ownedFaces;
+                TopExp::MapShapes(s.solid, TopAbs_FACE, ownedFaces);
+                if (!ownedFaces.Contains(s.source) || !ownedFaces.Contains(s.target))
+                    throw std::runtime_error("Mixed Sweep Source/Target does not belong to selected solid [original solid=" + std::to_string(match) + "]");
+                if (s.source.IsNull() || s.target.IsNull() || s.source.IsSame(s.target))
+                    throw std::runtime_error("Cannot map Source/Target for sweep V" + std::to_string(label) + " [original solid=" + std::to_string(match) + "]");
+                TopTools_IndexedMapOfShape sourceWires;
+                TopExp::MapShapes(s.source, TopAbs_WIRE, sourceWires);
+                if (!preferHex && req.quadrangleSource && sourceWires.Extent() != 1)
+                    throw std::runtime_error("Sweep V" + std::to_string(label) + " source has " +
+                        std::to_string(sourceWires.Extent()) + " boundary wires. Quadrangle_2D mapping cannot mesh this source; "
+                        "partition the block or explicitly choose a triangle source. No automatic Tet fallback was applied.");
+            }
             sweeps.push_back(s);
         }
 
@@ -4001,91 +4707,159 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         {
             for (int i = 1; i <= originals.Extent(); ++i) partitionOriginals.insert(i);
         }
-        log("CAD Partition started: total solids=" + std::to_string(originals.Extent()) +
-            ", partition inputs=" + std::to_string(partitionOriginals.size()) +
-            (request->neighboursOnly ? " (local diagnostic)" : " (full model)"));
-
-        // SALOME's GEOMImpl_PartitionDriver first copies its input shapes and
-        // then runs GEOMAlgo_Splitter on those copies. BRepBuilderAPI_Copy is
-        // sufficient here because ExportedModel.brep is only a mesh-side CAD
-        // snapshot and we do not need OCAF naming/history.
+        const bool prePartitioned = !request->neighboursOnly &&
+            utf8Path(request->brepPathUtf8).filename().string() == "input_conformal.brep";
         std::vector<TopoDS_Shape> partitionInputs(originals.Extent());
         std::vector<std::unique_ptr<BRepBuilderAPI_Copy>> copies(originals.Extent());
-        for (int i : partitionOriginals)
-        {
-            auto copy = std::make_unique<BRepBuilderAPI_Copy>(originals(i), true, false);
-            if (!copy->IsDone() || copy->Shape().IsNull())
-                throw std::runtime_error("Cannot copy original solid " + std::to_string(i) + " for CAD Partition");
-            partitionInputs[i - 1] = copy->Shape();
-            copies[i - 1] = std::move(copy);
-        }
-
-        // Source/Target were selected on the imported model. Remap them onto
-        // the private Partition input copies before running the splitter; after
-        // Partition we use Splitter history to reach the final shared topology.
-        for (auto& s : sweeps)
-        {
-            const TopoDS_Shape originalSource = s.source;
-            const TopoDS_Shape originalTarget = s.target;
-            s.solid = partitionInputs[s.original - 1];
-            s.source = copies[s.original - 1]->ModifiedShape(originalSource);
-            s.target = copies[s.original - 1]->ModifiedShape(originalTarget);
-            if (s.source.IsNull() || s.target.IsNull() || s.source.IsSame(s.target))
-                throw std::runtime_error("Cannot remap Source/Target to Partition copy for sweep V" +
-                                         std::to_string(s.label));
-        }
-
-        // Standalone equivalent of the core GEOM MakePartition stage. SALOME
-        // uses GEOMAlgo_Splitter; OCCT BOPAlgo_Splitter is its General-Fuse
-        // based lower-level splitter. All solids are Arguments, exactly as in
-        // MakePartition([solid1, solid2, ...], ...).
         BOPAlgo_Splitter partition;
-        partition.SetNonDestructive(false); // inputs above are already private copies
-        partition.SetRunParallel(true);
-        if (request->tolerance > 0.0) partition.SetFuzzyValue(request->tolerance);
-        for (int i : partitionOriginals) partition.AddArgument(partitionInputs[i - 1]);
-        if (partitionOriginals.size() > 1) partition.Perform();
-        if (partition.HasErrors())
-        {
-            std::ostringstream detail; partition.DumpErrors(detail);
-            throw std::runtime_error("CAD Partition failed: " + detail.str());
-        }
-        TopoDS_Shape partitioned = partitionOriginals.size() > 1
-            ? partition.Shape() : partitionInputs[*partitionOriginals.begin() - 1];
-        if (partitioned.IsNull()) throw std::runtime_error("CAD Partition returned an empty shape");
-        if (!BRepCheck_Analyzer(partitioned).IsValid())
-            throw std::runtime_error("CAD Partition returned an invalid shape");
-
-        TopTools_IndexedMapOfShape partitionSolids;
-        TopExp::MapShapes(partitioned, TopAbs_SOLID, partitionSolids);
-        auto imageOf = [&](const TopoDS_Shape& shape, TopAbs_ShapeEnum type, const std::string& label) {
-            TopTools_IndexedMapOfShape images;
-            if (partitionOriginals.size() > 1)
-                for (TopTools_ListIteratorOfListOfShape it(partition.Modified(shape)); it.More(); it.Next())
-                    if (it.Value().ShapeType() == type) images.Add(it.Value());
-            if (images.IsEmpty()) return shape;
-            if (images.Extent() != 1)
-                throw std::runtime_error(label + " was split by CAD Partition into " +
-                                         std::to_string(images.Extent()) +
-                                         " pieces; this bridge requires one material domain per original solid.");
-            return images(1);
-        };
-
-        // Every Partition result solid must map to exactly one original domain.
-        // This rejects overlapping material volumes instead of silently meshing
-        // a newly created overlap fragment as another region.
-        // Resolve an original BREP subshape through OCC Copy + Splitter history.
-        // No geometric search on the direct-index path.
-        TopTools_IndexedMapOfShape partitionFaces, partitionEdges;
-        TopExp::MapShapes(partitioned, TopAbs_FACE, partitionFaces);
-        TopExp::MapShapes(partitioned, TopAbs_EDGE, partitionEdges);
-        // Build ownership only once. Resolving 5,000 CAD faces must NOT traverse
-        // every solid's entire face list for every source face.
+        TopoDS_Shape partitioned;
+        TopTools_IndexedMapOfShape partitionSolids, partitionFaces, partitionEdges;
         TopTools_IndexedDataMapOfShapeListOfShape inputFaceOwners, inputEdgeOwners;
-        TopExp::MapShapesAndAncestors(imported, TopAbs_FACE, TopAbs_SOLID, inputFaceOwners);
-        TopExp::MapShapesAndAncestors(imported, TopAbs_EDGE, TopAbs_SOLID, inputEdgeOwners);
+        std::vector<TopoDS_Shape> solids(originals.Extent());
+        TopTools_IndexedMapOfShape mappedSolids;
+
+        if (prePartitioned)
+        {
+            partitioned = imported;
+            TopExp::MapShapes(partitioned, TopAbs_SOLID, partitionSolids);
+            TopExp::MapShapes(partitioned, TopAbs_FACE, partitionFaces);
+            TopExp::MapShapes(partitioned, TopAbs_EDGE, partitionEdges);
+            for (int i : partitionOriginals)
+            {
+                const TopoDS_Shape solid = originals(i);
+                if (!partitionSolids.Contains(solid) || mappedSolids.Contains(solid))
+                    throw std::runtime_error("Overlapping/removed CAD domain at original solid " + std::to_string(i));
+                mappedSolids.Add(solid);
+                solids[i - 1] = solid;
+            }
+            if (partitionSolids.Extent() != mappedSolids.Extent())
+                throw std::runtime_error("CAD Partition introduced unassigned domains (intersecting original solids)");
+            for (auto& s : sweeps)
+            {
+                s.solid = solids[s.original - 1];
+                if (s.mappedHex || s.radialPrism) continue;
+                TopTools_IndexedMapOfShape solidFaces; TopExp::MapShapes(s.solid, TopAbs_FACE, solidFaces);
+                if (!solidFaces.Contains(s.source) || !solidFaces.Contains(s.target))
+                    throw std::runtime_error("Sweep face no longer belongs to V" + std::to_string(s.label) +
+                                             " [original solid=" + std::to_string(s.original) + "] after CAD Partition");
+            }
+            log("CAD Partition reused pre-partitioned conformal BREP (" + std::to_string(originals.Extent()) +
+                " solids); skipped redundant BOPAlgo_Splitter.");
+        }
+        else
+        {
+            log("CAD Partition started: total solids=" + std::to_string(originals.Extent()) +
+                ", partition inputs=" + std::to_string(partitionOriginals.size()) +
+                (request->neighboursOnly ? " (local diagnostic)" : " (full model)"));
+
+            // SALOME's GEOMImpl_PartitionDriver first copies its input shapes and
+            // then runs GEOMAlgo_Splitter on those copies. BRepBuilderAPI_Copy is
+            // sufficient here because ExportedModel.brep is only a mesh-side CAD
+            // snapshot and we do not need OCAF naming/history.
+            for (int i : partitionOriginals)
+            {
+                auto copy = std::make_unique<BRepBuilderAPI_Copy>(originals(i), true, false);
+                if (!copy->IsDone() || copy->Shape().IsNull())
+                    throw std::runtime_error("Cannot copy original solid " + std::to_string(i) + " for CAD Partition");
+                partitionInputs[i - 1] = copy->Shape();
+                copies[i - 1] = std::move(copy);
+            }
+
+            // Source/Target were selected on the imported model. Remap them onto
+            // the private Partition input copies before running the splitter; after
+            // Partition we use Splitter history to reach the final shared topology.
+            for (auto& s : sweeps)
+            {
+                s.solid = partitionInputs[s.original - 1];
+                if (s.mappedHex || s.radialPrism) continue;
+                const TopoDS_Shape originalSource = s.source;
+                const TopoDS_Shape originalTarget = s.target;
+                s.source = copies[s.original - 1]->ModifiedShape(originalSource);
+                s.target = copies[s.original - 1]->ModifiedShape(originalTarget);
+                if (s.source.IsNull() || s.target.IsNull() || s.source.IsSame(s.target))
+                    throw std::runtime_error("Cannot remap Source/Target to Partition copy for sweep V" +
+                                             std::to_string(s.label) + " [original solid=" + std::to_string(s.original) + "]");
+            }
+
+            // Standalone equivalent of the core GEOM MakePartition stage. SALOME
+            // uses GEOMAlgo_Splitter; OCCT BOPAlgo_Splitter is its General-Fuse
+            // based lower-level splitter. All solids are Arguments, exactly as in
+            // MakePartition([solid1, solid2, ...], ...).
+            partition.SetNonDestructive(false); // inputs above are already private copies
+            partition.SetRunParallel(true);
+            if (request->tolerance > 0.0) partition.SetFuzzyValue(request->tolerance);
+            for (int i : partitionOriginals) partition.AddArgument(partitionInputs[i - 1]);
+            checkNativeCancel("cancelled before conformal CAD Partition");
+            if (partitionOriginals.size() > 1) {
+                Handle(NativeCancelProgressIndicator) occCancel = new NativeCancelProgressIndicator();
+                partition.Perform(occCancel->Start());
+            }
+            checkNativeCancel("conformal CAD Partition cancelled");
+            if (partition.HasErrors())
+            {
+                std::ostringstream detail; partition.DumpErrors(detail);
+                throw std::runtime_error("CAD Partition failed: " + detail.str());
+            }
+            partitioned = partitionOriginals.size() > 1
+                ? partition.Shape() : partitionInputs[*partitionOriginals.begin() - 1];
+            if (partitioned.IsNull()) throw std::runtime_error("CAD Partition returned an empty shape");
+            if (!BRepCheck_Analyzer(partitioned).IsValid())
+                throw std::runtime_error("CAD Partition returned an invalid shape");
+
+            TopExp::MapShapes(partitioned, TopAbs_SOLID, partitionSolids);
+            auto imageOf = [&](const TopoDS_Shape& shape, TopAbs_ShapeEnum type, const std::string& label) {
+                TopTools_IndexedMapOfShape images;
+                if (partitionOriginals.size() > 1)
+                    for (TopTools_ListIteratorOfListOfShape it(partition.Modified(shape)); it.More(); it.Next())
+                        if (it.Value().ShapeType() == type) images.Add(it.Value());
+                if (images.IsEmpty()) return shape;
+                if (images.Extent() != 1)
+                    throw std::runtime_error(label + " was split by CAD Partition into " +
+                                             std::to_string(images.Extent()) +
+                                             " pieces; this bridge requires one material domain per original solid.");
+                return images(1);
+            };
+
+            TopExp::MapShapes(partitioned, TopAbs_FACE, partitionFaces);
+            TopExp::MapShapes(partitioned, TopAbs_EDGE, partitionEdges);
+            // Build ownership only once. Resolving 5,000 CAD faces must NOT traverse
+            // every solid's entire face list for every source face.
+            TopExp::MapShapesAndAncestors(imported, TopAbs_FACE, TopAbs_SOLID, inputFaceOwners);
+            TopExp::MapShapesAndAncestors(imported, TopAbs_EDGE, TopAbs_SOLID, inputEdgeOwners);
+            for (int i : partitionOriginals)
+            {
+                auto solid = imageOf(partitionInputs[i - 1], TopAbs_SOLID,
+                                     "Original solid " + std::to_string(i));
+                if (!partitionSolids.Contains(solid) || mappedSolids.Contains(solid))
+                    throw std::runtime_error("Overlapping/removed CAD domain at original solid " + std::to_string(i));
+                mappedSolids.Add(solid);
+                solids[i - 1] = solid;
+            }
+            if (partitionSolids.Extent() != mappedSolids.Extent())
+                throw std::runtime_error("CAD Partition introduced unassigned domains (intersecting original solids)");
+
+            for (auto& s : sweeps)
+            {
+                s.solid = solids[s.original - 1];
+                if (s.mappedHex || s.radialPrism) continue;
+                s.source = imageOf(s.source, TopAbs_FACE, "Source of V" + std::to_string(s.label));
+                s.target = imageOf(s.target, TopAbs_FACE, "Target of V" + std::to_string(s.label));
+                TopTools_IndexedMapOfShape solidFaces; TopExp::MapShapes(s.solid, TopAbs_FACE, solidFaces);
+                if (!solidFaces.Contains(s.source) || !solidFaces.Contains(s.target))
+                    throw std::runtime_error("Sweep face no longer belongs to V" + std::to_string(s.label) +
+                                             " [original solid=" + std::to_string(s.original) + "] after CAD Partition");
+            }
+        }
         auto finalImages = [&](const TopoDS_Shape& original, TopAbs_ShapeEnum type) {
             TopTools_IndexedMapOfShape found;
+            const auto& finalMap = type == TopAbs_FACE ? partitionFaces :
+                type == TopAbs_EDGE ? partitionEdges : partitionSolids;
+            if (prePartitioned)
+            {
+                if (!original.IsNull() && original.ShapeType() == type && finalMap.Contains(original))
+                    found.Add(original);
+                return found;
+            }
             std::vector<int> originalOwners;
             if (type == TopAbs_SOLID)
             {
@@ -4110,8 +4884,6 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 if (copied.IsNull()) continue;
                 auto append = [&](const TopoDS_Shape& image) {
                     if (image.IsNull() || image.ShapeType() != type) return;
-                    const auto& finalMap = type == TopAbs_FACE ? partitionFaces :
-                        type == TopAbs_EDGE ? partitionEdges : partitionSolids;
                     if (finalMap.Contains(image)) found.Add(image);
                 };
                 if (partitionOriginals.size() <= 1) { append(copied); continue; }
@@ -4122,30 +4894,6 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             }
             return found;
         };
-        std::vector<TopoDS_Shape> solids(originals.Extent());
-        TopTools_IndexedMapOfShape mappedSolids;
-        for (int i : partitionOriginals)
-        {
-            auto solid = imageOf(partitionInputs[i - 1], TopAbs_SOLID,
-                                 "Original solid " + std::to_string(i));
-            if (!partitionSolids.Contains(solid) || mappedSolids.Contains(solid))
-                throw std::runtime_error("Overlapping/removed CAD domain at original solid " + std::to_string(i));
-            mappedSolids.Add(solid);
-            solids[i - 1] = solid;
-        }
-        if (partitionSolids.Extent() != mappedSolids.Extent())
-            throw std::runtime_error("CAD Partition introduced unassigned domains (intersecting original solids)");
-
-        for (auto& s : sweeps)
-        {
-            s.solid = solids[s.original - 1];
-            s.source = imageOf(s.source, TopAbs_FACE, "Source of V" + std::to_string(s.label));
-            s.target = imageOf(s.target, TopAbs_FACE, "Target of V" + std::to_string(s.label));
-            TopTools_IndexedMapOfShape solidFaces; TopExp::MapShapes(s.solid, TopAbs_FACE, solidFaces);
-            if (!solidFaces.Contains(s.source) || !solidFaces.Contains(s.target))
-                throw std::runtime_error("Sweep face no longer belongs to V" + std::to_string(s.label) +
-                                         " after CAD Partition");
-        }
         TopTools_IndexedMapOfShape faces;
         std::map<int, std::vector<int>> owners;
         for (int i = 0; i < int(solids.size()); ++i)
@@ -4221,6 +4969,19 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const Sweep& a = *first->second;
             const Sweep& b = *second->second;
             const TopoDS_Shape& interfaceFace = faces(entry.first);
+            if (a.radialPrism || b.radialPrism) continue;
+            if (a.mappedHex && b.mappedHex) continue;
+            if (a.mappedHex != b.mappedHex)
+            {
+                const Sweep& sw = a.mappedHex ? b : a;
+                const Sweep& mh = a.mappedHex ? a : b;
+                if (interfaceFace.IsSame(sw.target))
+                    throw std::runtime_error("Sweep V" + std::to_string(sw.label) +
+                        " [original solid=" + std::to_string(sw.original) +
+                        "] target cap meets MappedHex V" + std::to_string(mh.label) +
+                        "; orient the sweep away from the MappedHex block");
+                continue;
+            }
             const bool aCap = interfaceFace.IsSame(a.source) || interfaceFace.IsSame(a.target);
             const bool bCap = interfaceFace.IsSame(b.source) || interfaceFace.IsSame(b.target);
             const gp_Vec aDir = sweepDisplacement(a);
@@ -4228,12 +4989,14 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const double lengths = aDir.Magnitude() * bDir.Magnitude();
             if (lengths < 1.0e-16)
                 throw std::runtime_error("Sweep source/target face centers coincide on adjacent volumes V" +
-                                         std::to_string(a.label) + " and V" + std::to_string(b.label));
+                                         std::to_string(a.label) + " [original solid=" + std::to_string(a.original) + "] and V" +
+                                         std::to_string(b.label) + " [original solid=" + std::to_string(b.original) + "]");
             const double alignment = std::abs(aDir.Dot(bDir)) / lengths;
-            if (alignment < 0.98 || aCap != bCap)
+            if (alignment < 0.70 || aCap != bCap)
                 throw std::runtime_error("Adjacent sweep volumes V" + std::to_string(a.label) +
-                    " and V" + std::to_string(b.label) +
-                    " have incompatible directions across their shared face; "
+                    " [original solid=" + std::to_string(a.original) + "] and V" +
+                    std::to_string(b.label) + " [original solid=" + std::to_string(b.original) +
+                    "] have incompatible directions across their shared face; "
                     "use the same sweep axis for connected volumes or mesh one as Tet");
         }
         // Use only the CAD topology returned by the native OCC Partition.
@@ -4288,12 +5051,13 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             // not to be topological neighbours. A sub-compound is unavoidable
             // here, but its solids/faces are taken directly from the same
             // Partition result, so shared TopoDS sub-shapes are preserved.
+            BRep_Builder builder;
             TopoDS_Compound localShape; builder.MakeCompound(localShape);
             for (int i : included) builder.Add(localShape, solids[i - 1]);
             meshShape = localShape;
             log("SMESH geometry = subset of one local CAD Partition result (neighbour diagnostic only).");
         }
-        if (meshShape.IsNull() || !BRepCheck_Analyzer(meshShape).IsValid())
+        if (meshShape.IsNull() || (!prePartitioned && !BRepCheck_Analyzer(meshShape).IsValid()))
             throw std::runtime_error("Invalid mesh geometry after CAD Partition");
 
         SMESH_Gen* gen = generator();
@@ -4301,14 +5065,18 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         // Reject unsupported tasks explicitly; never convert them to Tet here.
         std::string inapplicable;
         for (const auto& s : sweeps)
+        {
+            if (s.mappedHex || s.radialPrism) continue;
             if (!StdMeshers_Prism_3D::IsApplicable(s.solid, true))
                 inapplicable += " [original solid=" + std::to_string(s.original) +
                     ", UI volume=" + std::to_string(s.label) + "]";
+        }
         if (!inapplicable.empty())
             throw std::runtime_error("SMESH Prism_3D native geometry applicability check rejected" +
                 inapplicable + "; sweep assignments unchanged, no Compute attempted");
         for (const auto& s : sweeps)
         {
+            if (s.mappedHex || s.radialPrism) continue;
             const int sourceEdges = SMESH_MesherHelper::Count(s.source, TopAbs_EDGE, true);
             const int targetEdges = SMESH_MesherHelper::Count(s.target, TopAbs_EDGE, true);
             if (sourceEdges != targetEdges)
@@ -4323,6 +5091,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         // SMESH owns dependency traversal; application code does not stage or retry Compute.
         *result = {};
         std::size_t nativeCompletedDomains = 0;
+        std::set<int> completedDomainIds;
         // Mesh borrows these observers; destroy it before observers/hypotheses.
         std::vector<std::unique_ptr<NativeDomainProgress>> nativeProgress;
         std::vector<std::unique_ptr<SMESH_Hypothesis>> hypotheses;
@@ -4404,7 +5173,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         }
         else
         {
-            log("SALOME GUI hierarchy: one parent Mesh; Source Face=NETGEN 1D-2D Quad-dominated, Target cap=native Prism_3D projection, vertical Edges=Regular 1D + NumberOfSegments, Sweep Solid=Prism_3D, remaining Solid=FULL NETGEN 1D-2D-3D.");
+            log("SALOME GUI hierarchy: one parent Mesh; Source Face=NETGEN 1D-2D Quad-dominated, Target cap=native Prism_3D projection, vertical Edges=Regular 1D + NumberOfSegments, Sweep Solid=Prism_3D, remaining Solid=NETGEN 1D-2D + NETGEN 3D.");
         }
         // Apply the source-size part of Face/Solid refinement BEFORE configuring
         // Source SubMeshes. These hypotheses are immutable after Compute.
@@ -4516,6 +5285,83 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         std::int64_t boundaryLayerTetFaces = 0;
         std::int64_t boundaryLayerSkippedSweepCaps = 0;
 
+        // Coordinate mixed Sweep + Tet + ViscousLayers so Tet 3D inflation
+        // never mutates an already-computed Prism_3D interface face.
+        std::vector<bool> tetSeededSource(sweeps.size(), false);
+        std::vector<bool> dependsOnTetSeed(sweeps.size(), false);
+        std::set<int> seedingTetSolids;
+        TopTools_IndexedMapOfShape viscousSourceFaces;
+        if (preferHex && request->boundaryLayerEnabled)
+        {
+            std::map<int, std::vector<int>> tetShrunkFaceOwners;
+            for (int tOrig : included)
+            {
+                if (sweepOriginals.count(tOrig)) continue;
+                TopTools_IndexedMapOfShape solidFaces, wallFaces, wallEdges;
+                TopExp::MapShapes(solids[tOrig - 1], TopAbs_FACE, solidFaces);
+                for (int sf = 1; sf <= solidFaces.Extent(); ++sf)
+                {
+                    const TopoDS_Shape& f = solidFaces(sf);
+                    if (wantsBoundaryLayerOnFace(f, tOrig))
+                    {
+                        wallFaces.Add(f);
+                        TopExp::MapShapes(f, TopAbs_EDGE, wallEdges);
+                    }
+                }
+                if (wallFaces.IsEmpty()) continue;
+                for (int sf = 1; sf <= solidFaces.Extent(); ++sf)
+                {
+                    const TopoDS_Shape& f = solidFaces(sf);
+                    if (wallFaces.Contains(f)) continue;
+                    TopTools_IndexedMapOfShape fEdges;
+                    TopExp::MapShapes(f, TopAbs_EDGE, fEdges);
+                    bool sharesWallEdge = false;
+                    for (int fe = 1; fe <= fEdges.Extent(); ++fe)
+                    {
+                        if (wallEdges.Contains(fEdges(fe))) { sharesWallEdge = true; break; }
+                    }
+                    if (!sharesWallEdge) continue;
+                    const int fid = faces.FindIndex(f);
+                    if (fid > 0) tetShrunkFaceOwners[fid].push_back(tOrig);
+                }
+            }
+            auto sharesFaceWithOtherSweep = [&](int fid, int selfOriginal) {
+                if (fid <= 0) return false;
+                const auto it = owners.find(fid);
+                if (it == owners.end()) return false;
+                for (int owner : it->second)
+                    if (owner != selfOriginal && sweepOriginals.count(owner)) return true;
+                return false;
+            };
+            for (int i = 0; i < int(sweeps.size()); ++i)
+            {
+                if (sweeps[i].mappedHex || sweeps[i].radialPrism) continue;
+                const int srcFid = faces.FindIndex(sweeps[i].source);
+                const int tgtFid = faces.FindIndex(sweeps[i].target);
+                const bool srcTetShrunk = (srcFid > 0 && tetShrunkFaceOwners.count(srcFid) > 0);
+                const bool tgtTetShrunk = (tgtFid > 0 && tetShrunkFaceOwners.count(tgtFid) > 0);
+                const bool srcHasOtherSweep = sharesFaceWithOtherSweep(srcFid, sweeps[i].original);
+                const bool tgtHasOtherSweep = sharesFaceWithOtherSweep(tgtFid, sweeps[i].original);
+                if (srcTetShrunk && !tgtTetShrunk && !srcHasOtherSweep)
+                {
+                    tetSeededSource[i] = true;
+                    const auto& seedOwners = tetShrunkFaceOwners[srcFid];
+                    seedingTetSolids.insert(seedOwners.begin(), seedOwners.end());
+                    log("BoundaryLayer on Sweep V" + std::to_string(sweeps[i].label) +
+                        ": shared source cap will be seeded by Tet ViscousLayers first.");
+                }
+                else if (tgtTetShrunk && !srcTetShrunk && !tgtHasOtherSweep)
+                {
+                    std::swap(sweeps[i].source, sweeps[i].target);
+                    tetSeededSource[i] = true;
+                    const auto& seedOwners = tetShrunkFaceOwners[tgtFid];
+                    seedingTetSolids.insert(seedOwners.begin(), seedOwners.end());
+                    log("BoundaryLayer on Sweep V" + std::to_string(sweeps[i].label) +
+                        ": flipped sweep direction so Tet ViscousLayers seeds shared cap first.");
+                }
+            }
+        }
+
         auto* sweepRegular = preferHex ? make(new StdMeshers_Regular_1D(gen->GetANewId(), gen)) : nullptr;
         // A target face can be the next block's source. Assigning independent
         // 2D algorithms to both caps makes Prism_3D premesh them differently.
@@ -4523,21 +5369,58 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         std::vector<int> dependencies(sweeps.size(), 0), sweepOrder;
         std::vector<std::vector<int>> successors(sweeps.size());
         std::vector<bool> inheritedSource(sweeps.size(), false);
+        std::vector<TopTools_IndexedMapOfShape> mappedSolidFaces(sweeps.size());
+        for (int j = 0; j < int(sweeps.size()); ++j)
+            if (sweeps[j].mappedHex)
+                TopExp::MapShapes(sweeps[j].solid, TopAbs_FACE, mappedSolidFaces[j]);
+
         for (int i = 0; i < int(sweeps.size()); ++i)
+        {
+            if (sweeps[i].mappedHex || sweeps[i].radialPrism) continue;
             for (int j = 0; j < int(sweeps.size()); ++j)
             {
-                if (i == j) continue;
+                if (i == j || sweeps[j].radialPrism) continue;
+                if (sweeps[j].mappedHex)
+                {
+                    if (mappedSolidFaces[j].Contains(sweeps[i].target))
+                        throw std::runtime_error("Sweep V" + std::to_string(sweeps[i].label) +
+                            " [original solid=" + std::to_string(sweeps[i].original) +
+                            "] target cap shares a face with MappedHex V" + std::to_string(sweeps[j].label) +
+                            "; orient sweep away from the MappedHex face");
+                    if (mappedSolidFaces[j].Contains(sweeps[i].source))
+                    {
+                        inheritedSource[i] = true;
+                        ++dependencies[i];
+                        successors[j].push_back(i);
+                        log("Shared cap: Sweep V" + std::to_string(sweeps[i].label) +
+                            " inherits source quad mesh from MappedHex V" + std::to_string(sweeps[j].label) + ".");
+                    }
+                    continue;
+                }
                 if (i < j && sweeps[i].target.IsSame(sweeps[j].target))
                     throw std::runtime_error("Two sweeps converge on the same target cap; orient the sweep chain consistently: V" +
-                                             std::to_string(sweeps[i].label) + ", V" + std::to_string(sweeps[j].label));
+                                             std::to_string(sweeps[i].label) + " [original solid=" + std::to_string(sweeps[i].original) + "], V" +
+                                             std::to_string(sweeps[j].label) + " [original solid=" + std::to_string(sweeps[j].original) + "]");
                 if (!sweeps[i].source.IsSame(sweeps[j].target)) continue;
                 inheritedSource[i] = true; ++dependencies[i]; successors[j].push_back(i);
                 if (sweeps[i].settings.quadrangleSource != sweeps[j].settings.quadrangleSource ||
                     sweeps[i].settings.sourceSize != sweeps[j].settings.sourceSize)
-                    throw std::runtime_error("Incompatible source settings along shared-cap sweep chain");
+                {
+                    if (!preferHex)
+                        throw std::runtime_error("Incompatible source settings along shared-cap sweep chain [original solid=" +
+                                                 std::to_string(sweeps[i].original) + "]");
+                    const double unifiedSize = std::min(sweeps[i].settings.sourceSize, sweeps[j].settings.sourceSize);
+                    const std::int32_t unifiedQuad =
+                        (sweeps[i].settings.quadrangleSource != 0 && sweeps[j].settings.quadrangleSource != 0) ? 1 : 0;
+                    sweeps[j].settings.sourceSize = unifiedSize;
+                    sweeps[i].settings.sourceSize = unifiedSize;
+                    sweeps[j].settings.quadrangleSource = unifiedQuad;
+                    sweeps[i].settings.quadrangleSource = unifiedQuad;
+                }
                 log("Shared cap: V" + std::to_string(sweeps[i].label) + " inherits source mesh from V" +
                     std::to_string(sweeps[j].label) + "; no independent 2D remesh.");
             }
+        }
         for (int i = 0; i < int(sweeps.size()); ++i)
             if (!dependencies[i]) sweepOrder.push_back(i);
         for (std::size_t k = 0; k < sweepOrder.size(); ++k)
@@ -4545,6 +5428,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 if (--dependencies[next] == 0) sweepOrder.push_back(next);
         if (sweepOrder.size() != sweeps.size())
             throw std::runtime_error("Cyclic sweep cap dependency; choose a consistent Source/Target direction");
+        dependsOnTetSeed = tetSeededSource;
+        for (int idx : sweepOrder)
+            if (dependsOnTetSeed[idx])
+                for (int next : successors[idx])
+                    dependsOnTetSeed[next] = true;
 
         // SALOME GUI does not require a second horizontal-edge discretizer
         // here. NETGEN 1D-2D owns the Source-face boundary edges and Prism_3D
@@ -4553,10 +5441,202 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         if (preferHex)
             log("Sweep horizontal edges are owned by Source NETGEN 1D-2D and native Prism_3D cap projection; only vertical edges receive explicit NumberOfSegments.");
 
+        struct UnifiedSourceSetting
+        {
+            bool quadAllowed = true;
+            double sourceSize = 0.0;
+            int ownerOriginal = 0;
+        };
+        TopTools_IndexedMapOfShape preSourceFaces;
+        std::map<int, UnifiedSourceSetting> unifiedSourceSettings;
+        if (preferHex)
+        {
+            for (int i = 0; i < int(sweeps.size()); ++i)
+            {
+                const auto& s = sweeps[i];
+                if (s.mappedHex || s.radialPrism || inheritedSource[i]) continue;
+                const int fid = preSourceFaces.Add(s.source);
+                const bool wantQuad = (s.settings.quadrangleSource != 0);
+                auto it = unifiedSourceSettings.find(fid);
+                if (it == unifiedSourceSettings.end())
+                {
+                    unifiedSourceSettings.emplace(fid, UnifiedSourceSetting{wantQuad, s.settings.sourceSize, s.original});
+                }
+                else
+                {
+                    it->second.quadAllowed = it->second.quadAllowed && wantQuad;
+                    if (s.settings.sourceSize < it->second.sourceSize)
+                    {
+                        it->second.sourceSize = s.settings.sourceSize;
+                        it->second.ownerOriginal = s.original;
+                    }
+                }
+            }
+        }
+
+        std::map<int, std::pair<std::vector<TopoDS_Shape>, std::vector<TopoDS_Shape>>> radialShellFaces;
         for (int i = 0; i < int(sweeps.size()); ++i)
         {
             const auto& s = sweeps[i]; const auto& req = s.settings;
             log("Sweep UI V" + std::to_string(s.label) + " maps to CADSolidId=" + std::to_string(s.original));
+            if (s.mappedHex)
+            {
+                auto* regular = sweepRegular ? sweepRegular : make(new StdMeshers_Regular_1D(gen->GetANewId(), gen));
+                auto* length = make(new StdMeshers_LocalLength(gen->GetANewId(), gen));
+                length->SetLength(req.sourceSize);
+                auto* quad = make(new StdMeshers_Quadrangle_2D(gen->GetANewId(), gen));
+                requireHypothesis(*mesh, s.solid, *regular, "Regular_1D on MappedHex solid");
+                requireHypothesis(*mesh, s.solid, *length, "LocalLength on MappedHex solid");
+                requireHypothesis(*mesh, s.solid, *quad, "Quadrangle_2D on MappedHex solid");
+                if (StdMeshers_Hexa_3D::IsApplicable(s.solid, false))
+                {
+                    auto* hexa = make(new StdMeshers_Hexa_3D(gen->GetANewId(), gen));
+                    requireHypothesis(*mesh, s.solid, *hexa, "Hexa_3D on MappedHex solid");
+                    log("MappedHex V" + std::to_string(s.label) + " [original solid=" + std::to_string(s.original) +
+                        "]: Regular_1D + Quadrangle_2D + StdMeshers_Hexa_3D.");
+                }
+                else
+                {
+                    auto* compHexa = make(new StdMeshers_CompositeHexa_3D(gen->GetANewId(), gen));
+                    requireHypothesis(*mesh, s.solid, *compHexa, "CompositeHexa_3D on MappedHex solid");
+                    log("MappedHex V" + std::to_string(s.label) + " [original solid=" + std::to_string(s.original) +
+                        "]: Regular_1D + Quadrangle_2D + StdMeshers_CompositeHexa_3D.");
+                }
+                TopExp::MapShapes(s.solid, TopAbs_EDGE, sweepEdges);
+                TopExp::MapShapes(s.solid, TopAbs_FACE, sweepFaces);
+                continue;
+            }
+            if (s.radialPrism)
+            {
+                if (!StdMeshers_RadialPrism_3D::IsApplicable(s.solid, false))
+                    throw std::runtime_error("RadialPrism V" + std::to_string(s.label) +
+                        " [original solid=" + std::to_string(s.original) +
+                        "] is not applicable for StdMeshers_RadialPrism_3D");
+
+                const TopoDS_Shell outerShell = BRepClass3d::OuterShell(TopoDS::Solid(s.solid));
+                TopoDS_Shell innerShell;
+                for (TopExp_Explorer shEx(s.solid, TopAbs_SHELL); shEx.More(); shEx.Next())
+                {
+                    if (!shEx.Current().IsSame(outerShell))
+                    {
+                        innerShell = TopoDS::Shell(shEx.Current());
+                        break;
+                    }
+                }
+                if (outerShell.IsNull() || innerShell.IsNull())
+                    throw std::runtime_error("RadialPrism V" + std::to_string(s.label) +
+                        " [original solid=" + std::to_string(s.original) +
+                        "] requires distinct outer and inner shells");
+
+                TopTools_IndexedMapOfShape outerFaces, innerFaces;
+                TopExp::MapShapes(outerShell, TopAbs_FACE, outerFaces);
+                TopExp::MapShapes(innerShell, TopAbs_FACE, innerFaces);
+                if (outerFaces.Extent() < 1 || outerFaces.Extent() != innerFaces.Extent())
+                    throw std::runtime_error("RadialPrism V" + std::to_string(s.label) +
+                        " [original solid=" + std::to_string(s.original) +
+                        "] outer/inner shells must have identical face counts");
+
+                std::vector<std::pair<TopoDS_Shape, TopoDS_Shape>> facePairs;
+                facePairs.reserve(std::size_t(outerFaces.Extent()));
+                if (outerFaces.Extent() == 1)
+                {
+                    facePairs.emplace_back(innerFaces(1), outerFaces(1));
+                }
+                else
+                {
+                    Bnd_Box solidBox;
+                    BRepBndLib::Add(s.solid, solidBox);
+                    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+                    solidBox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+                    const gp_Pnt solidCenter(0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax));
+
+                    auto faceSignature = [&](const TopoDS_Shape& shape) {
+                        const TopoDS_Face f = TopoDS::Face(shape);
+                        GProp_GProps gprops;
+                        BRepGProp::SurfaceProperties(f, gprops);
+                        const gp_Pnt c = gprops.CentreOfMass();
+                        GeomAbs_SurfaceType st = GeomAbs_OtherSurface;
+                        try
+                        {
+                            st = BRepAdaptor_Surface(f, false).GetType();
+                        }
+                        catch (...) {}
+                        return std::make_pair(c, st);
+                    };
+
+                    std::vector<std::pair<gp_Pnt, GeomAbs_SurfaceType>> outerSig(std::size_t(outerFaces.Extent() + 1));
+                    for (int j = 1; j <= outerFaces.Extent(); ++j)
+                        outerSig[std::size_t(j)] = faceSignature(outerFaces(j));
+
+                    std::vector<bool> usedOuter(std::size_t(outerFaces.Extent() + 1), false);
+                    for (int k = 1; k <= innerFaces.Extent(); ++k)
+                    {
+                        const auto inSig = faceSignature(innerFaces(k));
+                        const gp_Vec inVec(solidCenter, inSig.first);
+                        const double inMag = inVec.Magnitude();
+                        int bestJ = -1;
+                        double bestScore = -1.0e30;
+                        for (int j = 1; j <= outerFaces.Extent(); ++j)
+                        {
+                            if (usedOuter[std::size_t(j)])
+                                continue;
+                            const auto& outSig = outerSig[std::size_t(j)];
+                            const gp_Vec outVec(solidCenter, outSig.first);
+                            const double outMag = outVec.Magnitude();
+                            double dirTerm = 0.0;
+                            if (inMag > 1.0e-9 && outMag > 1.0e-9)
+                                dirTerm = inVec.Dot(outVec) / (inMag * outMag);
+                            else
+                                dirTerm = -inSig.first.Distance(outSig.first);
+                            const double score = (inSig.second == outSig.second ? 2.0 : 0.0) + dirTerm;
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                bestJ = j;
+                            }
+                        }
+                        if (bestJ <= 0)
+                            throw std::runtime_error("RadialPrism V" + std::to_string(s.label) +
+                                " failed to pair inner and outer shell faces");
+                        usedOuter[std::size_t(bestJ)] = true;
+                        facePairs.emplace_back(innerFaces(k), outerFaces(bestJ));
+                    }
+                }
+
+                const TopoDS_Shape outerTarget =
+                    (outerFaces.Extent() == 1) ? outerFaces(1) : TopoDS_Shape(outerShell);
+                auto* surface2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
+                auto* params2d = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
+                configureSweepSource(params2d, req.sourceSize, s.original);
+                params2d->SetQuadAllowed(true);
+                requireHypothesis(*mesh, outerTarget, *surface2d, "NETGEN_1D2D on RadialPrism outer shell");
+                requireHypothesis(*mesh, outerTarget, *params2d, "NETGEN 2D params on RadialPrism outer shell");
+
+                auto& recordedFaces = radialShellFaces[i];
+                for (int j = 1; j <= outerFaces.Extent(); ++j)
+                    recordedFaces.first.push_back(outerFaces(j));
+                for (const auto& [innerFace, outerFace] : facePairs)
+                {
+                    auto* innerProj = make(new StdMeshers_Projection_1D2D(gen->GetANewId(), gen));
+                    requireHypothesis(*mesh, innerFace, *innerProj, "Projection_1D2D on RadialPrism inner shell");
+                    auto* innerSrc = make(new StdMeshers_ProjectionSource2D(gen->GetANewId(), gen));
+                    innerSrc->SetSourceFace(outerFace);
+                    requireHypothesis(*mesh, innerFace, *innerSrc, "ProjectionSource2D on RadialPrism inner shell");
+                    recordedFaces.second.push_back(innerFace);
+                }
+
+                auto* layersHyp = make(new StdMeshers_NumberOfLayers(gen->GetANewId(), gen));
+                layersHyp->SetNumberOfLayers(req.layers);
+                requireHypothesis(*mesh, s.solid, *layersHyp, "NumberOfLayers on RadialPrism solid");
+                auto* radial3d = make(new StdMeshers_RadialPrism_3D(gen->GetANewId(), gen));
+                requireHypothesis(*mesh, s.solid, *radial3d, "RadialPrism_3D on nested-shell solid");
+                log("RadialPrism V" + std::to_string(s.label) + " [original solid=" + std::to_string(s.original) +
+                    "]: outer-shell NETGEN_1D2D(QuadAllowed) + inner-shell Projection_1D2D + NumberOfLayers(" +
+                    std::to_string(req.layers) + ") + StdMeshers_RadialPrism_3D.");
+                TopExp::MapShapes(s.solid, TopAbs_EDGE, sweepEdges);
+                TopExp::MapShapes(s.solid, TopAbs_FACE, sweepFaces);
+                continue;
+            }
             if (!preferHex)
             {
                 auto* size = make(new StdMeshers_LocalLength(gen->GetANewId(), gen));
@@ -4604,14 +5684,26 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             }
             else if (sourceSettings.count(sourceId))
             {
-                if (sourceSettings[sourceId] != settings)
-                    throw std::runtime_error("Incompatible source settings on a shared face near V" + std::to_string(s.label));
+                if (!preferHex)
+                {
+                    if (sourceSettings[sourceId] != settings)
+                        throw std::runtime_error("Incompatible source settings on a shared face near V" + std::to_string(s.label));
+                }
+                else
+                {
+                    log("Shared source cap: V" + std::to_string(s.label) + " reuses unified 2D source mesh.");
+                }
             }
             else
             {
-                sourceSettings[sourceId] = settings;
                 if (preferHex)
                 {
+                    const int preFid = preSourceFaces.FindIndex(s.source);
+                    const auto unifiedIt = (preFid > 0) ? unifiedSourceSettings.find(preFid) : unifiedSourceSettings.end();
+                    const bool quadAllowed = (unifiedIt != unifiedSourceSettings.end()) ? unifiedIt->second.quadAllowed : (req.quadrangleSource != 0);
+                    const double sourceSize = (unifiedIt != unifiedSourceSettings.end()) ? unifiedIt->second.sourceSize : req.sourceSize;
+                    const int ownerOrig = (unifiedIt != unifiedSourceSettings.end()) ? unifiedIt->second.ownerOriginal : s.original;
+                    sourceSettings[sourceId] = {quadAllowed, sourceSize};
                     // Match the SALOME GUI Source-face SubMesh exactly:
                     // NETGEN 1D-2D owns both the Source boundary edges and the
                     // Quad-dominated surface. No extra horizontal 1D hypothesis
@@ -4620,12 +5712,13 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     auto* source2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
                     requireHypothesis(*mesh, s.source, *source2d, "NETGEN_1D2D quad-dominated sweep source");
                     auto* params = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
-                    configureSweepSource(params, req.sourceSize);
-                    params->SetQuadAllowed(req.quadrangleSource != 0);
+                    configureSweepSource(params, sourceSize, ownerOrig);
+                    params->SetQuadAllowed(quadAllowed);
                     requireHypothesis(*mesh, s.source, *params, "NETGEN sweep source parameters");
                 }
                 else
                 {
+                    sourceSettings[sourceId] = settings;
                     SMESH_Hypothesis* source2d = req.quadrangleSource
                         ? static_cast<SMESH_Hypothesis*>(make(new StdMeshers_Quadrangle_2D(gen->GetANewId(), gen)))
                         : static_cast<SMESH_Hypothesis*>(make(new NETGENPlugin_NETGEN_2D_ONLY(gen->GetANewId(), gen)));
@@ -4633,7 +5726,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     if (!req.quadrangleSource)
                     {
                         auto* params = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
-                        configureSweepSource(params, req.sourceSize);
+                        configureSweepSource(params, req.sourceSize, s.original);
                         requireHypothesis(*mesh, s.source, *params, "Triangle source parameters");
                     }
                 }
@@ -4644,7 +5737,12 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             // This is the native, non-conflicting way to combine Sweep and wall
             // layers. Source/Target cap faces themselves are intentionally not
             // treated as wall layers in this simple workflow.
-            if (request->boundaryLayerEnabled && preferHex && !inheritedSource[i])
+            if (request->boundaryLayerEnabled && preferHex && tetSeededSource[i])
+            {
+                log("BoundaryLayer on Sweep V" + std::to_string(s.label) +
+                    ": inherits near-wall layers from Tet ViscousLayers on shared cap.");
+            }
+            if (request->boundaryLayerEnabled && preferHex && !inheritedSource[i] && !tetSeededSource[i])
             {
                 TopTools_IndexedMapOfShape sourceBoundaryEdges;
                 TopExp::MapShapes(s.source, TopAbs_EDGE, sourceBoundaryEdges);
@@ -4688,6 +5786,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     viscous2d->SetMethod(static_cast<StdMeshers_ViscousLayers::ExtrusionMethod>(request->extrusionMethod));
                     requireHypothesis(*mesh, s.source, *viscous2d,
                                       "ViscousLayers2D on Sweep Source");
+                    viscousSourceFaces.Add(s.source);
                     log("BoundaryLayer on Sweep V" + std::to_string(s.label) +
                         ": Source ViscousLayers2D edges=" + std::to_string(viscousEdgeIds.size()) +
                         ", layers=" + std::to_string(request->boundaryLayers) + ".");
@@ -4879,14 +5978,46 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 ", edge=" + std::to_string(skippedRemoteEdges) + ".");
         }
 
-        // Configure the remaining Tet regions exactly as SALOME GUI Solid
-        // SubMeshes: one FULL NETGEN 1D-2D-3D algorithm/hypothesis on each
-        // remaining SOLID. More-local Sweep Source/vertical SubMeshes override
-        // this solid-level algorithm where applicable; target caps are created
-        // by Prism_3D itself and are then reused as the Sweep/Tet interface.
+        // Configure the remaining Tet regions as separate native SubMesh algorithms
+        // on each remaining SOLID: NETGEN 1D-2D (`NETGENPlugin_NETGEN_2D`) plus
+        // NETGEN 3D (`NETGENPlugin_NETGEN_3D`). Separating 2D and 3D ensures all
+        // surface faces finish cleanly before NETGEN 3D builds a fresh surface+
+        // pyramid proxy mesh with `QuadToTriaAdaptor`. More-local Sweep Source/
+        // vertical SubMeshes override this solid-level 2D algorithm; target caps
+        // are created by Prism_3D and reused as the Sweep/Tet interface.
         if (preferHex)
         {
-            auto* fullTet = make(new NETGENPlugin_NETGEN_2D3D(gen->GetANewId(), gen));
+            TopTools_IndexedMapOfShape immutableSweepInterfaces;
+            if (request->boundaryLayerEnabled && request->automaticWall)
+            {
+                std::map<int, bool> isNativeHexa3D;
+                std::map<int, std::size_t> sweepIdxByOrig;
+                for (std::size_t si = 0; si < sweeps.size(); ++si)
+                {
+                    sweepIdxByOrig[sweeps[si].original] = si;
+                    isNativeHexa3D[sweeps[si].original] =
+                        sweeps[si].mappedHex && StdMeshers_Hexa_3D::IsApplicable(sweeps[si].solid, false);
+                }
+                for (const auto& entry : owners)
+                {
+                    if (entry.second.size() != 2) continue;
+                    const int o0 = entry.second[0];
+                    const int o1 = entry.second[1];
+                    if (!included.count(o0) || !included.count(o1)) continue;
+                    const bool s0 = sweepOriginals.count(o0) != 0;
+                    const bool s1 = sweepOriginals.count(o1) != 0;
+                    if (s0 == s1) continue;
+                    const int swOrig = s0 ? o0 : o1;
+                    if (isNativeHexa3D[swOrig]) continue;
+                    const std::size_t swIdx = sweepIdxByOrig[swOrig];
+                    const TopoDS_Shape& iface = faces(entry.first);
+                    if (tetSeededSource[swIdx] && iface.IsSame(sweeps[swIdx].source)) continue;
+                    immutableSweepInterfaces.Add(iface);
+                }
+            }
+
+            auto* tetSurf = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
+            auto* tetVol = make(new NETGENPlugin_NETGEN_3D(gen->GetANewId(), gen));
 
             std::size_t tetSolidsConfigured = 0;
             for (int i : included)
@@ -4898,29 +6029,70 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 const auto local = localVolumeTargets.find(solidId);
                 if (local != localVolumeTargets.end()) solidSize = local->second;
 
-                auto* fullHyp = make(new NETGENPlugin_Hypothesis(gen->GetANewId(), gen));
-                configureMixedNetgen(fullHyp, solidSize, i);
-                fullHyp->SetQuadAllowed(false);
-                requireHypothesis(*mesh, solid, *fullTet,
-                                  "FULL NETGEN 1D-2D-3D on remaining Solid SubMesh");
-                requireHypothesis(*mesh, solid, *fullHyp,
-                                  "FULL NETGEN parameters on remaining Solid SubMesh");
+                auto* surfHyp = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
+                configureMixedNetgen(surfHyp, solidSize, i, true);
+                surfHyp->SetQuadAllowed(false);
+
+                auto* volHyp = make(new NETGENPlugin_Hypothesis(gen->GetANewId(), gen));
+                configureMixedNetgen(volHyp, solidSize, i, false);
+                volHyp->SetQuadAllowed(false);
+
+                requireHypothesis(*mesh, solid, *tetSurf,
+                                  "NETGEN 1D-2D on remaining Solid SubMesh");
+                requireHypothesis(*mesh, solid, *surfHyp,
+                                  "NETGEN 2D parameters on remaining Solid SubMesh");
+                requireHypothesis(*mesh, solid, *tetVol,
+                                  "NETGEN 3D on remaining Solid SubMesh");
+                requireHypothesis(*mesh, solid, *volHyp,
+                                  "NETGEN 3D parameters on remaining Solid SubMesh");
 
                 if (request->boundaryLayerEnabled)
                 {
                     std::vector<int> wallIds;
                     TopTools_IndexedMapOfShape solidFacesForLayer;
                     TopExp::MapShapes(solid, TopAbs_FACE, solidFacesForLayer);
+                    TopTools_IndexedMapOfShape immutableEdges;
+                    if (request->automaticWall && !immutableSweepInterfaces.IsEmpty())
+                    {
+                        for (int f = 1; f <= solidFacesForLayer.Extent(); ++f)
+                        {
+                            const TopoDS_Shape& iface = solidFacesForLayer(f);
+                            if (immutableSweepInterfaces.Contains(iface))
+                                TopExp::MapShapes(iface, TopAbs_EDGE, immutableEdges);
+                        }
+                    }
+                    std::size_t skippedImmutableTetWalls = 0;
                     for (int f = 1; f <= solidFacesForLayer.Extent(); ++f)
                     {
                         const TopoDS_Shape face = solidFacesForLayer(f);
                         if (!wantsBoundaryLayerOnFace(face,i)) continue;
+                        if (request->automaticWall && !immutableEdges.IsEmpty())
+                        {
+                            TopTools_IndexedMapOfShape faceEdges;
+                            TopExp::MapShapes(face, TopAbs_EDGE, faceEdges);
+                            bool touchesImmutable = false;
+                            for (int fe = 1; fe <= faceEdges.Extent(); ++fe)
+                            {
+                                if (immutableEdges.Contains(faceEdges(fe))) { touchesImmutable = true; break; }
+                            }
+                            if (touchesImmutable)
+                            {
+                                ++skippedImmutableTetWalls;
+                                continue;
+                            }
+                        }
                         const int faceShapeId = mesh->GetMeshDS()->ShapeToIndex(face);
                         if (faceShapeId > 0)
                         {
                             wallIds.push_back(faceShapeId);
                             ++boundaryLayerTetFaces;
                         }
+                    }
+                    if (skippedImmutableTetWalls > 0)
+                    {
+                        log("BoundaryLayer on Tet solid " + std::to_string(i) + ": skipped " +
+                            std::to_string(skippedImmutableTetWalls) +
+                            " auto-wall face(s) bordering an immutable Prism_3D/non-Hexa_3D interface to preserve conformity.");
                     }
                     if (!wallIds.empty())
                     {
@@ -4944,21 +6116,53 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             for (int sweepIndex : sweepOrder)
             {
                 const auto& s = sweeps[sweepIndex];
-                if (!inheritedSource[sweepIndex] && !seedFaces.Contains(s.source))
+                if (s.mappedHex)
+                {
+                    nativePriority.push_back(mesh->GetSubMesh(s.solid)->GetId());
+                    continue;
+                }
+                if (s.radialPrism)
+                {
+                    const auto itFaces = radialShellFaces.find(sweepIndex);
+                    if (itFaces != radialShellFaces.end())
+                    {
+                        for (const TopoDS_Shape& f : itFaces->second.first)
+                            nativePriority.push_back(mesh->GetSubMesh(f)->GetId());
+                        for (const TopoDS_Shape& f : itFaces->second.second)
+                            nativePriority.push_back(mesh->GetSubMesh(f)->GetId());
+                    }
+                    nativePriority.push_back(mesh->GetSubMesh(s.solid)->GetId());
+                    continue;
+                }
+                if (!inheritedSource[sweepIndex] && !dependsOnTetSeed[sweepIndex] && !seedFaces.Contains(s.source))
                 {
                     seedFaces.Add(s.source);
                     nativePriority.push_back(mesh->GetSubMesh(s.source)->GetId());
                 }
             }
             for (int sweepIndex : sweepOrder)
-                nativePriority.push_back(mesh->GetSubMesh(sweeps[sweepIndex].solid)->GetId());
+                if (!sweeps[sweepIndex].mappedHex && !sweeps[sweepIndex].radialPrism && !dependsOnTetSeed[sweepIndex])
+                    nativePriority.push_back(mesh->GetSubMesh(sweeps[sweepIndex].solid)->GetId());
+            for (int sweepIndex : sweepOrder)
+            {
+                const auto& s = sweeps[sweepIndex];
+                if (!s.mappedHex && !s.radialPrism && !inheritedSource[sweepIndex] &&
+                    dependsOnTetSeed[sweepIndex] && !seedFaces.Contains(s.source))
+                {
+                    seedFaces.Add(s.source);
+                    nativePriority.push_back(mesh->GetSubMesh(s.source)->GetId());
+                }
+            }
             for (int i : included)
                 if (!sweepOriginals.count(i))
                     nativePriority.push_back(mesh->GetSubMesh(solids[i - 1])->GetId());
+            for (int sweepIndex : sweepOrder)
+                if (!sweeps[sweepIndex].mappedHex && !sweeps[sweepIndex].radialPrism && dependsOnTetSeed[sweepIndex])
+                    nativePriority.push_back(mesh->GetSubMesh(sweeps[sweepIndex].solid)->GetId());
             TListOfListOfInt meshOrder;
             if (nativePriority.size() > 1) meshOrder.push_back(nativePriority);
             mesh->SetMeshOrder(meshOrder);
-            log("All local SubMeshes configured before first Compute: remaining FULL NETGEN Solid SubMeshes=" +
+            log("All local SubMeshes configured before first Compute: remaining NETGEN 1D-2D + NETGEN 3D Solid SubMeshes=" +
                 std::to_string(tetSolidsConfigured) + ". Native priority includes source-face and solid SubMeshes.");
         }
 
@@ -4997,31 +6201,162 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             return state;
         };
 
+        NativeNetgenCancellationScope activeCancellation(gen, mesh.get(), meshShape, hypotheses);
+        checkNativeCancel("cancelled before conformal Compute");
+
         if (preferHex)
         {
             for (int i : included)
             {
                 auto observer = std::make_unique<NativeDomainProgress>([&, i]() {
-                    log("原生域进度：" + std::to_string(++nativeCompletedDomains) + "/" +
+                    const std::size_t doneCount = completedDomainIds.insert(i).second
+                        ? ++nativeCompletedDomains
+                        : nativeCompletedDomains;
+                    log("原生域进度：" + std::to_string(doneCount) + "/" +
                         std::to_string(included.size()) + "；已完成实体索引 " + std::to_string(i));
                 });
                 auto* sub = mesh->GetSubMesh(solids[i - 1]);
                 sub->SetEventListener(observer.get(), nullptr, sub);
                 nativeProgress.push_back(std::move(observer));
             }
+            const auto tMappedStart = std::chrono::steady_clock::now();
+            for (int sweepIndex : sweepOrder)
+            {
+                const auto& s = sweeps[sweepIndex];
+                if (!s.mappedHex) continue;
+                (void)runCancellableCompute(gen, *mesh, s.solid, activeCancellation);
+                checkNativeCancel("cancelled during MappedHex pre-compute");
+            }
+            const auto tSourceStart = std::chrono::steady_clock::now();
+            log("[网格耗时][SMESH-MappedHex预计算] " + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(tSourceStart - tMappedStart).count()) + " ms");
+            TopTools_IndexedMapOfShape repairedSourceFaces;
+            for (int sweepIndex : sweepOrder)
+            {
+                const auto& s = sweeps[sweepIndex];
+                if (s.mappedHex || s.radialPrism || s.settings.quadrangleSource != 1 ||
+                    inheritedSource[sweepIndex] || repairedSourceFaces.Contains(s.source))
+                {
+                    continue;
+                }
+                repairedSourceFaces.Add(s.source);
+                (void)runCancellableCompute(gen, *mesh, s.source, activeCancellation);
+                checkNativeCancel("cancelled during Sweep source 2D pre-compute");
+                const int repaired = repairConcaveSweepSourceQuads(
+                    mesh.get(), s.source, viscousSourceFaces.Contains(s.source) ? 0.01 : 0.20);
+                if (repaired > 0)
+                {
+                    log("[SMESH SweepSource Repair] Solid=" + std::to_string(s.label) +
+                        " split " + std::to_string(repaired) +
+                        " concave/degenerate 2D quads into conformal triangles before Prism_3D.");
+                }
+            }
+            const auto tPrismStart = std::chrono::steady_clock::now();
+            log("[网格耗时][SMESH-扫掠起始面与修复] " + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(tPrismStart - tSourceStart).count()) + " ms");
+            for (int sweepIndex : sweepOrder)
+            {
+                const auto& s = sweeps[sweepIndex];
+                if (s.mappedHex || s.radialPrism || dependsOnTetSeed[sweepIndex]) continue;
+                (void)runCancellableCompute(gen, *mesh, s.solid, activeCancellation);
+                checkNativeCancel("cancelled during Prism_3D pre-compute");
+            }
+            for (int repairPass = 0; repairPass < 3; ++repairPass)
+            {
+                std::set<int> sweepsToRecompute;
+                auto cleanShape = [&](const TopoDS_Shape& shape)
+                {
+                    if (shape.IsNull()) return;
+                    if (auto* sub = mesh->GetSubMesh(shape))
+                        sub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                };
+                for (int sweepIndex : sweepOrder)
+                {
+                    const auto& s = sweeps[sweepIndex];
+                    if (s.mappedHex || s.radialPrism || s.settings.quadrangleSource != 1 ||
+                        inheritedSource[sweepIndex] || dependsOnTetSeed[sweepIndex])
+                        continue;
+                    const int fixedCols =
+                        repairNegativeJacobianSweepHexColumns(mesh.get(), s.solid, s.source, s.settings.layers);
+                    if (fixedCols > 0)
+                    {
+                        cleanShape(s.solid);
+                        cleanShape(s.target);
+                        sweepsToRecompute.insert(sweepIndex);
+                        for (int depIndex : sweepOrder)
+                        {
+                            if (depIndex == sweepIndex) continue;
+                            const auto& ds = sweeps[depIndex];
+                            if (ds.mappedHex || ds.radialPrism) continue;
+                            if (ds.source.IsSame(s.source) || ds.source.IsSame(s.target) ||
+                                ds.target.IsSame(s.source) || ds.target.IsSame(s.target))
+                            {
+                                cleanShape(ds.solid);
+                                cleanShape(ds.target);
+                                sweepsToRecompute.insert(depIndex);
+                            }
+                        }
+                        log("[SMESH SweepHex Repair] Solid=" + std::to_string(s.label) +
+                            " split " + std::to_string(fixedCols) +
+                            " twisted hex column(s) on source cap and re-extruded Prism_3D (before Tet compute).");
+                    }
+                }
+                if (sweepsToRecompute.empty())
+                    break;
+                checkNativeCancel("cancelled during Sweep hex column repair");
+                for (int sweepIndex : sweepOrder)
+                {
+                    if (!sweepsToRecompute.count(sweepIndex)) continue;
+                    (void)runCancellableCompute(gen, *mesh, sweeps[sweepIndex].solid, activeCancellation);
+                    checkNativeCancel("cancelled during Sweep hex column re-extrude");
+                }
+            }
+            const auto tTetStart = std::chrono::steady_clock::now();
+            log("[网格耗时][SMESH-Prism3D与扭曲列修复] " + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(tTetStart - tPrismStart).count()) + " ms");
+            if (!seedingTetSolids.empty())
+            {
+                for (int tOrig : seedingTetSolids)
+                {
+                    log("Pre-computing Tet+ViscousLayers seeding solid " + std::to_string(tOrig) +
+                        " before dependent Prism_3D sweep(s).");
+                    (void)runCancellableCompute(gen, *mesh, solids[tOrig - 1], activeCancellation);
+                    checkNativeCancel("cancelled during Tet+ViscousLayers seeding pre-compute");
+                }
+            }
             log("Compute parent Mesh once; native SMESH manages SubMesh dependencies with source-aware native priority.");
-            if (!gen->Compute(*mesh, meshShape))
+            bool parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+            log("[网格耗时][SMESH-剩余Tet计算] " + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tTetStart).count()) + " ms");
+            if (!parentComputed)
             {
                 countElements(*mesh, result->elements);
                 std::string failedDomains;
+                auto findSolidFailureDetail = [&](const TopoDS_Shape& parentSolid) -> std::string {
+                    auto* solidSub = mesh->GetSubMesh(parentSolid);
+                    if (solidSub && solidSub->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE)
+                        return computeError(*mesh, parentSolid);
+                    for (const TopAbs_ShapeEnum st : {TopAbs_FACE, TopAbs_EDGE})
+                    {
+                        TopTools_IndexedMapOfShape subShapes;
+                        TopExp::MapShapes(parentSolid, st, subShapes);
+                        for (int k = 1; k <= subShapes.Extent(); ++k)
+                        {
+                            auto* childSub = mesh->GetSubMesh(subShapes(k));
+                            if (childSub && childSub->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE)
+                                return computeError(*mesh, subShapes(k));
+                        }
+                    }
+                    return {};
+                };
                 for (int i : included)
                 {
                     auto* sub = mesh->GetSubMesh(solids[i - 1]);
-                    if (sub->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE)
+                    const std::string subErr = findSolidFailureDetail(solids[i - 1]);
+                    if (sub->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE || !subErr.empty())
                     {
                         const std::string detail = " [original solid=" + std::to_string(i) +
-                            ", CAD shape=" + std::to_string(sub->GetId()) + "]" +
-                            computeError(*mesh, solids[i - 1]);
+                            ", CAD shape=" + std::to_string(sub->GetId()) + "]" + subErr;
                         log("Native failed domain:" + detail);
                         if (const auto error = sub->GetComputeError())
                         {
@@ -5092,9 +6427,12 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             // Legacy mode keeps the historical staged Compute sequence.
             for (int sweepIndex : sweepOrder)
             {
+                checkNativeCancel("cancelled before Sweep volume Compute");
                 const auto& s = sweeps[sweepIndex];
                 log("Sweep V" + std::to_string(s.label) + " started");
-                if (!gen->Compute(*mesh, s.solid, SMESH_Gen::SHAPE_ONLY))
+                const bool sweepComputed = runCancellableCompute(gen, *mesh, s.solid, activeCancellation,
+                                                                 SMESH_Gen::SHAPE_ONLY);
+                if (!sweepComputed)
                 {
                     if (mesh->NbHexas() + mesh->NbPrisms() > 0)
                     {
@@ -5138,6 +6476,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             std::size_t surfaceNumber = 0;
             for (const auto& entry : owners)
             {
+                checkNativeCancel("cancelled before 2D boundary Compute");
                 bool active = false;
                 for (int i : entry.second) active |= included.count(i) != 0;
                 if (!active || sweepFaces.Contains(faces(entry.first))) continue;
@@ -5146,7 +6485,9 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 if (surfaceNumber == 1 || surfaceNumber % 10 == 0)
                     log("Remaining 2D boundaries: face " + std::to_string(surfaceNumber) +
                         ", CADFaceId=" + std::to_string(entry.first));
-                if (!gen->Compute(*mesh, face, SMESH_Gen::SHAPE_ONLY))
+                const bool faceComputed = runCancellableCompute(gen, *mesh, face, activeCancellation,
+                                                                SMESH_Gen::SHAPE_ONLY);
+                if (!faceComputed)
                 {
                     GProp_GProps faceProps;
                     BRepGProp::SurfaceProperties(face, faceProps);
@@ -5169,9 +6510,12 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             }
             for (int i : included)
             {
+                checkNativeCancel("cancelled before Tet solid Compute");
                 if (sweepOriginals.count(i)) continue;
                 log("Remaining original solid " + std::to_string(i) + ": NETGEN Tet + pyramid transition started");
-                if (!gen->Compute(*mesh, solids[i - 1], SMESH_Gen::SHAPE_ONLY))
+                const bool solidComputed = runCancellableCompute(gen, *mesh, solids[i - 1], activeCancellation,
+                                                                 SMESH_Gen::SHAPE_ONLY);
+                if (!solidComputed)
                     throw std::runtime_error("NETGEN failed on original solid " + std::to_string(i) + computeError(*mesh, solids[i - 1]));
                 ++result->tetVolumes;
                 countElements(*mesh, result->elements);
@@ -5203,6 +6547,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
 
         // Index only expected interface facets, keeping verification memory
         // proportional to the interfaces instead of all tetrahedral faces.
+        const auto tVerifyStart = std::chrono::steady_clock::now();
         using Facet = std::array<smIdType, 5>;
         struct Interface { int face; std::set<int> expected; std::vector<int> actual; };
         std::map<Facet, Interface> interfaces;
@@ -5258,10 +6603,112 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     log("Bad interface CAD face=" + std::to_string(c.face) + ", adjacent volume cells=" + std::to_string(c.actual.size()));
             }
         }
+        if (result->badInterfaceElements > 0)
+        {
+            std::map<int, std::pair<int, std::string>> solidInfoByShapeId;
+            for (int origIdx : included)
+            {
+                const int sid = mesh->GetMeshDS()->ShapeToIndex(solids[origIdx - 1]);
+                std::string method = "Tet";
+                const auto swIt = sweepByOriginal.find(origIdx);
+                if (swIt != sweepByOriginal.end())
+                {
+                    if (swIt->second->mappedHex) method = "MappedHex";
+                    else if (swIt->second->radialPrism) method = "RadialPrism";
+                    else method = "Prism3D";
+                }
+                solidInfoByShapeId[sid] = {origIdx, method};
+            }
+            auto describeSid = [&](int sid) -> std::string {
+                auto it = solidInfoByShapeId.find(sid);
+                if (it == solidInfoByShapeId.end()) return "sid=" + std::to_string(sid);
+                return std::to_string(it->second.first) + "(" + it->second.second + ")";
+            };
+            auto faceRole = [&](int faceId) -> std::string {
+                const TopoDS_Shape& f = faces(faceId);
+                std::string role;
+                for (const auto& s : sweeps)
+                {
+                    if (!s.mappedHex && !s.radialPrism)
+                    {
+                        if (f.IsSame(s.source))
+                        {
+                            if (!role.empty()) role += "+";
+                            role += "V" + std::to_string(s.label) + ".source";
+                        }
+                        if (f.IsSame(s.target))
+                        {
+                            if (!role.empty()) role += "+";
+                            role += "V" + std::to_string(s.label) + ".target";
+                        }
+                    }
+                }
+                return role.empty() ? "side/cap" : role;
+            };
+            struct BadFaceSummary
+            {
+                std::set<int> expectedSids;
+                int count = 0;
+                int c0 = 0;
+                int c1 = 0;
+                int c2p = 0;
+                int sampleNodes = 0;
+                std::vector<int> sampleActualSids;
+            };
+            std::map<int, BadFaceSummary> badByFace;
+            for (const auto& entry : interfaces)
+            {
+                const auto& c = entry.second;
+                if (c.actual.size() == 2 && std::set<int>(c.actual.begin(), c.actual.end()) == c.expected)
+                    continue;
+                auto& s = badByFace[c.face];
+                if (s.count == 0)
+                {
+                    s.expectedSids = c.expected;
+                    s.sampleNodes = int(entry.first[0]);
+                    s.sampleActualSids = c.actual;
+                }
+                ++s.count;
+                if (c.actual.empty()) ++s.c0;
+                else if (c.actual.size() == 1) ++s.c1;
+                else ++s.c2p;
+            }
+            std::vector<std::pair<int, BadFaceSummary>> sortedBad(badByFace.begin(), badByFace.end());
+            std::sort(sortedBad.begin(), sortedBad.end(),
+                      [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+            const int limit = std::min<int>(int(sortedBad.size()), 10);
+            for (int k = 0; k < limit; ++k)
+            {
+                const int fid = sortedBad[k].first;
+                const auto& s = sortedBad[k].second;
+                std::string ownersDesc, actualDesc;
+                for (int sid : s.expectedSids)
+                {
+                    if (!ownersDesc.empty()) ownersDesc += ", ";
+                    ownersDesc += describeSid(sid);
+                }
+                for (int sid : s.sampleActualSids)
+                {
+                    if (!actualDesc.empty()) actualDesc += ", ";
+                    actualDesc += describeSid(sid);
+                }
+                log("Bad interface summary CAD face=" + std::to_string(fid) +
+                    " role=" + faceRole(fid) +
+                    " badFacets=" + std::to_string(s.count) +
+                    " (actual0=" + std::to_string(s.c0) +
+                    ",actual1=" + std::to_string(s.c1) +
+                    ",actual2p=" + std::to_string(s.c2p) + ")" +
+                    " owners=[" + ownersDesc + "]" +
+                    " sampleFacetNodes=" + std::to_string(s.sampleNodes) +
+                    " actualOwners=[" + actualDesc + "]");
+            }
+        }
         log("Interface check: CAD faces=" + std::to_string(result->interfaceFaces) +
             ", facets=" + std::to_string(result->interfaceElements) +
             ", matched=" + std::to_string(result->matchedInterfaceElements) +
             ", bad=" + std::to_string(result->badInterfaceElements));
+        log("[网格耗时][SMESH-共形校验] " + std::to_string(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tVerifyStart).count()) + " ms");
         if (result->badInterfaceElements) throw std::runtime_error("Non-conforming interfaces detected; final mesh not published");
         if (!result->interfaceElements) log("No shared interfaces in this scope: conformity is NOT demonstrated.");
         std::vector<std::pair<int,int>> uiFaceMap;
@@ -5309,6 +6756,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             }
             std::int64_t invalidCells = 0;
             std::int64_t unassignedCells = 0;
+            std::set<int> invalidVolumeSolids;
             auto volumeIt = mesh->GetMeshDS()->volumesIterator();
             while (volumeIt->more())
             {
@@ -5318,29 +6766,50 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 if (!cadVolumes.count(shapeId)) { ++unassignedCells; continue; }
                 SMDS_VolumeTool tool(cell);
                 const double volume = tool.GetSize();
-                if (!std::isfinite(volume) || volume <= 0.0) { ++invalidCells; continue; }
+                if (!std::isfinite(volume) || volume <= 0.0)
+                {
+                    ++invalidCells;
+                    invalidVolumeSolids.insert(labelForShape[shapeId]);
+                    continue;
+                }
                 meshVolumes[shapeId] += volume;
             }
             if (invalidCells || unassignedCells)
+            {
+                std::string badTags;
+                for (int sid : invalidVolumeSolids)
+                    badTags += " [original solid=" + std::to_string(sid) + "]";
                 throw std::runtime_error("Mixed volume audit: invalid/unassigned cells=" +
-                    std::to_string(invalidCells) + "/" + std::to_string(unassignedCells));
+                    std::to_string(invalidCells) + "/" + std::to_string(unassignedCells) + badTags);
+            }
             double worstError = 0.0;
             int worstSolid = 0;
+            std::vector<int> failingVolumeSolids;
             for (const auto& item : cadVolumes)
             {
                 const double ratio = std::abs(meshVolumes[item.first] - item.second) / item.second;
                 if (ratio > worstError) { worstError = ratio; worstSolid = labelForShape[item.first]; }
+                if (ratio > 0.10) failingVolumeSolids.push_back(labelForShape[item.first]);
             }
             log("CAD volume audit: worst solid=" + std::to_string(worstSolid) +
                 " relative error=" + std::to_string(worstError * 100.0) + "%");
             if (worstError > 0.10)
-                throw std::runtime_error("Mixed mesh differs from CAD by over 10% on solid " +
-                    std::to_string(worstSolid) + "; increase curved-face precision or reduce the MinSize limit. No mesh published.");
+            {
+                std::sort(failingVolumeSolids.begin(), failingVolumeSolids.end());
+                failingVolumeSolids.erase(std::unique(failingVolumeSolids.begin(), failingVolumeSolids.end()),
+                                          failingVolumeSolids.end());
+                std::string failedTags;
+                for (int sid : failingVolumeSolids)
+                    failedTags += " [original solid=" + std::to_string(sid) + "]";
+                throw std::runtime_error("Mixed mesh differs from CAD by over 10%" +
+                    failedTags + "; increase curved-face precision or reduce the MinSize limit. No mesh published.");
+            }
             if (worstError > 0.02)
                 log("WARNING: mixed CAD/mesh solid-volume difference exceeds 2%; inspect small curved features.");
         }
+        checkNativeCancel("cancelled before conformal VTK export");
         writeLegacyVtk(*mesh, utf8Path(request->vtkPathUtf8), regions,
-                       false, uiFaceMap);
+                       false, uiFaceMap, true);
         log("SUCCESS: mixed mesh published; sweep=" + std::to_string(result->sweptVolumes) +
             ", remaining=" + std::to_string(result->tetVolumes) + ", hex=" + std::to_string(result->elements.hexahedra) +
             ", prism=" + std::to_string(result->elements.prisms) + ", tet=" + std::to_string(result->elements.tetrahedra) +
@@ -5349,11 +6818,16 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
     }
     catch (const std::exception& ex)
     {
-        log(std::string("FAILED: ") + ex.what()); setError(error, errorCapacity, ex.what()); return 1;
+        const std::string msg = g_netgenCancelRequested.load(std::memory_order_acquire)
+            ? std::string("SMESH_CANCELLED: native conformal Compute interrupted")
+            : std::string(ex.what());
+        log(std::string("FAILED: ") + msg); setError(error, errorCapacity, msg.c_str()); return 1;
     }
     catch (...)
     {
-        const char* message = "Unknown exception in SMESH mixed mesh";
+        const char* message = g_netgenCancelRequested.load(std::memory_order_acquire)
+            ? "SMESH_CANCELLED: native conformal Compute interrupted"
+            : "Unknown exception in SMESH mixed mesh";
         log(message); setError(error, errorCapacity, message); return 2;
     }
 }
@@ -5526,8 +7000,15 @@ extern "C" CAE_SMESH_API int cae_smesh_generate_workflow(const CaeSMESHWorkflowR
             mesh->GetSubMesh(edges(control.shapeIndex)); ++result->localEdges;
         }
         if (progress) progress(context, "SMESH: computing conformal surface SubMeshes");
-        if (!gen->CheckAlgoState(*mesh, shape) || !gen->Compute(*mesh, shape))
-            throw std::runtime_error("SMESH surface Compute failed" + computeError(*mesh, shape));
+        {
+            NativeNetgenCancellationScope cancelScope(gen, mesh.get(), shape, hypotheses);
+            checkNativeCancel("cancelled before surface Compute");
+            if (!gen->CheckAlgoState(*mesh, shape))
+                throw std::runtime_error("SMESH surface Compute failed" + computeError(*mesh, shape));
+            const bool surfComputed = runCancellableCompute(gen, *mesh, shape, cancelScope);
+            if (!surfComputed)
+                throw std::runtime_error("SMESH surface Compute failed" + computeError(*mesh, shape));
+        }
         if (input->elementOrder == 2) SMESH_MeshEditor(mesh.get()).ConvertToQuadratic(false, false);
         auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
         auto points = vtkSmartPointer<vtkPoints>::New(); points->SetDataTypeToDouble();

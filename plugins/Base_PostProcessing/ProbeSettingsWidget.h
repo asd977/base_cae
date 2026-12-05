@@ -73,6 +73,8 @@ class ProbeSettingsWidget : public BasePage
     vtkSmartPointer<vtkPointLocator> m_pointLocator;
     vtkDataSet* m_locatorDataSet{};
     bool m_hooked{false};
+    bool m_leftDown{false};
+    int m_pressPos[2]{0, 0};
     bool m_hasPendingEnabledState{false};
     bool m_pendingEnabledState{false};
 

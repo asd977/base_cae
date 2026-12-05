@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include <PublicVariables.h>
+#include <SmeshWorkflowData.h>
 
 // SMESH mixed-mesh workflow state.
 //
@@ -754,12 +755,108 @@ inline QVector<MixedSettings> mixedSettingsFromJson(const QJsonArray& arr)
     return out;
 }
 
+struct AutoDecomposeConfig
+{
+    int strategies = SmeshMeshOptions::All;
+    QVector<int> excludedVolumeUiIds;
+};
+
+inline const QString kAutoDecomposeConfigKey = QStringLiteral("mesh.smesh.auto.decompose");
+
+inline AutoDecomposeConfig autoDecomposeConfigForPlan(const QString& planUuid)
+{
+    AutoDecomposeConfig cfg;
+    if (planUuid.isEmpty()) return cfg;
+    const QVariantMap record = PublicVariables::instance().get(kAutoDecomposeConfigKey).toMap()
+        .value(planUuid).toMap();
+    if (record.isEmpty()) return cfg;
+    cfg.strategies = record.value(QStringLiteral("strategies"), SmeshMeshOptions::All).toInt() & SmeshMeshOptions::All;
+    for (const auto& v : record.value(QStringLiteral("excludedVolumeUiIds")).toList()) {
+        const int id = v.toInt();
+        if (id > 0 && !cfg.excludedVolumeUiIds.contains(id)) cfg.excludedVolumeUiIds.push_back(id);
+    }
+    return cfg;
+}
+
+inline void setAutoDecomposeConfigForPlan(const QString& planUuid, const AutoDecomposeConfig& cfg)
+{
+    if (planUuid.isEmpty()) return;
+    QVariantMap all = PublicVariables::instance().get(kAutoDecomposeConfigKey).toMap();
+    QVariantMap record;
+    record.insert(QStringLiteral("strategies"), cfg.strategies & SmeshMeshOptions::All);
+    QVariantList ids;
+    for (int id : cfg.excludedVolumeUiIds) if (id > 0) ids.push_back(id);
+    record.insert(QStringLiteral("excludedVolumeUiIds"), ids);
+    all.insert(planUuid, record);
+    PublicVariables::instance().set(kAutoDecomposeConfigKey, all, QStringLiteral("mesh"));
+}
+
+inline QJsonObject autoDecomposeConfigToJson(const AutoDecomposeConfig& cfg)
+{
+    QJsonArray ids;
+    for (int id : cfg.excludedVolumeUiIds) if (id > 0) ids.append(id);
+    return {{QStringLiteral("strategies"), cfg.strategies & SmeshMeshOptions::All},
+            {QStringLiteral("excluded_volume_ids"), ids}};
+}
+
+inline AutoDecomposeConfig autoDecomposeConfigFromJson(const QJsonObject& obj)
+{
+    AutoDecomposeConfig cfg;
+    cfg.strategies = obj.value(QStringLiteral("strategies")).toInt(SmeshMeshOptions::All) & SmeshMeshOptions::All;
+    for (const auto& v : obj.value(QStringLiteral("excluded_volume_ids")).toArray()) {
+        const int id = v.toInt();
+        if (id > 0 && !cfg.excludedVolumeUiIds.contains(id)) cfg.excludedVolumeUiIds.push_back(id);
+    }
+    return cfg;
+}
+
+struct RegionalMethodRule
+{
+    int volumeUiId = -1;
+    int algorithmMode = SmeshMeshOptions::MappedHex;
+    bool allowAutoDecompose = true;
+    double maxSize = 0.0;
+};
+
+inline QJsonArray regionalMethodsToJson(const QVector<RegionalMethodRule>& rules)
+{
+    QJsonArray arr;
+    for (const auto& r : rules) {
+        arr.push_back(QJsonObject{
+            {QStringLiteral("volume_id"), r.volumeUiId},
+            {QStringLiteral("algorithm_mode"), r.algorithmMode},
+            {QStringLiteral("allow_auto_decompose"), r.allowAutoDecompose},
+            {QStringLiteral("max_size"), r.maxSize}
+        });
+    }
+    return arr;
+}
+
+inline QVector<RegionalMethodRule> regionalMethodsFromJson(const QJsonArray& arr)
+{
+    QVector<RegionalMethodRule> out;
+    for (const auto& v : arr) {
+        const QJsonObject o = v.toObject();
+        RegionalMethodRule r;
+        r.volumeUiId = o.value(QStringLiteral("volume_id")).toInt(-1);
+        r.algorithmMode = o.value(QStringLiteral("algorithm_mode")).toInt(SmeshMeshOptions::MappedHex);
+        if (r.algorithmMode < SmeshMeshOptions::MappedHex || r.algorithmMode > SmeshMeshOptions::RadialSweep)
+            r.algorithmMode = SmeshMeshOptions::MappedHex;
+        r.allowAutoDecompose = o.value(QStringLiteral("allow_auto_decompose")).toBool(
+            r.algorithmMode != SmeshMeshOptions::RadialSweep);
+        r.maxSize = o.value(QStringLiteral("max_size")).toDouble(0.0);
+        if (r.volumeUiId > 0) out.push_back(r);
+    }
+    return out;
+}
+
 inline void reset()
 {
     setPartitionRules({});
     setSweepTasks({});
     setTetTasks({});
     PublicVariables::instance().set(kExplicitRegionSelectionKey, QVariantMap{}, QStringLiteral("mesh"));
+    PublicVariables::instance().set(kAutoDecomposeConfigKey, QVariantMap{}, QStringLiteral("mesh"));
     setMixedSettings({});
 }
 } // namespace MeshSmeshWorkflowState

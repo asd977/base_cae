@@ -3863,7 +3863,7 @@ bool GeometryWorkbench::prepareMeshingGeometry(int dimension, QString& outputPat
     if (dimension == 3)
     {
         const QString brep = QDir(dataDir).filePath(QStringLiteral("ExportedModel.brep"));
-        generateStepFile();
+        ensureMeshingBrep3D();
         if (!QFileInfo::exists(brep) || QFileInfo(brep).size() <= 0) {
             diagnostic = tr("三维网格几何导出失败：没有生成有效的 BREP 文件。");
             return false;
@@ -4171,25 +4171,23 @@ bool GeometryWorkbench::prepareMeshingGeometry(int dimension, QString& outputPat
     return false;
 }
 
-void GeometryWorkbench::generateStepFile()
+bool GeometryWorkbench::ensureMeshingBrep3D(TopoDS_Compound* outCompound)
 {
     const QString dataDir = MeshWorkingPaths::dataDir();
     const QString stepPath = QDir(dataDir).filePath("ExportedModel.step");
-    const QString stepTemporaryPath = stepPath + QStringLiteral(".tmp");
     const QString brepPath = QDir(dataDir).filePath("ExportedModel.brep");
     const QString brepTemporaryPath = brepPath + QStringLiteral(".tmp");
 
-    QFile::remove(stepTemporaryPath);
     QFile::remove(brepTemporaryPath);
 
     try
     {
         if (!MeshWorkingPaths::prepare() || !QDir().mkpath(dataDir))
-            return;
+            return false;
 
         GeomManager::GeomManagerInstance* mgr = GeomManager::GeomManagerInstance::getInstance();
         if (!mgr)
-            return;
+            return false;
 
         TopoDS_Compound compound;
         BRep_Builder builder;
@@ -4236,28 +4234,44 @@ void GeometryWorkbench::generateStepFile()
 
         if (!hasShape) {
             QFile::remove(stepPath); QFile::remove(brepPath);
+            QFile::remove(brepPath + QStringLiteral(".shape-index.json"));
             m_exportedGeometryShapes.clear();
-            return;
+            m_exportedGeometryBytes = 0;
+            m_exportedGeometryModifiedMsecs = 0;
+            return false;
         }
         QVector<TopoDS_Shape> exportShapes;
-        for (int i=1;i<=uniqueSolids.Extent();++i) exportShapes.append(uniqueSolids(i));
+        exportShapes.reserve(uniqueSolids.Extent() + nonSolidShapes.size());
+        for (int i = 1; i <= uniqueSolids.Extent(); ++i)
+            exportShapes.append(uniqueSolids(i));
         exportShapes += nonSolidShapes;
+
         bool unchanged = exportShapes.size() == m_exportedGeometryShapes.size();
-        for (qsizetype i=0;unchanged && i<exportShapes.size();++i)
+        for (qsizetype i = 0; unchanged && i < exportShapes.size(); ++i)
             unchanged = exportShapes[i].IsEqual(m_exportedGeometryShapes[i]);
         const QFileInfo previous(brepPath);
         if (unchanged && previous.isFile() && previous.size() == m_exportedGeometryBytes
             && previous.lastModified().toMSecsSinceEpoch() == m_exportedGeometryModifiedMsecs
-            && QFileInfo::exists(brepPath + QStringLiteral(".shape-index.json"))
-            && QFileInfo::exists(stepPath)) return;
+            && QFileInfo::exists(brepPath + QStringLiteral(".shape-index.json")))
+        {
+            if (outCompound)
+                *outCompound = compound;
+            return true;
+        }
+
         QFile::remove(stepPath); QFile::remove(brepPath);
         QFile::remove(brepPath + QStringLiteral(".shape-index.json"));
         QFile::remove(brepPath + QStringLiteral(".finalized.brep"));
         QFile::remove(brepPath + QStringLiteral(".finalized.brep.topology-map.json"));
         m_exportedGeometryShapes.clear();
 
-        // BREP 保留给需要直接使用 OCC 几何的网格功能；不做额外预检、修复或诊断快照。
-        if (BRepTools::Write(compound, brepTemporaryPath.toLocal8Bit().constData()))
+        // Write meshing BREP without viewport display triangulations so export, snapshot copy,
+        // and SMESH parsing stay compact and fast.
+        if (BRepTools::Write(compound,
+                             brepTemporaryPath.toLocal8Bit().constData(),
+                             Standard_False,
+                             Standard_False,
+                             TopTools_FormatVersion_CURRENT))
         {
             if (!QFile::rename(brepTemporaryPath, brepPath))
             {
@@ -4272,16 +4286,54 @@ void GeometryWorkbench::generateStepFile()
         }
 
         if (!writeJsonFile(brepPath + QStringLiteral(".shape-index.json"),
-                           GeometryEntityTools::meshingShapeIndexMap(uuids,compound))) {
+                           GeometryEntityTools::meshingShapeIndexMap(uuids, compound))) {
             QFile::remove(brepPath);
             qWarning() << "Cannot publish explicit meshing topology indices";
-            return;
+            return false;
         }
         const QFileInfo exported(brepPath);
-        if (!exported.isFile() || exported.size() <= 0) return;
-        m_exportedGeometryShapes = exportShapes;
+        if (!exported.isFile() || exported.size() <= 0) return false;
+        m_exportedGeometryShapes = std::move(exportShapes);
         m_exportedGeometryBytes = exported.size();
         m_exportedGeometryModifiedMsecs = exported.lastModified().toMSecsSinceEpoch();
+        if (outCompound)
+            *outCompound = compound;
+        return true;
+    }
+    catch (const Standard_Failure& failure)
+    {
+        QFile::remove(brepTemporaryPath);
+        qWarning() << "Failed to generate meshing BREP:"
+                   << (failure.GetMessageString() ? failure.GetMessageString() : "OCCT exception");
+        return false;
+    }
+    catch (const std::exception& error)
+    {
+        QFile::remove(brepTemporaryPath);
+        qWarning() << "Failed to generate meshing BREP:" << error.what();
+        return false;
+    }
+}
+
+void GeometryWorkbench::generateStepFile()
+{
+    const QString dataDir = MeshWorkingPaths::dataDir();
+    const QString stepPath = QDir(dataDir).filePath("ExportedModel.step");
+    const QString stepTemporaryPath = stepPath + QStringLiteral(".tmp");
+    QFile::remove(stepTemporaryPath);
+
+    try
+    {
+        TopoDS_Compound compound;
+        if (!ensureMeshingBrep3D(&compound))
+            return;
+
+        const QFileInfo stepInfo(stepPath);
+        if (stepInfo.isFile() && stepInfo.size() > 0 &&
+            stepInfo.lastModified().toMSecsSinceEpoch() >= m_exportedGeometryModifiedMsecs)
+        {
+            return;
+        }
 
         // STEP remains available for exchange; meshing consumes the indexed BREP.
         STEPControl_Writer stepWriter;
@@ -4308,14 +4360,12 @@ void GeometryWorkbench::generateStepFile()
     catch (const Standard_Failure& failure)
     {
         QFile::remove(stepTemporaryPath);
-        QFile::remove(brepTemporaryPath);
         qWarning() << "Failed to generate geometry exchange files:"
                    << (failure.GetMessageString() ? failure.GetMessageString() : "OCCT exception");
     }
     catch (const std::exception& error)
     {
         QFile::remove(stepTemporaryPath);
-        QFile::remove(brepTemporaryPath);
         qWarning() << "Failed to generate geometry exchange files:" << error.what();
     }
 }

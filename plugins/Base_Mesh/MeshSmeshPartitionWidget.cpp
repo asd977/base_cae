@@ -6,21 +6,24 @@
 #include <services/PreProcessingService.h>
 #include <services/MeshModuleControllerService.h>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFont>
 #include <QFormLayout>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
-#include <QMessageBox>
 #include <QMetaObject>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QScrollArea>
 #include <QSizePolicy>
 #include <QSlider>
+#include <QTabWidget>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
@@ -67,33 +70,167 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     root->setSpacing(6);
     root->addWidget(m_selectionPresentation.createViewSelector(this));
 
-    auto* title = new QLabel(tr("扫掠分块"), this);
+    auto* title = new QLabel(tr("辅助分块"), this);
     QFont f = title->font();
     f.setBold(true); f.setPointSize(f.pointSize() + 2); title->setFont(f);
     root->addWidget(title);
 
-    m_ownerLabel = new QLabel(tr("当前网格：分块用于扫掠区域"), this);
+    m_ownerLabel = new QLabel(tr("当前网格：统一配置自动分块策略与手动切面"), this);
     m_ownerLabel->setWordWrap(true);
     m_ownerLabel->setStyleSheet(QStringLiteral("color: palette(mid);"));
     root->addWidget(m_ownerLabel);
 
     auto* hint = new QLabel(
-        tr("只做手动分块：先选要切的实体，再选 X/Y/Z 方向和坐标。"
-           "切面只作用于这个实体，不会切到其它实体，也不会修改原始几何。"), this);
+        tr("先执行手动切面，再按启用策略对剩余实体自动分块；全部仅作用于网格计算 copy，不修改原始工程几何。"), this);
     hint->setWordWrap(true);
     MeshSettingsUi::hideExplanation(hint);
     MeshSettingsUi::hideExplanation(m_ownerLabel);
     root->addWidget(hint);
+
+    m_tabs = new QTabWidget(this);
+    m_tabs->setObjectName(QStringLiteral("partitionModeTabs"));
+    root->addWidget(m_tabs, 1);
+
+    // Tab 0: 自动分块策略
+    auto* autoPage = new QWidget(m_tabs);
+    auto* autoLayout = new QVBoxLayout(autoPage);
+    autoLayout->setContentsMargins(6, 8, 6, 6);
+    autoLayout->setSpacing(6);
+
+    auto* stratGroup = new QGroupBox(tr("自动分块策略（仅自动六面体模式生效）"), autoPage);
+    auto* stratLayout = new QVBoxLayout(stratGroup);
+    stratLayout->setContentsMargins(8, 8, 8, 8);
+    stratLayout->setSpacing(4);
+    const QList<QPair<int, QString>> strategyDefs{
+        {SmeshMeshOptions::Stepped, tr("台阶 / 多高度体自动分块")},
+        {SmeshMeshOptions::Revolved, tr("360° 闭合回转体分块")},
+        {SmeshMeshOptions::CurvedPath, tr("多段空间路径分块（弯管/方管）")},
+        {SmeshMeshOptions::MultiHole, tr("多孔板正交切分联动 O-Grid")},
+        {SmeshMeshOptions::CrossSection, tr("凹角 / 多边形截面自动分块")},
+        {SmeshMeshOptions::OGrid, tr("自动 O-Grid（圆柱、圆台、圆环、圆孔板）")}
+    };
+    m_strategyChecks.clear();
+    for (const auto& def : strategyDefs)
+    {
+        auto* box = new QCheckBox(def.second, stratGroup);
+        box->setProperty("strategyFlag", def.first);
+        box->setChecked((m_autoStrategies & def.first) != 0);
+        stratLayout->addWidget(box);
+        m_strategyChecks.append(box);
+        connect(box, &QCheckBox::toggled, this, [this](bool) {
+            if (m_loadingAutoConfig) return;
+            m_autoStrategies = 0;
+            for (const auto* b : m_strategyChecks)
+                if (b->isChecked()) m_autoStrategies |= b->property("strategyFlag").toInt();
+            saveAutoDecomposeConfig();
+            emit autoDecomposeChanged();
+        });
+    }
+    auto* stratBtnRow = new QHBoxLayout();
+    auto* stratAll = new QPushButton(tr("全选"), stratGroup);
+    auto* stratNone = new QPushButton(tr("全部关闭"), stratGroup);
+    stratBtnRow->addWidget(stratAll, 1);
+    stratBtnRow->addWidget(stratNone, 1);
+    stratLayout->addLayout(stratBtnRow);
+    connect(stratAll, &QPushButton::clicked, this, [this] {
+        m_loadingAutoConfig = true;
+        m_autoStrategies = SmeshMeshOptions::All;
+        for (auto* b : m_strategyChecks) b->setChecked(true);
+        m_loadingAutoConfig = false;
+        saveAutoDecomposeConfig();
+        emit autoDecomposeChanged();
+    });
+    connect(stratNone, &QPushButton::clicked, this, [this] {
+        m_loadingAutoConfig = true;
+        m_autoStrategies = 0;
+        for (auto* b : m_strategyChecks) b->setChecked(false);
+        m_loadingAutoConfig = false;
+        saveAutoDecomposeConfig();
+        emit autoDecomposeChanged();
+    });
+    autoLayout->addWidget(stratGroup);
+
+    auto* exclGroup = new QGroupBox(tr("排除自动分块的几何体（保持整体验算）"), autoPage);
+    auto* exclLayout = new QVBoxLayout(exclGroup);
+    exclLayout->setContentsMargins(8, 8, 8, 8);
+    exclLayout->setSpacing(5);
+    m_excludedVolumes = new QListWidget(exclGroup);
+    m_excludedVolumes->setObjectName(QStringLiteral("excludedDecomposeVolumes"));
+    m_excludedVolumes->setMinimumHeight(96);
+    m_excludedVolumes->setMaximumHeight(136);
+    exclLayout->addWidget(m_excludedVolumes, 1);
+    auto* exclBtnRow = new QHBoxLayout();
+    m_pickExcludedBtn = new QPushButton(tr("图形区拾取"), exclGroup);
+    auto* clearExclBtn = new QPushButton(tr("清空排除"), exclGroup);
+    exclBtnRow->addWidget(m_pickExcludedBtn, 1);
+    exclBtnRow->addWidget(clearExclBtn, 1);
+    exclLayout->addLayout(exclBtnRow);
+    autoLayout->addWidget(exclGroup);
+
+    auto* autoPreviewBtn = new QPushButton(tr("预览自动分块与方案"), autoPage);
+    autoPreviewBtn->setObjectName(QStringLiteral("previewAutoDecomposeBtn"));
+    autoPreviewBtn->setMinimumHeight(28);
+    autoLayout->addWidget(autoPreviewBtn);
+    m_autoStatus = new QLabel(autoPage);
+    m_autoStatus->setWordWrap(true);
+    m_autoStatus->setTextFormat(Qt::PlainText);
+    m_autoStatus->hide();
+    autoLayout->addWidget(m_autoStatus);
+    auto* planHost = new QWidget(autoPage);
+    planHost->setObjectName(QStringLiteral("meshAutomaticPlanHost"));
+    auto* planLayout = new QVBoxLayout(planHost);
+    planLayout->setContentsMargins(0, 0, 0, 0);
+    autoLayout->addWidget(planHost);
+    autoLayout->addStretch();
+
+    connect(m_pickExcludedBtn, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::beginExcludedVolumePick);
+    connect(clearExclBtn, &QPushButton::clicked, this, [this] {
+        m_excludedVolumeIds.clear();
+        refreshExcludedVolumeList();
+        saveAutoDecomposeConfig();
+        emit autoDecomposeChanged();
+    });
+    connect(m_excludedVolumes, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
+        if (m_loadingAutoConfig) return;
+        m_excludedVolumeIds.clear();
+        for (int i = 0; i < m_excludedVolumes->count(); ++i) {
+            const auto* item = m_excludedVolumes->item(i);
+            if (item->checkState() == Qt::Checked)
+                m_excludedVolumeIds.push_back(item->data(Qt::UserRole).toInt());
+        }
+        saveAutoDecomposeConfig();
+        emit autoDecomposeChanged();
+    });
+    connect(m_excludedVolumes, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
+        if (!item || !m_selectionPresentation.showingGeometry()) return;
+        const int id = item->data(Qt::UserRole).toInt();
+        if (id > 0) m_selectionPresentation.setSelectedEntities(3, {id});
+    });
+    connect(autoPreviewBtn, &QPushButton::clicked, this, [this]() {
+        stopPick();
+        emit autoPreviewRequested(&m_selectionPresentation);
+    });
+    auto* autoScroll = new QScrollArea(m_tabs);
+    autoScroll->setWidgetResizable(true);
+    autoScroll->setFrameShape(QFrame::NoFrame);
+    autoScroll->setWidget(autoPage);
+    m_tabs->addTab(autoScroll, tr("自动分块策略"));
+
+    // Tab 1: 手动切面分块
+    auto* manualPage = new QWidget(m_tabs);
+    auto* manualLayout = new QVBoxLayout(manualPage);
+    manualLayout->setContentsMargins(6, 8, 6, 6);
+    manualLayout->setSpacing(6);
 
     auto* form = new QFormLayout();
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setVerticalSpacing(6);
 
-    m_targetVolume = new QComboBox(this);
+    m_targetVolume = new QComboBox(manualPage);
     m_targetVolume->setMinimumWidth(0);
     m_targetVolume->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    auto* targetEditor = new QWidget(this);
+    auto* targetEditor = new QWidget(manualPage);
     auto* targetRow = new QHBoxLayout(targetEditor);
     targetRow->setContentsMargins(0, 0, 0, 0);
     targetRow->setSpacing(6);
@@ -102,12 +239,12 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     targetRow->addWidget(pickTarget);
     form->addRow(tr("目标实体"), targetEditor);
 
-    m_axis = new QComboBox(this);
+    m_axis = new QComboBox(manualPage);
     m_axis->addItem(tr("X = 常数"), 0);
     m_axis->addItem(tr("Y = 常数"), 1);
     m_axis->addItem(tr("Z = 常数"), 2);
 
-    auto* coordEditor = new QWidget(this);
+    auto* coordEditor = new QWidget(manualPage);
     auto* coordCol = new QVBoxLayout(coordEditor);
     coordCol->setContentsMargins(0, 0, 0, 0);
     coordCol->setSpacing(4);
@@ -133,48 +270,64 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
 
     form->addRow(tr("切面方向"), m_axis);
     form->addRow(tr("切面位置"), coordEditor);
-    root->addLayout(form);
+    manualLayout->addLayout(form);
 
     auto* addRow = new QHBoxLayout();
     addRow->setSpacing(6);
-    auto* addAxis = new QPushButton(tr("添加切面"), this);
-    m_updateAxis = new QPushButton(tr("更新选中"), this);
+    auto* addAxis = new QPushButton(tr("添加切面"), manualPage);
+    m_updateAxis = new QPushButton(tr("更新选中"), manualPage);
     m_updateAxis->setEnabled(false);
     addRow->addWidget(addAxis, 1);
     addRow->addWidget(m_updateAxis, 1);
-    root->addLayout(addRow);
+    manualLayout->addLayout(addRow);
 
-    m_rules = new QListWidget(this);
+    m_rules = new QListWidget(manualPage);
     m_rules->setMinimumHeight(84);
     m_rules->setMaximumHeight(130);
-    root->addWidget(m_rules);
+    manualLayout->addWidget(m_rules);
 
     auto* editRow = new QHBoxLayout();
     editRow->setSpacing(6);
-    auto* remove = new QPushButton(tr("删除"), this);
-    auto* clear = new QPushButton(tr("清空"), this);
-    m_preview = new QPushButton(tr("预览分块"), this);
+    auto* remove = new QPushButton(tr("删除"), manualPage);
+    auto* clear = new QPushButton(tr("清空"), manualPage);
+    m_preview = new QPushButton(tr("预览手动分块"), manualPage);
     editRow->addWidget(remove, 1);
     editRow->addWidget(clear, 1);
     editRow->addWidget(m_preview, 1);
-    root->addLayout(editRow);
+    manualLayout->addLayout(editRow);
 
-    m_summary = new QLabel(this);
+    m_summary = new QLabel(manualPage);
     m_summary->setWordWrap(true);
-    root->addWidget(m_summary);
+    manualLayout->addWidget(m_summary);
 
-    m_regions = new QListWidget(this);
+    m_regions = new QListWidget(manualPage);
     m_regions->setMinimumHeight(76);
     m_regions->setMaximumHeight(115);
-    root->addWidget(m_regions);
+    manualLayout->addWidget(m_regions);
 
     auto* regionRow = new QHBoxLayout();
     regionRow->setSpacing(6);
-    auto* pickRegion = new QPushButton(tr("点选分块"), this);
-    auto* restore = new QPushButton(tr("恢复显示"), this);
+    auto* pickRegion = new QPushButton(tr("点选分块"), manualPage);
+    auto* restore = new QPushButton(tr("恢复显示"), manualPage);
     regionRow->addWidget(pickRegion, 1);
     regionRow->addWidget(restore, 1);
-    root->addLayout(regionRow);
+    manualLayout->addLayout(regionRow);
+    m_tabs->addTab(manualPage, tr("手动切面分块"));
+
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int idx) {
+        stopPick();
+        if (idx == 0) {
+            restoreCad();
+            refreshExcludedVolumeList();
+            QMetaObject::invokeMethod(this, [this] {
+                if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0))
+                    emit autoPreviewRestoreRequested(&m_selectionPresentation);
+            }, Qt::QueuedConnection);
+        } else if (m_selectionPresentation.showingGeometry()) {
+            if (m_ruleData.isEmpty()) showCuttingPlanePreview();
+            else showSavedCutters();
+        }
+    });
 
     connect(pickTarget, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::beginTargetVolumePick);
     connect(addAxis, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::addAxisRule);
@@ -215,6 +368,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     if (auto* view = findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector")))
         connect(view, &QComboBox::currentIndexChanged, this, [this](int index) {
             if (index == 0) {
+                if (m_tabs && m_tabs->currentIndex() != 1) return;
                 if (m_ruleData.isEmpty()) showCuttingPlanePreview();
                 else showSavedCutters();
             } else {
@@ -246,6 +400,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
 
     rebuildTargetVolumes();
     loadState();
+    loadAutoDecomposeConfig();
     updateAxisBounds(true);
 }
 
@@ -265,8 +420,35 @@ void MeshSmeshPartitionWidget::setMeshPlanIdentity(const QString& uuid, const QS
             .arg(m_planName.isEmpty() ? tr("网格") : m_planName));
     rebuildTargetVolumes();
     loadState();
+    loadAutoDecomposeConfig();
     updateAxisBounds(m_ruleData.isEmpty());
     MeshSettingsUi::simplify(this);
+}
+
+void MeshSmeshPartitionWidget::showInlineNotice(const QString& message)
+{
+    auto* status = m_tabs && m_tabs->currentIndex() == 0 ? m_autoStatus : m_summary;
+    if (status) {
+        status->setText(message);
+        status->show();
+    }
+    emit logMessage(message);
+}
+
+void MeshSmeshPartitionWidget::openAutoTab(int focusVolumeId)
+{
+    if (m_tabs) m_tabs->setCurrentIndex(0);
+    loadAutoDecomposeConfig();
+    refreshExcludedVolumeList(focusVolumeId);
+}
+
+void MeshSmeshPartitionWidget::openManualTab(int focusVolumeId)
+{
+    if (m_tabs) m_tabs->setCurrentIndex(1);
+    if (focusVolumeId > 0 && m_targetVolume) {
+        const int idx = m_targetVolume->findData(focusVolumeId);
+        if (idx >= 0) m_targetVolume->setCurrentIndex(idx);
+    }
 }
 
 QObject* MeshSmeshPartitionWidget::geometryBridge() const
@@ -412,7 +594,7 @@ void MeshSmeshPartitionWidget::beginTargetVolumePick()
     QObject* bridge = geometryBridge();
     if (!bridge)
     {
-        QMessageBox::warning(this, tr("扫掠分块"), tr("当前无法读取几何模型，请确认几何已正常加载。"));
+        showInlineNotice(tr("当前无法读取几何模型，请确认几何已正常加载。"));
         return;
     }
     stopPick();
@@ -421,7 +603,7 @@ void MeshSmeshPartitionWidget::beginTargetVolumePick()
                                                     Q_RETURN_ARG(bool, ok), Q_ARG(QObject*, this), Q_ARG(int, 3));
     if (!invoked || !ok)
     {
-        QMessageBox::information(this, tr("扫掠分块"), tr("暂时无法选择实体，请重新进入该功能后再试。"));
+        showInlineNotice(tr("暂时无法选择实体，请重新进入该功能后再试。"));
         return;
     }
     m_pickMode = PickTargetVolume;
@@ -434,10 +616,17 @@ void MeshSmeshPartitionWidget::beforeLoad()
     m_selectionPresentation.enter();
     rebuildTargetVolumes();
     loadState();
+    loadAutoDecomposeConfig();
     updateAxisBounds(m_ruleData.isEmpty());
     invalidateRegionPreview();
-    if (m_ruleData.isEmpty())
+    if ((!m_tabs || m_tabs->currentIndex() == 1) && m_ruleData.isEmpty())
         showCuttingPlanePreview();
+    if (!m_tabs || m_tabs->currentIndex() == 0) {
+        QMetaObject::invokeMethod(this, [this] {
+            if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0))
+                emit autoPreviewRestoreRequested(&m_selectionPresentation);
+        }, Qt::QueuedConnection);
+    }
     MeshSettingsUi::simplify(this);
 }
 
@@ -446,6 +635,70 @@ void MeshSmeshPartitionWidget::beforeUnload()
     stopPick();
     restoreCad();
     m_selectionPresentation.leave();
+}
+
+void MeshSmeshPartitionWidget::loadAutoDecomposeConfig()
+{
+    const AutoDecomposeConfig cfg = autoDecomposeConfigForPlan(m_planUuid);
+    m_loadingAutoConfig = true;
+    m_autoStrategies = cfg.strategies & SmeshMeshOptions::All;
+    m_excludedVolumeIds = cfg.excludedVolumeUiIds;
+    for (auto* box : m_strategyChecks)
+        box->setChecked((m_autoStrategies & box->property("strategyFlag").toInt()) != 0);
+    refreshExcludedVolumeList();
+    m_loadingAutoConfig = false;
+}
+
+void MeshSmeshPartitionWidget::saveAutoDecomposeConfig()
+{
+    if (m_planUuid.isEmpty()) return;
+    AutoDecomposeConfig cfg;
+    cfg.strategies = m_autoStrategies & SmeshMeshOptions::All;
+    cfg.excludedVolumeUiIds = m_excludedVolumeIds;
+    setAutoDecomposeConfigForPlan(m_planUuid, cfg);
+}
+
+void MeshSmeshPartitionWidget::refreshExcludedVolumeList(int focusVolumeId)
+{
+    if (!m_excludedVolumes) return;
+    const bool wasLoading = m_loadingAutoConfig;
+    m_loadingAutoConfig = true;
+    m_excludedVolumes->clear();
+    if (auto* svc = ServiceRegistry::instance().getService<PreProcessingService>())
+    {
+        QListWidgetItem* focusItem = nullptr;
+        for (const QString& text : svc->listEntityIds(3))
+        {
+            bool ok = false;
+            const int id = text.toInt(&ok);
+            if (!ok || id <= 0) continue;
+            auto* item = new QListWidgetItem(tr("几何体 %1").arg(id), m_excludedVolumes);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+            item->setData(Qt::UserRole, id);
+            item->setCheckState(m_excludedVolumeIds.contains(id) ? Qt::Checked : Qt::Unchecked);
+            if (id == focusVolumeId) focusItem = item;
+        }
+        if (focusItem) {
+            m_excludedVolumes->setCurrentItem(focusItem);
+            if (m_selectionPresentation.showingGeometry())
+                m_selectionPresentation.setSelectedEntities(3, {focusVolumeId});
+        }
+    }
+    m_loadingAutoConfig = wasLoading;
+}
+
+void MeshSmeshPartitionWidget::beginExcludedVolumePick()
+{
+    QObject* bridge = geometryBridge();
+    if (!bridge) return;
+    if (auto* view = findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector")))
+        view->setCurrentIndex(0);
+    stopPick();
+    bool ok = false;
+    const bool invoked = QMetaObject::invokeMethod(bridge, "beginExternalEntityPick", Qt::DirectConnection,
+                                                    Q_RETURN_ARG(bool, ok), Q_ARG(QObject*, this), Q_ARG(int, 3));
+    if (invoked && ok)
+        m_pickMode = PickExcludedVolume;
 }
 
 void MeshSmeshPartitionWidget::loadState()
@@ -558,7 +811,7 @@ void MeshSmeshPartitionWidget::addAxisRule()
     const int targetVolume = m_targetVolume ? m_targetVolume->currentData().toInt() : -1;
     if (targetVolume <= 0)
     {
-        QMessageBox::information(this, tr("扫掠分块"), tr("请先选择要分块的实体。"));
+        showInlineNotice(tr("请先选择要分块的实体。"));
         return;
     }
     const int axis = m_axis->currentData().toInt();
@@ -634,13 +887,13 @@ void MeshSmeshPartitionWidget::updateSelectedAxisRule()
     const int row = m_rules ? m_rules->currentRow() : -1;
     if (row < 0 || row >= m_ruleData.size())
     {
-        QMessageBox::information(this, tr("扫掠分块"), tr("请先在切面列表中选中要修改的切面。"));
+        showInlineNotice(tr("请先在切面列表中选中要修改的切面。"));
         return;
     }
     const int targetVolume = m_targetVolume ? m_targetVolume->currentData().toInt() : -1;
     if (targetVolume <= 0)
     {
-        QMessageBox::information(this, tr("扫掠分块"), tr("请先选择要分块的实体。"));
+        showInlineNotice(tr("请先选择要分块的实体。"));
         return;
     }
     const double coord = m_coordinate->value();
@@ -676,14 +929,14 @@ void MeshSmeshPartitionWidget::updateSelectedAxisRule()
 void MeshSmeshPartitionWidget::beginCadPlanePick()
 {
     QObject* bridge = geometryBridge();
-    if (!bridge) { QMessageBox::warning(this, tr("扫掠分块"), tr("当前无法读取几何模型，请确认几何已正常加载。")); return; }
+    if (!bridge) { showInlineNotice(tr("当前无法读取几何模型，请确认几何已正常加载。")); return; }
     stopPick();
     bool ok = false;
     const bool invoked = QMetaObject::invokeMethod(bridge, "beginExternalEntityPick", Qt::DirectConnection,
                                                     Q_RETURN_ARG(bool, ok), Q_ARG(QObject*, this), Q_ARG(int, 2));
     if (!invoked || !ok)
     {
-        QMessageBox::information(this, tr("扫掠分块"), tr("暂时无法选择几何面，请重新进入该功能后再试。"));
+        showInlineNotice(tr("暂时无法选择几何面，请重新进入该功能后再试。"));
         return;
     }
     m_pickMode = PickCadPlane;
@@ -692,14 +945,14 @@ void MeshSmeshPartitionWidget::beginCadPlanePick()
 void MeshSmeshPartitionWidget::beginEdgePairPick()
 {
     QObject* bridge = geometryBridge();
-    if (!bridge) { QMessageBox::warning(this, tr("扫掠分块"), tr("当前无法读取几何模型，请确认几何已正常加载。")); return; }
+    if (!bridge) { showInlineNotice(tr("当前无法读取几何模型，请确认几何已正常加载。")); return; }
     stopPick();
     bool ok = false;
     const bool invoked = QMetaObject::invokeMethod(bridge, "beginExternalEntityPick", Qt::DirectConnection,
                                                     Q_RETURN_ARG(bool, ok), Q_ARG(QObject*, this), Q_ARG(int, 1));
     if (!invoked || !ok)
     {
-        QMessageBox::information(this, tr("扫掠分块"), tr("暂时无法选择几何边，请重新进入该功能后再试。"));
+        showInlineNotice(tr("暂时无法选择几何边，请重新进入该功能后再试。"));
         return;
     }
     m_firstEdgeId = -1;
@@ -774,7 +1027,7 @@ bool MeshSmeshPartitionWidget::buildPlaneFromEdgePair(
 
 void MeshSmeshPartitionWidget::beginRegionPick()
 {
-    if (planes().isEmpty()) { QMessageBox::information(this, tr("扫掠分块"), tr("请先设置有效切面。")); return; }
+    if (planes().isEmpty()) { showInlineNotice(tr("请先设置有效切面。")); return; }
     if (m_regions->count() == 0)
         refreshRegionList();
     if (m_regions->count() == 0)
@@ -798,7 +1051,15 @@ bool MeshSmeshPartitionWidget::event(QEvent* ev)
         const bool isRegion = property("_geometryExternalPickIsPartitionRegion").toBool();
         setProperty("_geometryExternalPickIsPartitionRegion", false);
 
-        if (m_pickMode == PickTargetVolume && dim == 3 && id > 0)
+        if (m_pickMode == PickExcludedVolume && dim == 3 && id > 0)
+        {
+            if (m_excludedVolumeIds.contains(id)) m_excludedVolumeIds.removeAll(id);
+            else m_excludedVolumeIds.push_back(id);
+            refreshExcludedVolumeList(id);
+            saveAutoDecomposeConfig();
+            emit autoDecomposeChanged();
+        }
+        else if (m_pickMode == PickTargetVolume && dim == 3 && id > 0)
         {
             const int index = m_targetVolume ? m_targetVolume->findData(id) : -1;
             if (index >= 0)
@@ -808,7 +1069,7 @@ bool MeshSmeshPartitionWidget::event(QEvent* ev)
             }
             else
             {
-                QMessageBox::information(this, tr("扫掠分块"), tr("所选实体不在当前可分块列表中。"));
+                showInlineNotice(tr("所选实体不在当前可分块列表中。"));
             }
         }
         else if (m_pickMode == PickCadPlane && dim == 2 && id > 0)
@@ -819,7 +1080,7 @@ bool MeshSmeshPartitionWidget::event(QEvent* ev)
                                                                       Q_RETURN_ARG(QVariantMap, info), Q_ARG(int, id));
             if (!invoked || !info.value(QStringLiteral("valid")).toBool())
             {
-                QMessageBox::information(this, tr("扫掠分块"), tr("所选几何面不是平面，请选择平面。"));
+                showInlineNotice(tr("所选几何面不是平面，请选择平面。"));
             }
             else
             {
@@ -856,7 +1117,7 @@ bool MeshSmeshPartitionWidget::event(QEvent* ev)
             const int edge1 = m_firstEdgeId;
             if (!buildPlaneFromEdgePair(edge1, id, r, error))
             {
-                QMessageBox::information(this, tr("扫掠分块"), error);
+                showInlineNotice(error);
                 return true;
             }
             m_ruleData.push_back(r);
@@ -913,7 +1174,7 @@ void MeshSmeshPartitionWidget::scheduleCuttingPlanePreview()
 
 void MeshSmeshPartitionWidget::showCuttingPlanePreview()
 {
-    if (!m_selectionPresentation.showingGeometry()) return;
+    if ((m_tabs && m_tabs->currentIndex() != 1) || !m_selectionPresentation.showingGeometry()) return;
     QObject* bridge = geometryBridge();
     if (!bridge || !m_targetVolume || !m_axis || !m_coordinate) return;
     const int targetVolume = m_targetVolume->currentData().toInt();
@@ -988,11 +1249,15 @@ void MeshSmeshPartitionWidget::invalidateRegionPreview()
 
 void MeshSmeshPartitionWidget::refreshRegionList()
 {
-    m_regions->clear();
+    {
+        const QSignalBlocker blocker(m_regions);
+        m_regions->clear();
+    }
     const QVariantList payload = planes();
     if (payload.isEmpty())
     {
-        m_summary->setText(tr("未设置有效切面"));
+        restoreCad();
+        m_summary->setText(tr("请先添加并启用切面，再预览手动分块。"));
         showCuttingPlanePreview();
         return;
     }
@@ -1002,7 +1267,9 @@ void MeshSmeshPartitionWidget::refreshRegionList()
                                                               Q_RETURN_ARG(int, count), Q_ARG(QVariantList, payload));
     if (!invoked || count <= 0)
     {
-        m_summary->setText(tr("切面未穿过实体内部"));
+        restoreCad();
+        m_summary->setText(invoked ? tr("切面未形成有效分块，请检查所选实体和切面位置。")
+                                  : tr("无法预览手动分块，请检查几何是否已加载。"));
         showCuttingPlanePreview();
         return;
     }
@@ -1054,10 +1321,28 @@ void MeshSmeshPartitionWidget::stopPick()
 }
 
 QJsonObject MeshSmeshPartitionWidget::saveJson()
-{ return {{"rules", partitionRulesToJson(m_ruleData)}}; }
+{
+    AutoDecomposeConfig cfg;
+    cfg.strategies = m_autoStrategies & SmeshMeshOptions::All;
+    cfg.excludedVolumeUiIds = m_excludedVolumeIds;
+    return {{"rules", partitionRulesToJson(m_ruleData)},
+            {"auto_decompose", autoDecomposeConfigToJson(cfg)},
+            {"active_tab", m_tabs ? m_tabs->currentIndex() : 0}};
+}
 void MeshSmeshPartitionWidget::loadJson(const QJsonObject& obj)
 {
     m_ruleData = partitionRulesFromJson(obj.value("rules").toArray());
     if (!m_planUuid.isEmpty()) replacePartitionRulesForPlan(m_planUuid,m_ruleData);
+    if (obj.contains(QStringLiteral("auto_decompose"))) {
+        const AutoDecomposeConfig cfg = autoDecomposeConfigFromJson(obj.value(QStringLiteral("auto_decompose")).toObject());
+        m_autoStrategies = cfg.strategies;
+        m_excludedVolumeIds = cfg.excludedVolumeUiIds;
+        saveAutoDecomposeConfig();
+        loadAutoDecomposeConfig();
+    }
+    if (m_tabs) {
+        const int defaultTab = !m_ruleData.isEmpty() && !obj.contains(QStringLiteral("auto_decompose")) ? 1 : 0;
+        m_tabs->setCurrentIndex(obj.value(QStringLiteral("active_tab")).toInt(defaultTab));
+    }
     refreshRuleList();
 }

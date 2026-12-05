@@ -6300,7 +6300,7 @@ bool PickManager::evaluateCellAreaPick(const QVector<QPointF>& polygon, bool rem
                 return row[0] * world[0] + row[1] * world[1] + row[2] * world[2] + row[3];
             };
             const double w = dot(perspective);
-            if (w == 0.0)
+            if (w <= 1.0e-12)
                 return false;
             out = QPointF(centerX + dot(projection[0]) / w, centerY + dot(projection[1]) / w);
             return std::isfinite(out.x()) && std::isfinite(out.y());

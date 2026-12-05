@@ -1,6 +1,8 @@
 #include "core/MeshAutoSizing.h"
 #include "core/MeshFaceSizePolicy.h"
+#include "core/MeshSmeshWorkflowState.h"
 #include "MeshGlobalMeshingWidget.h"
+#include "MeshAutomaticPlanWidget.h"
 #include <MeshWorkingPaths.h>
 
 #include "SmeshMeshGenerator.h"
@@ -14,12 +16,18 @@
 #include <services/PreProcessingService.h>
 #include <services/VisualWidgetService.h>
 #include <vtkActor.h>
+#include <vtkCellArray.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkProp.h>
 #include <vtkDataSetMapper.h>
 #include <vtkProperty.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkUnstructuredGridReader.h>
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
@@ -31,15 +39,18 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QEvent>
 #include <QSignalBlocker>
+#include <QScrollArea>
+#include <QTimer>
 #include "CompactDoubleSpinBox.h"
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QMessageBox>
 #include <QPointer>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -54,7 +65,74 @@
 namespace
 {
 constexpr int kElemTypeHex8FromTet = 4;
+constexpr int kAutomaticSweepAlgorithm = 2;
 QPointer<QThread> activeMeshThread;
+
+void revealInlineResult(QWidget* widget)
+{
+    QTimer::singleShot(0, widget, [widget = QPointer<QWidget>(widget)] {
+        if (!widget || !widget->isVisible()) return;
+        for (QWidget* parent = widget->parentWidget(); parent; parent = parent->parentWidget())
+            if (auto* scroll = qobject_cast<QScrollArea*>(parent)) {
+                scroll->ensureWidgetVisible(widget, 0, 8);
+                break;
+            }
+    });
+}
+
+QString autoMethodName(SmeshAutoMethod method)
+{
+    switch (method) {
+    case SmeshAutoMethod::MappedHex: return QStringLiteral("结构化映射");
+    case SmeshAutoMethod::Sweep: return QStringLiteral("扫掠");
+    case SmeshAutoMethod::RadialPrism: return QStringLiteral("径向扫掠");
+    case SmeshAutoMethod::Tetrahedron: return QStringLiteral("四面体");
+    case SmeshAutoMethod::ManualSweep: return QStringLiteral("指定扫掠");
+    case SmeshAutoMethod::ManualTetrahedron: return QStringLiteral("指定四面体");
+    case SmeshAutoMethod::NeedsInput: return QStringLiteral("需处理");
+    }
+    return QStringLiteral("未知");
+}
+
+QString automaticPlanText(const SmeshAutoPlan& plan, bool details)
+{
+    int mappedHexes = 0, sweeps = 0, radials = 0, tets = 0, manual = 0, blocked = 0;
+    QStringList lines;
+    for (const auto& row : plan.regions) {
+        QString method;
+        switch (row.method) {
+        case SmeshAutoMethod::MappedHex: method = QStringLiteral("结构化六面体映射"); ++mappedHexes; break;
+        case SmeshAutoMethod::Sweep: method = QStringLiteral("扫掠"); ++sweeps; break;
+        case SmeshAutoMethod::RadialPrism: method = QStringLiteral("径向层扫掠"); ++radials; break;
+        case SmeshAutoMethod::Tetrahedron: method = QStringLiteral("四面体"); ++tets; break;
+        case SmeshAutoMethod::ManualSweep: method = QStringLiteral("手动扫掠"); ++manual; break;
+        case SmeshAutoMethod::ManualTetrahedron: method = QStringLiteral("按现有体/面设置"); ++manual; break;
+        case SmeshAutoMethod::NeedsInput: method = QStringLiteral("需处理"); ++blocked; break;
+        }
+        if (details) {
+            QString estText;
+            if (row.estimatedCells > 0)
+                estText = QStringLiteral(" · 约%1单元%2")
+                              .arg(row.estimatedCells)
+                              .arg(row.highDensityRisk ? QStringLiteral("(高密度风险)") : QString());
+            lines << QStringLiteral("几何体 %1 · %2 · %3%4").arg(row.regionId).arg(method, row.reason, estText);
+        }
+    }
+    lines.prepend(QStringLiteral("映射六面体 %1，扫掠 %2，径向层 %3，四面体 %4，沿用设置 %5，需处理 %6")
+                      .arg(mappedHexes).arg(sweeps).arg(radials).arg(tets).arg(manual).arg(blocked));
+    if (plan.totalEstimatedCells > 0) {
+        QString riskNote;
+        if (plan.highDensityRiskCount > 0)
+            riskNote = QStringLiteral("（其中 %1 个高密度风险体，建议点击“按特征自动分域…”对多孔/复杂体关闭曲率细化并独立设置尺寸）")
+                           .arg(plan.highDensityRiskCount);
+        lines.insert(1, QStringLiteral("预估总单元约 %1%2").arg(plan.totalEstimatedCells).arg(riskNote));
+    }
+    if (details)
+        lines.insert(plan.totalEstimatedCells > 0 ? 2 : 1,
+                     QStringLiteral("规划耗时 %1 ms，复用 %2 项几何识别结果。")
+                         .arg(plan.elapsedMs).arg(plan.reusedAnalyses));
+    return lines.join(QLatin1Char('\n'));
+}
 
 std::set<int> parseEntityIdSet(const QString& text)
 {
@@ -109,6 +187,11 @@ void MeshGlobalWorker::run()
     request.allGeometry = m_p.allGeometry;
     request.geometryScope = m_p.geometryScope;
     request.conformalizeRegions = m_p.autoPartition;
+    request.automaticSweep = m_p.automaticSweep;
+    request.autoDecomposeStrategies = m_p.autoDecomposeStrategies;
+    request.autoDecomposeExcluded = m_p.autoDecomposeExcluded;
+    request.allowTetFallback = m_p.allowTetFallback;
+    request.previewAutomaticPlan = m_p.previewAutomaticPlan;
     request.vtkPath = m_tempVtkPath;
     request.nasPath = m_tempNasPath;
     request.dimension = m_p.dimension;
@@ -146,7 +229,9 @@ void MeshGlobalWorker::run()
                      .arg(m_p.lenMin, 0, 'g', 8));
     }
 
-    if (m_p.elemType == kElemTypeHex8FromTet)
+    if (m_p.previewAutomaticPlan)
+        emit log(QStringLiteral("正在识别自动网格方案…"));
+    else if (m_p.elemType == kElemTypeHex8FromTet)
         emit log(QStringLiteral("开始生成六面体网格..."));
     else
         emit log(QStringLiteral("开始生成网格..."));
@@ -157,6 +242,28 @@ void MeshGlobalWorker::run()
     {
         emit finishedFail(err.isEmpty() ? QStringLiteral("网格生成失败") : err);
         return;
+    }
+
+    if (m_p.previewAutomaticPlan) {
+        QJsonArray rows;
+        for (const auto& region : result.automaticPlan.regions) {
+            rows.append(QJsonObject{
+                {QStringLiteral("region"), region.regionId},
+                {QStringLiteral("solid"), region.solidIndex},
+                {QStringLiteral("method"), autoMethodName(region.method)},
+                {QStringLiteral("reason"), region.reason},
+                {QStringLiteral("blocked"), region.method == SmeshAutoMethod::NeedsInput}
+            });
+        }
+        emit planReady(automaticPlanText(result.automaticPlan, false), rows,
+                       result.previewBlockEdges, result.previewBlockFaces, result.automaticPlan.executable);
+        return;
+    }
+    if (m_p.automaticSweep) {
+        emit log(QStringLiteral("实际划分策略：%1").arg(automaticPlanText(result.automaticPlan, false)));
+        emit log(QStringLiteral("六面体 %1，四面体 %2，棱柱 %3，金字塔 %4，最小缩放雅可比 %5")
+                     .arg(result.hexahedra).arg(result.tetrahedra).arg(result.prisms).arg(result.pyramids)
+                     .arg(result.minScaledJacobian, 0, 'g', 6));
     }
 
     if (result.appliedLocalControlCount > 0)
@@ -201,6 +308,11 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
 {
     Q_UNUSED(parent);
     ui->setupUi(this);
+    auto* planHost = new QWidget(this);
+    planHost->setObjectName(QStringLiteral("meshAutomaticPlanHost"));
+    auto* planLayout = new QVBoxLayout(planHost);
+    planLayout->setContentsMargins(0, 0, 0, 0);
+    ui->verticalLayout_2->insertWidget(1, planHost);
     m_cancelButton = new QPushButton(tr("取消生成"), this);
     m_cancelButton->setObjectName(QStringLiteral("cancelMeshGeneration"));
     m_cancelButton->setEnabled(false);
@@ -208,14 +320,13 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     connect(m_cancelButton, &QPushButton::clicked, this, [this] {
         SmeshMeshGenerator::requestCancellation(m_cancelled);
         m_cancelButton->setEnabled(false);
-        appendLog(tr("正在取消网格生成…"));
+        if (m_planPanel)
+            m_planPanel->setMessage(tr("正在终止…"));
+        appendLog(tr("正在终止网格生成…"));
     });
     setupGeometryScope();
 
     ui->labelFactor->setText(tr("精细度"));
-    // Only one meshing algorithm is currently exposed; do not occupy a row with a fixed option.
-    ui->labelAlgo->hide();
-    ui->cmbAlgo->hide();
     ui->dsMin->setSpecialValueText(tr("自动"));
     ui->dsFactor->setDecimals(2);
     ui->dsFactor->setRange(0.0, 1.0);
@@ -246,23 +357,47 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
         ui->labelFactor,ui->dsFactor,ui->labelOrder,ui->spOrder,ui->labelSmooth,ui->chkOptimize,
         ui->labelTol,ui->dsTol,ui->labelCurvature,ui->chkCurvature,ui->labelAlgo,ui->cmbAlgo})grid->removeWidget(field);
     auto row=[&](QWidget* label,QWidget* field,int index){grid->addWidget(label,index,0);grid->addWidget(field,index,1);};
+    m_allowTetFallback = new QCheckBox(tr("允许四面体回退"), this);
+    m_allowTetFallback->setObjectName(QStringLiteral("allowAutomaticTetFallback"));
+    m_allowTetFallback->setChecked(true);
+    m_allowTetFallback->setToolTip(tr("只对未指定算法的自动区域允许回退。关闭此项并不代表严格全六面体，扫掠仍可能生成棱柱。"));
+    m_previewPlan = new QPushButton(tr("预览方案"), this);
+    m_previewPlan->setObjectName(QStringLiteral("previewAutomaticMeshPlan"));
+    connect(m_previewPlan, &QPushButton::clicked, this, [this] { previewAutomaticPlan(); });
+    row(ui->labelAlgo, ui->cmbAlgo, 2);
+    grid->addWidget(m_allowTetFallback, 3, 0, 1, 2);
+    m_decomposeOptions = new QPushButton(this);
+    m_decomposeOptions->setObjectName(QStringLiteral("automaticDecomposeOptions"));
+    m_decomposeOptions->setToolTip(tr("前往「辅助分块」配置自动分块策略与排除实体，或手动添加切面。"));
+    connect(m_decomposeOptions, &QPushButton::clicked, this, &MeshGlobalMeshingWidget::configureDecomposeRequested);
+    auto* planActions = new QHBoxLayout;
+    planActions->setContentsMargins(0, 0, 0, 0);
+    planActions->addWidget(m_decomposeOptions, 1);
+    planActions->addWidget(m_previewPlan, 1);
+    grid->addLayout(planActions, 4, 0, 1, 2);
+    refreshDecomposeSummary();
+    m_autoGroupDomains = new QPushButton(tr("按特征自动分域…"), this);
+    m_autoGroupDomains->setObjectName(QStringLiteral("autoGroupDomainsButton"));
+    m_autoGroupDomains->setToolTip(tr("按几何拓扑特征与尺度自动创建多个「体网格设置」子节点，分别控制尺寸、曲率与细化度，并支持单域增量生成。"));
+    connect(m_autoGroupDomains, &QPushButton::clicked, this, &MeshGlobalMeshingWidget::autoCreateDomainSubmeshesRequested);
+    grid->addWidget(m_autoGroupDomains, 5, 0, 1, 2);
     m_automaticMax=new QCheckBox(tr("按模型自动确定最大尺寸"),this);
     m_automaticMax->setObjectName("smeshAutomaticMaxSize");
     m_automaticMax->setChecked(true);
-    grid->addWidget(m_automaticMax,2,0,1,2);
-    row(ui->labelMax,ui->dsMax,3);
+    grid->addWidget(m_automaticMax,6,0,1,2);
+    row(ui->labelMax,ui->dsMax,7);
     ui->dsMax->setEnabled(false);
     connect(m_automaticMax,&QCheckBox::toggled,this,[this](bool automatic) {
         ui->dsMax->setEnabled(!automatic);updateAutomaticSize();
     });
-    grid->addWidget(m_automaticMin,4,1);
-    ui->labelMin->setText(tr("手动最小尺寸"));row(ui->labelMin,ui->dsMin,5);
-    row(ui->labelFactor,m_fineness,6);
-    row(ui->labelCurvature,ui->chkCurvature,7);row(ui->labelSmooth,ui->chkOptimize,8);
-    row(new QLabel(tr("尺寸增长率"),this),m_growthRate,9);
-    row(new QLabel(tr("每边分段密度"),this),m_segmentsPerEdge,10);
-    row(new QLabel(tr("每曲率半径分段"),this),m_segmentsPerRadius,11);
-    row(ui->labelOrder,ui->spOrder,12);row(ui->labelTol,ui->dsTol,13);
+    grid->addWidget(m_automaticMin,8,1);
+    ui->labelMin->setText(tr("手动最小尺寸"));row(ui->labelMin,ui->dsMin,9);
+    row(ui->labelFactor,m_fineness,10);
+    row(ui->labelCurvature,ui->chkCurvature,11);row(ui->labelSmooth,ui->chkOptimize,12);
+    row(new QLabel(tr("尺寸增长率"),this),m_growthRate,13);
+    row(new QLabel(tr("每边分段密度"),this),m_segmentsPerEdge,14);
+    row(new QLabel(tr("每曲率半径分段"),this),m_segmentsPerRadius,15);
+    row(ui->labelOrder,ui->spOrder,16);row(ui->labelTol,ui->dsTol,17);
     connect(m_automaticMin,&QCheckBox::toggled,ui->dsMin,&QWidget::setDisabled);
     ui->dsMin->setDisabled(true);
     connect(m_fineness,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&MeshGlobalMeshingWidget::updateFinenessControls);
@@ -276,12 +411,18 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
             &MeshGlobalMeshingWidget::onDimChanged);
     connect(ui->cmbElemType, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MeshGlobalMeshingWidget::onElemTypeChanged);
+    connect(ui->cmbAlgo, &QComboBox::currentIndexChanged, this,
+            &MeshGlobalMeshingWidget::updateAlgorithmControls);
 
+    connect(m_allowTetFallback, &QCheckBox::toggled, this, [this] { clearAutomaticPreview(true, true); });
+    connect(m_autoPartition, &QCheckBox::toggled, this, [this] { clearAutomaticPreview(true, true); });
+    connect(m_scopeMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { clearAutomaticPreview(true, true); });
     onDimChanged(ui->cmbDim->currentIndex());
 }
 
 MeshGlobalMeshingWidget::~MeshGlobalMeshingWidget()
 {
+    clearAutomaticPreview(false, true);
     stopGeometryPick();
     m_selectionPresentation.leave();
     SmeshMeshGenerator::requestCancellation(m_cancelled);
@@ -291,11 +432,17 @@ MeshGlobalMeshingWidget::~MeshGlobalMeshingWidget()
 void MeshGlobalMeshingWidget::beforeLoad()
 {
     m_selectionPresentation.enter();
+    refreshDecomposeSummary();
     refreshGeometryScope();
+    QMetaObject::invokeMethod(this, [this] {
+        if (isVisible())
+            restoreAutomaticPreview();
+    }, Qt::QueuedConnection);
 }
 
 void MeshGlobalMeshingWidget::beforeUnload()
 {
+    clearAutomaticPreview(false, false);
     stopGeometryPick();
     m_selectionPresentation.leave();
 }
@@ -336,6 +483,7 @@ void MeshGlobalMeshingWidget::setupGeometryScope()
     connect(m_scopeMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateGeometryScope(); });
     connect(m_geometryList, &QListWidget::itemChanged, this, [this] {
         if (m_refreshingGeometry) return;
+        clearAutomaticPreview(true, true);
         const int dimension = meshingDimension();
         m_geometryIds[dimension].clear();
         for (int i = 0; i < m_geometryList->count(); ++i) {
@@ -345,6 +493,7 @@ void MeshGlobalMeshingWidget::setupGeometryScope()
         updateGeometryScope();
     });
     auto setAll = [this](Qt::CheckState state) {
+        clearAutomaticPreview(true, true);
         m_scopeMode->setCurrentIndex(1);
         const QSignalBlocker block(m_geometryList);
         auto& ids = m_geometryIds[meshingDimension()];
@@ -439,6 +588,9 @@ void MeshGlobalMeshingWidget::updateGeometryScope()
     m_geometryStatus->setText(error.isEmpty() ? count : error);
     ui->generateButton->setToolTip(error);
     ui->generateButton->setEnabled(!m_thread && error.isEmpty());
+    if (m_previewPlan) m_previewPlan->setEnabled(!m_thread && error.isEmpty());
+    if (m_decomposeOptions) m_decomposeOptions->setEnabled(!m_thread);
+    if (m_autoGroupDomains) m_autoGroupDomains->setEnabled(!m_thread && meshingDimension() == 3 && !m_availableGeometryIds.isEmpty());
     QList<int> ids = all ? m_availableGeometryIds.values() : m_geometryIds[meshingDimension()];
     ids.removeIf([this](int id) { return !m_availableGeometryIds.contains(id); });
     std::sort(ids.begin(), ids.end());
@@ -468,6 +620,15 @@ bool MeshGlobalMeshingWidget::event(QEvent* event)
         return true;
     }
     return BasePage::event(event);
+}
+
+bool MeshGlobalMeshingWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    if (event->type() == QEvent::Hide &&
+        (watched == m_previewOrigin.data() ||
+         (m_previewOrigin && m_planPanel && watched == m_planPanel->parentWidget())))
+        clearAutomaticPreview(false, false);
+    return BasePage::eventFilter(watched, event);
 }
 
 void MeshGlobalMeshingWidget::appendLog(const QString& s)
@@ -521,12 +682,33 @@ void MeshGlobalMeshingWidget::refreshElemCombo(int dim)
 
 void MeshGlobalMeshingWidget::refreshAlgoCombo(int dim)
 {
+    const int previous = ui->cmbAlgo->currentData().toInt();
+    const QSignalBlocker blocker(ui->cmbAlgo);
     ui->cmbAlgo->clear();
     if (dim == 2)
         ui->cmbAlgo->addItem(QStringLiteral("自动表面网格"), 1);
-    else
+    else {
         ui->cmbAlgo->addItem(QStringLiteral("自动四面体网格"), 1);
-    ui->cmbAlgo->setCurrentIndex(0);
+        ui->cmbAlgo->addItem(tr("自动（六面体优先）"), kAutomaticSweepAlgorithm);
+    }
+    ui->cmbAlgo->setCurrentIndex(qMax(0, ui->cmbAlgo->findData(previous)));
+}
+
+void MeshGlobalMeshingWidget::updateAlgorithmControls()
+{
+    clearAutomaticPreview(true, true);
+    const bool autoAvailable = meshingDimension() == 3;
+    const bool automatic = autoAvailable && ui->cmbAlgo->currentData().toInt() == kAutomaticSweepAlgorithm;
+    ui->labelAlgo->setVisible(autoAvailable);
+    ui->cmbAlgo->setVisible(autoAvailable);
+    ui->cmbElemType->setVisible(!automatic);
+    ui->labelElem->setVisible(!automatic);
+    ui->spOrder->setVisible(!automatic);
+    ui->labelOrder->setVisible(!automatic);
+    m_allowTetFallback->setVisible(automatic);
+    m_previewPlan->setVisible(automatic);
+    m_decomposeOptions->setVisible(automatic);
+    if (m_autoGroupDomains) m_autoGroupDomains->setVisible(autoAvailable);
 }
 
 void MeshGlobalMeshingWidget::onDimChanged(int)
@@ -534,6 +716,7 @@ void MeshGlobalMeshingWidget::onDimChanged(int)
     const int dim = ui->cmbDim->currentData().toInt();
     refreshElemCombo(dim);
     refreshAlgoCombo(dim);
+    updateAlgorithmControls();
     stopGeometryPick();
     refreshGeometryScope();
 }
@@ -550,13 +733,21 @@ Params MeshGlobalMeshingWidget::collectParams() const
 {
     Params p;
     p.dimension = ui->cmbDim->currentData().toInt();
-    p.elemType = ui->cmbElemType->currentData().toInt();
+    p.automaticSweep = p.dimension == 3 && ui->cmbAlgo->currentData().toInt() == kAutomaticSweepAlgorithm;
+    const auto cfg = getUuid().isEmpty()
+        ? MeshSmeshWorkflowState::AutoDecomposeConfig{m_decomposeStrategies, m_decomposeExcluded}
+        : MeshSmeshWorkflowState::autoDecomposeConfigForPlan(getUuid());
+    p.autoDecomposeStrategies = cfg.strategies;
+    for (int id : cfg.excludedVolumeUiIds)
+        if (id > 0) p.autoDecomposeExcluded.push_back({3, id, 0});
+    p.allowTetFallback = p.automaticSweep && m_allowTetFallback->isChecked();
+    p.elemType = p.automaticSweep ? 3 : ui->cmbElemType->currentData().toInt();
     p.lenMin = m_automaticMin->isChecked()?0.0:ui->dsMin->value();
     p.lenMax = ui->dsMax->value();
     p.nativeFineness = m_fineness->currentData().toInt();
     p.fineness = p.nativeFineness<=4?p.nativeFineness/4.0:0.5;
     p.growthRate=m_growthRate->value();p.segmentsPerEdge=m_segmentsPerEdge->value();p.segmentsPerRadius=m_segmentsPerRadius->value();
-    p.elementOrder = ui->spOrder->value();
+    p.elementOrder = p.automaticSweep ? 1 : ui->spOrder->value();
     p.optimize = ui->chkOptimize->isChecked();
     p.surfaceCurvature = ui->chkCurvature->isChecked();
     p.tolerance = ui->dsTol->value();
@@ -636,28 +827,48 @@ QString MeshGlobalMeshingWidget::tempNasPath() const
 
 void MeshGlobalMeshingWidget::onGenerate()
 {
-    if (m_thread)
+    runMeshing();
+}
+
+void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSelectionPresentation* presentation,
+                                          QWidget* feedbackOrigin)
+{
+    auto totalTimer = std::make_shared<QElapsedTimer>();
+    totalTimer->start();
+    const QString targetIncrementalUuid = m_incrementalDomainUuid;
+    m_incrementalDomainUuid.clear();
+    if (m_thread) {
+        if (previewOrigin) appendLog(tr("网格任务仍在运行，请稍候。"));
         return;
+    }
+    const bool preview = previewOrigin != nullptr;
+    clearAutomaticPreview(true, !preview);
+    QWidget* origin = previewOrigin ? previewOrigin : feedbackOrigin ? feedbackOrigin : this;
+    const auto fail = [this, origin](const QString& message) { showPlanMessage(origin, message); };
     if (activeMeshThread && !activeMeshThread->isFinished())
     {
-        appendLog(tr("上一项网格任务仍在结束，请稍候。"));
+        fail(tr("上一项网格任务仍在结束，请稍候。"));
         return;
     }
     auto* preService = ServiceRegistry::instance().getService<PreProcessingService>();
     if (!preService)
     {
-        QMessageBox::warning(this, QStringLiteral("网格划分"),
-                             QStringLiteral("前处理功能尚未就绪，请稍后重试。"));
+        fail(tr("前处理功能尚未就绪，请稍后重试。"));
         return;
     }
 
     refreshGeometryScope();
     if (const QString error = geometryScopeError(); !error.isEmpty())
     {
-        appendLog(error);
+        fail(error);
         return;
     }
     Params p = collectParams();
+    if (preview && !p.automaticSweep)
+        return;
+    p.previewAutomaticPlan = preview;
+    // A local settings button must not silently disable the global auto planner.
+    // Automatic mode always rebuilds the conforming parent mesh.
     p.allGeometry = m_scopeMode->currentIndex() == 0;
     p.autoPartition = m_autoPartition->isChecked();
     if (!p.allGeometry) {
@@ -669,22 +880,24 @@ void MeshGlobalMeshingWidget::onGenerate()
     stopGeometryPick();
     QString geometryPath;
     QString geometryDiagnostic;
+    QElapsedTimer prepTimer;
+    prepTimer.start();
     if (!preService->prepareMeshingGeometry(p.dimension, geometryPath, geometryDiagnostic))
     {
-        appendLog(QStringLiteral("网格几何准备失败：%1").arg(geometryDiagnostic));
-        QMessageBox::warning(this, tr("网格几何检查"), geometryDiagnostic);
+        fail(tr("网格几何准备失败：%1").arg(geometryDiagnostic));
         return;
     }
+    const qint64 prepMs = prepTimer.elapsed();
     if (!QFileInfo::exists(geometryPath) || QFileInfo(geometryPath).size() <= 0)
     {
-        appendLog(QStringLiteral("网格几何文件不存在：%1").arg(geometryPath));
-        QMessageBox::warning(this, tr("网格几何检查"), tr("网格几何导出文件不存在或为空。"));
+        fail(tr("网格几何导出文件不存在或为空。"));
         return;
     }
     appendLog(geometryDiagnostic);
     if (m_automaticMax->isChecked())
         appendLog(tr("自动最大尺寸：%1").arg(p.lenMax,0,'g',8));
-    PublicVariables::instance().set(PublicConstants::kMeshDimension, p.dimension, "mesh");
+    if (!preview)
+        PublicVariables::instance().set(PublicConstants::kMeshDimension, p.dimension, "mesh");
     p.inputGeometryPath = geometryPath;
 
     if (auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>())
@@ -758,51 +971,219 @@ void MeshGlobalMeshingWidget::onGenerate()
 
     if (p.lenMin > p.lenMax)
     {
-        QMessageBox::warning(this, QStringLiteral("网格划分"),
-                             QStringLiteral("最小尺寸不能大于最大尺寸。"));
+        fail(tr("最小尺寸不能大于最大尺寸。"));
         return;
     }
 
     if (p.elemType == kElemTypeHex8FromTet && p.dimension != 3)
     {
-        QMessageBox::warning(this, QStringLiteral("网格划分"),
-                             QStringLiteral("八节点六面体转换仅适用于三维体网格。"));
+        fail(tr("八节点六面体转换仅适用于三维体网格。"));
         return;
     }
 
     if (p.inputGeometryPath.isEmpty() || !QFileInfo::exists(p.inputGeometryPath))
     {
-        QMessageBox::warning(this, QStringLiteral("网格划分"),
-                             QStringLiteral("几何模型文件不存在，请先完成几何建模。"));
+        fail(tr("几何模型文件不存在，请先完成几何建模。"));
         return;
     }
 
 
+    bool incrementalMerge = false;
+    QSet<int> incrementalSolidIds;
+    QString incrementalDomainName;
     if(auto* controller=dynamic_cast<MeshModuleController*>(ServiceRegistry::instance().getService<MeshModuleControllerService>())) {
         QString error;
         if(!controller->collectSmeshWorkflow(getUuid(),p.workflow,error)) {
-            appendLog(error);QMessageBox::warning(this,tr("网格设置"),error);return;
+            fail(error);return;
         }
-        if(!m_computeSubmeshUuid.isEmpty()&&!p.workflow.sweeps.isEmpty())
-            appendLog(tr("当前包含扫掠区域，将应用体网格设置并生成全部网格，以保持共享界面连接。"));
-        else p.workflow.computeSubmeshUuid=m_computeSubmeshUuid;
+        const bool requiresAuto = !p.workflow.regionalMethods.isEmpty() ||
+            std::any_of(p.workflow.submeshes.cbegin(), p.workflow.submeshes.cend(),
+                [](const auto& sub) { return sub.dimension == 3 && sub.algorithmMode >= SmeshMeshOptions::MappedHex; });
+        if (requiresAuto && !p.automaticSweep) {
+            if (p.dimension != 3) {
+                fail(tr("指定结构化或扫掠算法需要三维体网格，请检查整体剖分设置。"));
+                return;
+            }
+            fail(tr("已有区域指定结构化或扫掠算法。请先将整体算法改为“自动（六面体优先）”，再生成网格。"));
+            return;
+        }
+        if (!targetIncrementalUuid.isEmpty() && !preview) {
+            if (p.dimension != 3) {
+                fail(tr("单域增量划分仅支持三维体网格。"));
+                return;
+            }
+            SmeshSubmeshSettings targetSub;
+            bool foundSub = false;
+            for (const auto& sub : p.workflow.submeshes) {
+                if (sub.uuid == targetIncrementalUuid && sub.dimension == 3) {
+                    targetSub = sub;
+                    foundSub = true;
+                    break;
+                }
+            }
+            if (!foundSub || targetSub.entityIds.isEmpty()) {
+                fail(tr("该体网格设置未选择任何几何体，请先勾选几何范围。"));
+                return;
+            }
+            incrementalMerge = true;
+            incrementalDomainName = targetSub.name;
+            p.allGeometry = false;
+            p.geometryScope.clear();
+            for (int sid : targetSub.entityIds) {
+                incrementalSolidIds.insert(sid);
+                p.geometryScope.push_back({3, sid, 0});
+            }
+            p.workflow.computeSubmeshUuid.clear();
+
+            // Keep only the target submesh and its descendant child submeshes.
+            QSet<QString> keptUuids{targetSub.uuid};
+            bool added = true;
+            while (added) {
+                added = false;
+                for (const auto& sub : p.workflow.submeshes) {
+                    if (!keptUuids.contains(sub.uuid) && keptUuids.contains(sub.parentUuid)) {
+                        keptUuids.insert(sub.uuid);
+                        added = true;
+                    }
+                }
+            }
+            QVector<SmeshSubmeshSettings> filteredSubs;
+            for (auto sub : p.workflow.submeshes) {
+                if (!keptUuids.contains(sub.uuid)) continue;
+                if (sub.uuid == targetSub.uuid) sub.parentUuid = p.workflow.meshUuid;
+                filteredSubs.push_back(std::move(sub));
+            }
+            p.workflow.submeshes = std::move(filteredSubs);
+
+            QVector<SmeshRegionalMethodSettings> filteredMethods;
+            for (const auto& rm : p.workflow.regionalMethods)
+                if (incrementalSolidIds.contains(rm.volume.entityId)) filteredMethods.push_back(rm);
+            p.workflow.regionalMethods = std::move(filteredMethods);
+
+            QVector<SmeshSweepSettings> filteredSweeps;
+            for (const auto& sw : p.workflow.sweeps)
+                if (!sw.partitionRegion && incrementalSolidIds.contains(sw.volume.entityId))
+                    filteredSweeps.push_back(sw);
+            p.workflow.sweeps = std::move(filteredSweeps);
+
+            QVector<SmeshPartitionSettings> filteredParts;
+            for (const auto& pt : p.workflow.partitions)
+                if (pt.targetVolumeUiId <= 0 || incrementalSolidIds.contains(pt.targetVolumeUiId))
+                    filteredParts.push_back(pt);
+            p.workflow.partitions = std::move(filteredParts);
+
+            QVector<SmeshEntityReference> filteredExcl;
+            for (const auto& ex : p.autoDecomposeExcluded)
+                if (ex.dimension != 3 || incrementalSolidIds.contains(ex.entityId))
+                    filteredExcl.push_back(ex);
+            p.autoDecomposeExcluded = std::move(filteredExcl);
+
+            if (!p.localSizeControls.isEmpty()) {
+                QSet<int> ownedEdges, ownedFaces;
+                for (int sid : incrementalSolidIds) {
+                    for (const auto& s : preService->entitySubshapeIds(3, sid, 2))
+                        ownedFaces.insert(s.toInt());
+                    for (const auto& s : preService->entitySubshapeIds(3, sid, 1))
+                        ownedEdges.insert(s.toInt());
+                }
+                QVector<SmeshLocalSizeControl> filteredCtrls;
+                for (const auto& c : p.localSizeControls) {
+                    if ((c.dimension == 3 && incrementalSolidIds.contains(c.entityId)) ||
+                        (c.dimension == 2 && ownedFaces.contains(c.entityId)) ||
+                        (c.dimension == 1 && ownedEdges.contains(c.entityId)))
+                        filteredCtrls.push_back(c);
+                }
+                p.localSizeControls = std::move(filteredCtrls);
+            }
+            appendLog(tr("开始单域增量划分：「%1」（%2 个几何体）…")
+                          .arg(incrementalDomainName).arg(incrementalSolidIds.size()));
+        } else if (!m_computeSubmeshUuid.isEmpty() && (p.automaticSweep || !p.workflow.sweeps.isEmpty()))
+            appendLog(tr("已应用区域网格设置，将重新生成整体网格以保持共享界面连接。"));
+        else p.workflow.computeSubmeshUuid = m_computeSubmeshUuid;
+
+        if (!preview && !incrementalMerge && p.autoPartition && p.workflow.submeshes.size() >= 2)
+        {
+            appendLog(tr("提示：当前已勾选「统一共享拓扑（Partition）」，将对全模型执行全局布尔切分与共形联算；"
+                         "若零件间无需严格共节点，可取消勾选该选项以启用按域分批调度，显著减少接触印痕与单元数。"));
+        }
     }
 
     QDir dir(tempDirPath());
     if (!MeshWorkingPaths::prepare() || !dir.mkpath(tempDirPath())) {
-        QMessageBox::warning(this,tr("网格生成"),tr("无法创建当前工程的网格临时目录。"));return;
+        fail(tr("无法创建当前工程的网格临时目录。"));return;
     }
     auto output = std::make_shared<QTemporaryDir>(dir.filePath(QStringLiteral("job-XXXXXX")));
     if (!output->isValid())
     {
-        QMessageBox::warning(this, tr("网格生成"), tr("无法创建网格任务的输出目录。"));
+        fail(tr("无法创建网格任务的输出目录。"));
         return;
     }
 
+    const QFileInfo sourceGeometry(geometryPath);
+    const auto sourceModified = sourceGeometry.lastModified();
+    const qint64 sourceBytes = sourceGeometry.size();
+    QString geometryStamp;
+    if (!preview && p.dimension == 3) {
+        QFile brep(geometryPath);
+        QFile index(geometryPath + QStringLiteral(".shape-index.json"));
+        QCryptographicHash brepHash(QCryptographicHash::Sha256);
+        if (brep.open(QIODevice::ReadOnly) && brepHash.addData(&brep)) {
+            QCryptographicHash indexHash(QCryptographicHash::Sha256);
+            if (!index.exists() || (index.open(QIODevice::ReadOnly) && indexHash.addData(&index))) {
+                geometryStamp = QStringLiteral("brep-v1:%1:%2")
+                    .arg(QString::fromLatin1(brepHash.result().toHex()),
+                         QString::fromLatin1(indexHash.result().toHex()));
+            }
+        }
+    }
+    qint64 copyMs = 0;
+    if (p.automaticSweep) {
+        QElapsedTimer copyTimer;
+        copyTimer.start();
+        const QString snapshot = QDir(output->path()).filePath(QStringLiteral("geometry.brep"));
+        const QString indexSuffix = QStringLiteral(".shape-index.json");
+        if (!QFile::copy(geometryPath, snapshot) ||
+            (QFileInfo::exists(geometryPath + indexSuffix) &&
+             !QFile::copy(geometryPath + indexSuffix, snapshot + indexSuffix))) {
+            fail(tr("无法创建用于本次划分的几何快照。"));
+            return;
+        }
+        p.inputGeometryPath = snapshot;
+        copyMs = copyTimer.elapsed();
+    }
+    if (!preview)
+    {
+        appendLog(QStringLiteral("[网格耗时][点击准备] 几何准备 %1 ms，快照拷贝 %2 ms")
+                      .arg(prepMs)
+                      .arg(copyMs));
+    }
+
+    const QString requestFingerprint = preview ? autoPreviewFingerprint() : QString{};
+    QPointer<MeshAutomaticPlanWidget> taskPanel = ensurePlanPanel(origin);
+    if (taskPanel) taskPanel->setBusy(preview);
+    m_cancelButton->setText(preview ? tr("取消预览") : tr("取消生成"));
     m_thread = new QThread;
     activeMeshThread = m_thread;
     m_cancelled = std::make_shared<std::atomic_bool>(false);
     const auto cancelled = m_cancelled;
+    if (preview) {
+        m_previewOrigin = previewOrigin;
+        m_previewPresentation = presentation;
+        previewOrigin->installEventFilter(this);
+        if (taskPanel) taskPanel->parentWidget()->installEventFilter(this);
+        if (auto* view = previewOrigin->findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector"))) {
+            m_previewViewChanged = connect(view, qOverload<int>(&QComboBox::currentIndexChanged),
+                                           this, [this, originPtr = QPointer<QWidget>(previewOrigin), presentation] {
+                if (!originPtr || !originPtr->isVisible() || !presentation) return;
+                if (presentation->showingGeometry())
+                    QMetaObject::invokeMethod(this, [this, originPtr, presentation] {
+                        restoreAutomaticPreview(originPtr.data(), presentation);
+                    }, Qt::QueuedConnection);
+                else
+                    clearAutomaticPreview(false, false, false);
+            });
+        }
+    }
     auto* worker = new MeshGlobalWorker(p);
     worker->cancelled = cancelled;
     worker->output = output;
@@ -813,6 +1194,37 @@ void MeshGlobalMeshingWidget::onGenerate()
     connect(m_thread, &QThread::started, worker, &MeshGlobalWorker::run);
     connect(worker, &MeshGlobalWorker::finishedOK, m_thread, &QThread::quit, Qt::DirectConnection);
     connect(worker, &MeshGlobalWorker::finishedFail, m_thread, &QThread::quit, Qt::DirectConnection);
+    connect(worker, &MeshGlobalWorker::planReady, m_thread, &QThread::quit, Qt::DirectConnection);
+    connect(worker, &MeshGlobalWorker::planReady, this,
+            [this, cancelled, geometryPath, sourceModified, sourceBytes, requestFingerprint](const QString& text,
+                const QJsonArray& rows, const QJsonArray& blockEdges, const QJsonArray& blockFaces, bool executable) {
+        if (cancelled->load()) return;
+        const QFileInfo current(geometryPath);
+        if (!current.exists() || current.lastModified() != sourceModified || current.size() != sourceBytes) {
+            if (m_previewOrigin && m_previewOrigin->isVisible())
+                showPlanMessage(m_previewOrigin, tr("几何已变化，请重新预览网格方案。"));
+            return;
+        }
+        if (autoPreviewFingerprint() == requestFingerprint) {
+            m_cachedPreview.valid = true;
+            m_cachedPreview.fingerprint = requestFingerprint;
+            m_cachedPreview.sourceGeometryPath = geometryPath;
+            m_cachedPreview.sourceModified = sourceModified;
+            m_cachedPreview.sourceBytes = sourceBytes;
+            m_cachedPreview.text = text;
+            m_cachedPreview.rows = rows;
+            m_cachedPreview.blockEdges = blockEdges;
+            m_cachedPreview.blockFaces = blockFaces;
+            m_cachedPreview.executable = executable;
+            m_cachedPreview.showEdges = !blockEdges.isEmpty();
+            m_cachedPreview.showFaces = !blockFaces.isEmpty();
+        }
+        if (!m_previewOrigin || !m_previewOrigin->isVisible() ||
+            !m_previewPresentation || !m_previewPresentation->showingGeometry() ||
+            ui->cmbAlgo->currentData().toInt() != kAutomaticSweepAlgorithm) return;
+        showAutomaticPlan(text, rows, blockEdges, blockFaces, executable,
+                          m_cachedPreview.showEdges, m_cachedPreview.showFaces);
+    });
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, m_thread,
             [thread = m_thread, cancelled] {
                 SmeshMeshGenerator::requestCancellation(cancelled);
@@ -824,59 +1236,450 @@ void MeshGlobalMeshingWidget::onGenerate()
                 appendLog(s);
             });
 
+    auto workerTimer = std::make_shared<QElapsedTimer>();
     connect(worker, &MeshGlobalWorker::finishedOK, this,
-            [this, cancelled, output](const QString& vtk, const QString& nas,
-                                      vtkSmartPointer<vtkUnstructuredGrid> grid)
+            [this, cancelled, output, taskPanel, automatic = p.automaticSweep, geometryPath, sourceModified, sourceBytes,
+             incrementalMerge, incrementalSolidIds, incrementalDomainName, geometryStamp, totalTimer, workerTimer]
+            (const QString& vtk, const QString& nas, vtkSmartPointer<vtkUnstructuredGrid> grid)
             {
                 if (cancelled->load())
                     return;
-                m_completedOutput = output;
-                appendLog(QStringLiteral("网格生成完成。"));
-                emit meshGenerated(vtk, nas);
+                const qint64 solveMs = workerTimer->elapsed();
+                if (automatic || !geometryStamp.isEmpty()) {
+                    auto* pre = ServiceRegistry::instance().getService<PreProcessingService>();
+                    QString current, diagnostic;
+                    if (!pre || !pre->prepareMeshingGeometry(3, current, diagnostic) ||
+                        current != geometryPath || QFileInfo(current).lastModified() != sourceModified ||
+                        QFileInfo(current).size() != sourceBytes) {
+                        const QString message = tr("划分期间几何已变化，已保留原网格。请重新生成。");
+                        appendLog(message);
+                        if (taskPanel) taskPanel->setMessage(message, true);
+                        return;
+                    }
+                }
+                appendLog(incrementalMerge
+                    ? tr("域「%1」增量划分完成，正在合并显示。").arg(incrementalDomainName)
+                    : QStringLiteral("网格生成完成。"));
+                if (taskPanel) taskPanel->setMessage(tr("网格生成完成，正在更新显示。"));
 
                 auto* service =
                     ServiceRegistry::instance().getService<MeshModuleControllerService>();
                 if (service)
                 {
+                    QElapsedTimer importTimer;
+                    importTimer.start();
                     QString err;
                     auto* controller = dynamic_cast<MeshModuleController*>(service);
-                    const bool imported = controller
-                        ? controller->importGeneratedSmeshGrid(std::move(grid), vtk, &err)
-                        : service->importGeneratedSmeshMesh(vtk, &err);
+                    const bool imported = (controller && incrementalMerge)
+                        ? controller->mergeGeneratedSmeshGrid(std::move(grid), vtk, incrementalSolidIds, geometryStamp, &err)
+                        : controller
+                            ? controller->importGeneratedSmeshGrid(std::move(grid), vtk, &err, geometryStamp)
+                            : service->importGeneratedSmeshMesh(vtk, &err);
+                    const qint64 importMs = importTimer.elapsed();
                     if (!imported)
                     {
                         appendLog(QStringLiteral("生成的网格导入失败：%1").arg(err));
-                        QMessageBox::warning(
-                            this, QStringLiteral("网格导入失败"),
-                            QStringLiteral("网格已经生成，但未能导入：%1").arg(err));
+                        if (taskPanel) taskPanel->setMessage(tr("网格已生成，但导入失败：%1").arg(err), true);
                     }
+                    else
+                    {
+                        m_completedOutput = output;
+                        emit meshGenerated(vtk, nas);
+                        appendLog(QStringLiteral("[网格耗时][全流程汇总] 后台求解 %1 ms，UI导入与显示 %2 ms，点击→出图总计 %3 ms")
+                                      .arg(solveMs)
+                                      .arg(importMs)
+                                      .arg(totalTimer->elapsed()));
+                        if (taskPanel)
+                            taskPanel->setMessage(incrementalMerge
+                                ? tr("域「%1」已增量合并到当前网格，可切换到网格视图查看。").arg(incrementalDomainName)
+                                : tr("网格已生成并导入，可切换到网格视图查看。"));
+                    }
+                }
+                else if (!incrementalMerge) {
+                    m_completedOutput = output;
+                    emit meshGenerated(vtk, nas);
                 }
             });
 
     connect(worker, &MeshGlobalWorker::finishedFail, this,
-            [this, cancelled](const QString& err)
+            [this, cancelled, preview, taskPanel](const QString& err)
             {
-                if (cancelled->load())
+                if (cancelled->load() || (preview && (!m_previewOrigin || !m_previewOrigin->isVisible())))
                     return;
-                appendLog(QStringLiteral("网格生成失败：%1").arg(err));
+                const QString title = preview ? tr("自动网格规划失败") : tr("网格生成失败");
+                appendLog(QStringLiteral("%1：%2").arg(title, err));
                 QString message=err;
                 message.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
-                QMessageBox::critical(this, QStringLiteral("网格生成失败"), message);
+                if (taskPanel) taskPanel->setMessage(message, true);
             });
 
     connect(m_thread, &QThread::finished, worker, &QObject::deleteLater);
-    connect(m_thread, &QThread::finished, this, [this, cancelled] {
+    connect(m_thread, &QThread::finished, this, [this, cancelled, preview, taskPanel] {
         m_thread = nullptr;
         m_cancelled.reset();
         updateGeometryScope();
         m_cancelButton->setEnabled(false);
-        if (cancelled->load())
-            appendLog(tr("网格生成已取消。"));
+        if (cancelled->load()) {
+            const QString message = preview ? tr("预览已取消，可修改设置后重新预览。") : tr("网格生成已取消，原网格保持不变。");
+            appendLog(message);
+            if (taskPanel) taskPanel->setMessage(message);
+        }
     });
     connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
     ui->generateButton->setEnabled(false);
+    m_previewPlan->setEnabled(false);
+    m_decomposeOptions->setEnabled(false);
+    if (m_autoGroupDomains) m_autoGroupDomains->setEnabled(false);
     m_cancelButton->setEnabled(true);
+    workerTimer->start();
     m_thread->start();
+}
+
+void MeshGlobalMeshingWidget::refreshDecomposeSummary()
+{
+    bool changed = false;
+    if (!getUuid().isEmpty()) {
+        const auto cfg = MeshSmeshWorkflowState::autoDecomposeConfigForPlan(getUuid());
+        changed = (cfg.strategies != m_decomposeStrategies || cfg.excludedVolumeUiIds != m_decomposeExcluded);
+        m_decomposeStrategies = cfg.strategies;
+        m_decomposeExcluded = cfg.excludedVolumeUiIds;
+    }
+    int count = 0;
+    for (int i = 0; i < 6; ++i) count += (m_decomposeStrategies & (1 << i)) != 0;
+    if (count == 0)
+        m_decomposeOptions->setText(tr("辅助分块（关闭）…"));
+    else if (m_decomposeExcluded.isEmpty())
+        m_decomposeOptions->setText(tr("辅助分块（%1/6）…").arg(count));
+    else
+        m_decomposeOptions->setText(tr("辅助分块（%1/6，排除%2体）…").arg(count).arg(m_decomposeExcluded.size()));
+    if (changed)
+        clearAutomaticPreview(true, true);
+}
+
+QString MeshGlobalMeshingWidget::autoPreviewFingerprint() const
+{
+    QStringList parts;
+    parts << QString::number(meshingDimension())
+          << QString::number(ui->cmbAlgo->currentData().toInt())
+          << QString::number(m_scopeMode ? m_scopeMode->currentIndex() : 0)
+          << QString::number(m_autoPartition ? int(m_autoPartition->isChecked()) : 1)
+          << QString::number(m_allowTetFallback ? int(m_allowTetFallback->isChecked()) : 0)
+          << QString::number(m_decomposeStrategies);
+    auto appendSorted = [&parts](const QString& prefix, QList<int> ids) {
+        std::sort(ids.begin(), ids.end());
+        QStringList strIds;
+        for (int id : ids) strIds << QString::number(id);
+        parts << QStringLiteral("%1=%2").arg(prefix, strIds.join(QLatin1Char(',')));
+    };
+    appendSorted(QStringLiteral("sel"), m_geometryIds[meshingDimension()]);
+    appendSorted(QStringLiteral("avail"), m_availableGeometryIds.values());
+    QList<int> exclIds;
+    for (int id : m_decomposeExcluded) exclIds << id;
+    appendSorted(QStringLiteral("excl"), exclIds);
+    if (!getUuid().isEmpty()) {
+        const auto rules = MeshSmeshWorkflowState::partitionRulesForPlan(getUuid());
+        for (const auto& r : rules) {
+            parts << QStringLiteral("p:%1:%2:%3:%4")
+                         .arg(int(r.enabled)).arg(r.axis)
+                         .arg(r.coordinate, 0, 'g', 12).arg(r.targetVolumeUiId);
+        }
+        const auto sweeps = MeshSmeshWorkflowState::sweepTasksForPlan(getUuid());
+        for (const auto& t : sweeps) {
+            parts << QStringLiteral("s:%1:%2:%3:%4")
+                         .arg(int(t.partitionRegion)).arg(t.objectId).arg(t.sourceFaceId).arg(t.targetFaceId);
+        }
+    }
+    return parts.join(QLatin1Char('|'));
+}
+
+void MeshGlobalMeshingWidget::invalidateAutomaticPreviewCache()
+{
+    if (m_planPanel || m_previewOrigin || m_cachedPreview.valid)
+        clearAutomaticPreview(true, true);
+}
+
+void MeshGlobalMeshingWidget::restoreAutomaticPreview(QWidget* origin, MeshControlSelectionPresentation* presentation)
+{
+    if (!m_cachedPreview.valid || m_thread) return;
+    if (meshingDimension() != 3 || ui->cmbAlgo->currentData().toInt() != kAutomaticSweepAlgorithm) return;
+    if (!origin) {
+        origin = this;
+        presentation = &m_selectionPresentation;
+    }
+    if (!origin->isVisible() || !presentation || !presentation->showingGeometry()) return;
+    const QFileInfo cur(m_cachedPreview.sourceGeometryPath);
+    if (!cur.exists() || cur.lastModified() != m_cachedPreview.sourceModified ||
+        cur.size() != m_cachedPreview.sourceBytes ||
+        autoPreviewFingerprint() != m_cachedPreview.fingerprint) {
+        m_cachedPreview.valid = false;
+        return;
+    }
+    clearAutomaticPreview(false, false);
+    m_previewOrigin = origin;
+    m_previewPresentation = presentation;
+    origin->installEventFilter(this);
+    if (auto* host = ensurePlanPanel(origin))
+        if (host->parentWidget()) host->parentWidget()->installEventFilter(this);
+    if (auto* view = origin->findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector"))) {
+        m_previewViewChanged = connect(view, qOverload<int>(&QComboBox::currentIndexChanged),
+                                       this, [this, originPtr = QPointer<QWidget>(origin), presentation] {
+            if (!originPtr || !originPtr->isVisible() || !presentation) return;
+            if (presentation->showingGeometry())
+                QMetaObject::invokeMethod(this, [this, originPtr, presentation] {
+                    restoreAutomaticPreview(originPtr.data(), presentation);
+                }, Qt::QueuedConnection);
+            else
+                clearAutomaticPreview(false, false, false);
+        });
+    }
+    showAutomaticPlan(m_cachedPreview.text, m_cachedPreview.rows,
+                      m_cachedPreview.blockEdges, m_cachedPreview.blockFaces,
+                      m_cachedPreview.executable, m_cachedPreview.showEdges, m_cachedPreview.showFaces);
+}
+
+void MeshGlobalMeshingWidget::previewAutomaticPlan(QWidget* origin, MeshControlSelectionPresentation* presentation)
+{
+    if (!origin) {
+        origin = this;
+        presentation = &m_selectionPresentation;
+    }
+    if (!origin->isVisible() || !presentation) return;
+    applyDeferredLoadJson();
+    if (meshingDimension() != 3) {
+        showPlanMessage(origin, tr("当前为二维网格。请在整体剖分中选择“三维体网格”后再预览。"));
+        return;
+    }
+    if (ui->cmbAlgo->currentData().toInt() != kAutomaticSweepAlgorithm) {
+        const int idx = ui->cmbAlgo->findData(kAutomaticSweepAlgorithm);
+        if (idx >= 0) ui->cmbAlgo->setCurrentIndex(idx);
+    }
+    if (auto* view = origin->findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector")))
+        view->setCurrentIndex(0);
+    runMeshing(origin, presentation);
+}
+
+MeshAutomaticPlanWidget* MeshGlobalMeshingWidget::ensurePlanPanel(QWidget* origin)
+{
+    if (!origin) origin = this;
+    auto* host = origin->findChild<QWidget*>(QStringLiteral("meshAutomaticPlanHost"));
+    if (!host) return nullptr;
+    if (m_planPanel && m_planPanel->parentWidget() == host) {
+        revealInlineResult(m_planPanel);
+        return m_planPanel;
+    }
+    if (m_planPanel) { m_planPanel->hide(); m_planPanel->deleteLater(); }
+    auto* panel = new MeshAutomaticPlanWidget(host);
+    m_planPanel = panel;
+    host->layout()->addWidget(panel);
+    connect(panel, &MeshAutomaticPlanWidget::regionSelected, this, [this](int id) {
+        if (m_cuttingFacesVisible) return;
+        if (m_availableGeometryIds.contains(id) && m_previewPresentation && m_previewPresentation->showingGeometry())
+            if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>())
+                geometry->highlightEntities(3, QList<int>{id}, false);
+    });
+    connect(panel, &MeshAutomaticPlanWidget::assignRequested, this, [this](int id) {
+        clearAutomaticPreview();
+        emit assignRegionalMethodRequested(id);
+    });
+    connect(panel, &MeshAutomaticPlanWidget::partitionRequested, this, [this](int id) {
+        clearAutomaticPreview();
+        emit configurePartitionForVolumeRequested(id);
+    });
+    connect(panel, &MeshAutomaticPlanWidget::forceTetRequested, this, [this](int id) {
+        clearAutomaticPreview();
+        emit markVolumeForceTetRequested(id);
+    });
+    connect(panel, &MeshAutomaticPlanWidget::autoGroupDomainsRequested, this,
+            &MeshGlobalMeshingWidget::autoCreateDomainSubmeshesRequested);
+    connect(panel, &MeshAutomaticPlanWidget::generateRequested, this, [this, origin = QPointer<QWidget>(origin)] {
+        if (origin) runMeshing(nullptr, nullptr, origin.data());
+    });
+    connect(panel, &MeshAutomaticPlanWidget::cancelRequested, this, [this] {
+        SmeshMeshGenerator::requestCancellation(m_cancelled);
+        m_cancelButton->setEnabled(false);
+        if (m_planPanel)
+            m_planPanel->setMessage(tr("正在终止…"));
+        appendLog(tr("正在终止网格生成…"));
+    });
+    connect(panel, &MeshAutomaticPlanWidget::edgesVisibilityChanged, this, [this](bool visible) {
+        if (m_cachedPreview.valid) m_cachedPreview.showEdges = visible;
+        if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+            visual->setVisible(QStringLiteral("mesh.auto.preview.") + getUuid(), visible, true);
+    });
+    connect(panel, &MeshAutomaticPlanWidget::facesVisibilityChanged, this, [this](bool visible) {
+        if (m_cachedPreview.valid) m_cachedPreview.showFaces = visible;
+        setCuttingFacesVisible(visible);
+    });
+    panel->show();
+    revealInlineResult(panel);
+    return panel;
+}
+
+void MeshGlobalMeshingWidget::showPlanMessage(QWidget* origin, const QString& message, bool error)
+{
+    if (auto* panel = ensurePlanPanel(origin)) panel->setMessage(message, error);
+    appendLog(message);
+}
+
+void MeshGlobalMeshingWidget::clearAutomaticPreview(bool restoreSelection, bool invalidateCache, bool disconnectViewWatch)
+{
+    setCuttingFacesVisible(false);
+    if (invalidateCache)
+        m_cachedPreview = {};
+    const auto origin = m_previewOrigin;
+    auto* presentation = m_previewPresentation;
+    m_previewOrigin = nullptr;
+    m_previewPresentation = nullptr;
+    if (origin) origin->removeEventFilter(this);
+    if (m_planPanel && m_planPanel->parentWidget()) m_planPanel->parentWidget()->removeEventFilter(this);
+    if (disconnectViewWatch) {
+        disconnect(m_previewViewChanged);
+        m_previewViewChanged = {};
+    }
+    if (origin && m_thread) SmeshMeshGenerator::requestCancellation(m_cancelled);
+    if (m_planPanel) {
+        m_planPanel->hide();
+        m_planPanel->deleteLater();
+        m_planPanel = nullptr;
+    }
+    if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>()) {
+        const QString id = QStringLiteral("mesh.auto.preview.") + getUuid();
+        if (visual->getProp(id)) visual->removeProp(id, false);
+        if (visual->getProp(id + QStringLiteral(".faces")))
+            visual->removeProp(id + QStringLiteral(".faces"), false);
+        visual->render();
+    }
+    if (restoreSelection && origin && origin->isVisible() && presentation) {
+        if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>())
+            geometry->clearEntityHighlight();
+        presentation->refresh();
+    }
+}
+
+void MeshGlobalMeshingWidget::setCuttingFacesVisible(bool visible)
+{
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual) return;
+    const QString id = QStringLiteral("mesh.auto.preview.") + getUuid() + QStringLiteral(".faces");
+    if (visible && (!visual->getProp(id) || !m_previewOrigin || !m_previewPresentation)) return;
+    if (visible && !m_cuttingFacesVisible) {
+        m_cuttingFacesVisible = true;
+        m_previewPresentation->setSelectionHighlightEnabled(false);
+        // Fade only live CAD faces. Keep edge actors and the saved geometry intact.
+        for (const auto& propId : visual->allIds()) {
+            if (!propId.endsWith(QStringLiteral("_face"))) continue;
+            auto* actor = vtkActor::SafeDownCast(visual->getProp(propId));
+            if (!actor || !actor->GetVisibility() || !actor->GetProperty()) continue;
+            PreviewCadStyle state;
+            state.id = propId;
+            state.actor = actor;
+            state.opacity = actor->GetProperty()->GetOpacity();
+            state.previewOpacity = state.opacity * 0.20;
+            actor->GetProperty()->SetOpacity(state.previewOpacity);
+            m_previewCadStyles.append(state);
+        }
+    } else if (!visible) {
+        for (const auto& state : m_previewCadStyles) {
+            auto* actor = vtkActor::SafeDownCast(visual->getProp(state.id));
+            // Preserve later user opacity changes and replacement actors.
+            if (actor && actor == state.actor && actor->GetProperty() &&
+                std::abs(actor->GetProperty()->GetOpacity() - state.previewOpacity) < 1.0e-6)
+                actor->GetProperty()->SetOpacity(state.opacity);
+        }
+        m_previewCadStyles.clear();
+        if (m_cuttingFacesVisible && m_previewOrigin && m_previewPresentation)
+            m_previewPresentation->setSelectionHighlightEnabled(true);
+        m_cuttingFacesVisible = false;
+    }
+    visual->setVisible(id, visible, false);
+    visual->render();
+}
+
+void MeshGlobalMeshingWidget::showAutomaticPlan(const QString& text, const QJsonArray& rows,
+                                                const QJsonArray& blockEdges, const QJsonArray& blockFaces,
+                                                bool executable, bool showEdges, bool showFaces)
+{
+    auto* panel = ensurePlanPanel(m_previewOrigin);
+    if (!panel) return;
+    panel->setPlan(text, rows, executable, !blockEdges.isEmpty(), !blockFaces.isEmpty(), showEdges, showFaces);
+    const QString previewId = QStringLiteral("mesh.auto.preview.") + getUuid();
+    if (!blockFaces.isEmpty()) {
+        auto points = vtkSmartPointer<vtkPoints>::New();
+        auto triangles = vtkSmartPointer<vtkCellArray>::New();
+        points->SetDataTypeToDouble();
+        for (const auto& value : blockFaces) {
+            const auto face = value.toObject();
+            const auto xyz = face.value("points").toArray();
+            const vtkIdType offset = points->GetNumberOfPoints();
+            for (const auto& point : xyz) {
+                const auto p = point.toArray();
+                points->InsertNextPoint(p[0].toDouble(), p[1].toDouble(), p[2].toDouble());
+            }
+            for (const auto& value : face.value("triangles").toArray()) {
+                const auto triangle = value.toArray();
+                if (triangle.size() != 3) continue;
+                const int a = triangle[0].toInt(-1), b = triangle[1].toInt(-1), c = triangle[2].toInt(-1);
+                if (a < 0 || b < 0 || c < 0 || a >= xyz.size() || b >= xyz.size() || c >= xyz.size()) continue;
+                const vtkIdType ids[] = {offset + a, offset + b, offset + c};
+                triangles->InsertNextCell(3, ids);
+            }
+        }
+        auto poly = vtkSmartPointer<vtkPolyData>::New();
+        poly->SetPoints(points);
+        poly->SetPolys(triangles);
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputData(poly);
+        mapper->ScalarVisibilityOff();
+        auto actor = vtkSmartPointer<vtkActor>::New();
+        actor->SetMapper(mapper);
+        actor->PickableOff();
+        actor->GetProperty()->SetColor(0.16, 0.65, 0.74);
+        actor->GetProperty()->SetOpacity(0.36);
+        actor->GetProperty()->SetAmbient(0.5);
+        actor->GetProperty()->SetDiffuse(0.5);
+        actor->GetProperty()->EdgeVisibilityOff();
+        actor->GetProperty()->BackfaceCullingOff();
+        actor->GetProperty()->FrontfaceCullingOff();
+        if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+            visual->addProp(previewId + QStringLiteral(".faces"), actor, QStringLiteral("mesh.auto.preview"),
+                            tr("半透明切分面"), false, false);
+        setCuttingFacesVisible(showFaces);
+    }
+    if (!blockEdges.isEmpty()) {
+        auto points = vtkSmartPointer<vtkPoints>::New();
+        auto lines = vtkSmartPointer<vtkCellArray>::New();
+        points->SetDataTypeToDouble();
+        for (const auto& value : blockEdges) {
+            const auto line = value.toArray();
+            if (line.size() < 2) continue;
+            lines->InsertNextCell(static_cast<vtkIdType>(line.size()));
+            for (const auto& node : line) {
+                const auto xyz = node.toArray();
+                lines->InsertCellPoint(points->InsertNextPoint(xyz[0].toDouble(), xyz[1].toDouble(), xyz[2].toDouble()));
+            }
+        }
+        auto poly = vtkSmartPointer<vtkPolyData>::New();
+        poly->SetPoints(points);
+        poly->SetLines(lines);
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputData(poly);
+        mapper->ScalarVisibilityOff();
+        mapper->SetResolveCoincidentTopologyToPolygonOffset();
+        mapper->SetRelativeCoincidentTopologyLineOffsetParameters(-2.0, -2.0);
+        auto actor = vtkSmartPointer<vtkActor>::New();
+        actor->SetMapper(mapper);
+        actor->PickableOff();
+        actor->GetProperty()->SetColor(0.72, 0.10, 0.48);
+        actor->GetProperty()->SetLineWidth(3.0);
+        actor->GetProperty()->SetRenderLinesAsTubes(true);
+        actor->GetProperty()->LightingOff();
+        if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>()) {
+            visual->addProp(previewId, actor, QStringLiteral("mesh.auto.preview"), tr("辅助分块线"), false, true);
+            if (!showEdges)
+                visual->setVisible(previewId, false, true);
+        }
+
+    }
 }
 
 void MeshGlobalMeshingWidget::onExportAs()
@@ -905,27 +1708,44 @@ void MeshGlobalMeshingWidget::onExportAs()
     else if (savePath.endsWith(QStringLiteral(".nas"), Qt::CaseInsensitive))
     {
         src = tempNasPath();
+        if (!QFileInfo::exists(src))
+        {
+            const QString vtkSrc = tempVtkPath();
+            if (!QFileInfo::exists(vtkSrc))
+            {
+                showPlanMessage(this, tr("临时网格文件不存在，请先生成网格。"));
+                return;
+            }
+            auto reader = vtkSmartPointer<vtkUnstructuredGridReader>::New();
+            reader->SetFileName(QFile::encodeName(vtkSrc).constData());
+            reader->ReadAllScalarsOn();
+            reader->Update();
+            QString nasErr;
+            if (!SmeshMeshGenerator::writeNastran(reader->GetOutput(), savePath, &nasErr))
+            {
+                showPlanMessage(this, nasErr.isEmpty() ? tr("导出 Nastran 网格失败。") : nasErr);
+                return;
+            }
+            appendLog(QStringLiteral("网格已保存至：%1").arg(savePath));
+            return;
+        }
     }
     else
     {
-        QMessageBox::warning(
-            this, QStringLiteral("导出网格"),
-            QStringLiteral("请选择支持的网格文件扩展名：.vtk、.nas"));
+        showPlanMessage(this, tr("请选择支持的网格文件扩展名：.vtk、.nas"));
         return;
     }
 
     if (!QFileInfo::exists(src))
     {
-        QMessageBox::warning(this, QStringLiteral("导出网格"),
-                             QStringLiteral("临时网格文件不存在，请先生成网格。"));
+        showPlanMessage(this, tr("临时网格文件不存在，请先生成网格。"));
         return;
     }
 
     QFile::remove(savePath);
     if (!QFile::copy(src, savePath))
     {
-        QMessageBox::warning(this, QStringLiteral("导出网格"),
-                             QStringLiteral("网格文件复制失败，请检查保存位置是否可写。"));
+        showPlanMessage(this, tr("网格文件复制失败，请检查保存位置是否可写。"));
         return;
     }
 
@@ -993,18 +1813,51 @@ QList<int> MeshGlobalMeshingWidget::selectedGeometryIds() const { return m_geome
 void MeshGlobalMeshingWidget::generateSubmesh(const QString& uuid)
 {
     if(m_thread&&m_thread->isRunning())return;
+    applyDeferredLoadJson();
+    m_incrementalDomainUuid.clear();
     m_computeSubmeshUuid=uuid;onGenerate();m_computeSubmeshUuid.clear();
+}
+void MeshGlobalMeshingWidget::generateDomainSubmesh(const QString& submeshUuid, QWidget* feedbackOrigin)
+{
+    if(m_thread&&m_thread->isRunning())return;
+    applyDeferredLoadJson();
+    m_computeSubmeshUuid.clear();
+    m_incrementalDomainUuid = submeshUuid;
+    runMeshing(nullptr, nullptr, feedbackOrigin);
+    m_incrementalDomainUuid.clear();
+}
+void MeshGlobalMeshingWidget::setAllowTetFallback(bool enabled)
+{
+    if (m_allowTetFallback)
+        m_allowTetFallback->setChecked(enabled);
+}
+bool MeshGlobalMeshingWidget::allowTetFallback() const
+{
+    return m_allowTetFallback && m_allowTetFallback->isChecked();
+}
+void MeshGlobalMeshingWidget::setAutoPartition(bool enabled)
+{
+    if (m_autoPartition)
+        m_autoPartition->setChecked(enabled);
+}
+bool MeshGlobalMeshingWidget::autoPartition() const
+{
+    return m_autoPartition && m_autoPartition->isChecked();
 }
 QJsonObject MeshGlobalMeshingWidget::saveJson()
 {
     const auto p=collectParams();
-    QJsonArray faces, solids;
+    QJsonArray faces, solids, excl;
     for (int id : m_geometryIds[2]) faces.append(id);
     for (int id : m_geometryIds[3]) solids.append(id);
-    return {{"dimension",p.dimension},{"element_type",p.elemType},{"min_size",p.lenMin},{"max_size",p.lenMax},
+    for (const auto& ref : p.autoDecomposeExcluded) excl.append(ref.entityId);
+    return {{"dimension",p.dimension},{"element_type",ui->cmbElemType->currentData().toInt()},{"min_size",p.lenMin},{"max_size",p.lenMax},
         {"all_geometry",m_scopeMode->currentIndex()==0},{"geometry_faces",faces},{"geometry_solids",solids},
         {"auto_partition",m_autoPartition->isChecked()},
-        {"fineness",p.fineness},{"element_order",p.elementOrder},{"optimize",p.optimize},
+        {"automatic_sweep",p.automaticSweep},{"allow_tet_fallback",m_allowTetFallback->isChecked()},
+        {"auto_decompose_strategies",p.autoDecomposeStrategies},
+        {"auto_decompose_excluded",excl},
+        {"fineness",p.fineness},{"element_order",ui->spOrder->value()},{"optimize",p.optimize},
         {"curvature",p.surfaceCurvature},{"tolerance",p.tolerance},
         {"automatic_min_size",m_automaticMin->isChecked()},{"manual_min_size",ui->dsMin->value()},
         {"automatic_max_size",m_automaticMax->isChecked()},
@@ -1024,6 +1877,23 @@ void MeshGlobalMeshingWidget::loadJson(const QJsonObject& o)
     m_scopeMode->setCurrentIndex(o.value("all_geometry").toBool(true)?0:1);
     m_autoPartition->setChecked(o.value("auto_partition").toBool(true));
     ui->cmbDim->setCurrentIndex(qMax(0,ui->cmbDim->findData(o.value("dimension").toInt(3))));
+    const bool autoSweepSaved = o.value("automatic_sweep").toBool(false);
+    ui->cmbAlgo->setCurrentIndex(qMax(0, ui->cmbAlgo->findData(autoSweepSaved ? kAutomaticSweepAlgorithm : 1)));
+    m_allowTetFallback->setChecked(autoSweepSaved ? o.value("allow_tet_fallback").toBool(true) : true);
+    m_decomposeStrategies = o.value("auto_decompose_strategies").toInt(SmeshMeshOptions::All) & SmeshMeshOptions::All;
+    m_decomposeExcluded.clear();
+    for (const auto& v : o.value("auto_decompose_excluded").toArray()) {
+        const int id = v.toInt();
+        if (id > 0 && !m_decomposeExcluded.contains(id)) m_decomposeExcluded.push_back(id);
+    }
+    if (!getUuid().isEmpty()) {
+        const auto existing = MeshSmeshWorkflowState::autoDecomposeConfigForPlan(getUuid());
+        if (existing.excludedVolumeUiIds.isEmpty() || !m_decomposeExcluded.isEmpty())
+            MeshSmeshWorkflowState::setAutoDecomposeConfigForPlan(
+                getUuid(), {m_decomposeStrategies, m_decomposeExcluded});
+    }
+    refreshDecomposeSummary();
+    updateAlgorithmControls();
     const int elementType = SmeshMeshGenerator::elementTypeForDimension(
         ui->cmbDim->currentData().toInt(), o.value("element_type").toInt(3));
     ui->cmbElemType->setCurrentIndex(qMax(0,ui->cmbElemType->findData(elementType)));

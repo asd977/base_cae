@@ -138,14 +138,27 @@ void ProbeSettingsWidget::hookInteractor()
                 return;
             int x = iren->GetEventPosition()[0];
             int y = iren->GetEventPosition()[1];
-            // 左键按下触发
+            // 仅在左键单击（松开且位移 <= 4px）时触发拾取，避免拖动旋转视角时误触发
             if (eid == vtkCommand::LeftButtonPressEvent)
             {
-                self->handlePick(x, y);
+                self->m_leftDown = true;
+                self->m_pressPos[0] = x;
+                self->m_pressPos[1] = y;
+            }
+            else if (eid == vtkCommand::LeftButtonReleaseEvent && self->m_leftDown)
+            {
+                self->m_leftDown = false;
+                const int dx = x - self->m_pressPos[0];
+                const int dy = y - self->m_pressPos[1];
+                if (dx * dx + dy * dy <= 16)
+                {
+                    self->handlePick(x, y);
+                }
             }
         });
 
     iren->AddObserver(vtkCommand::LeftButtonPressEvent, cb, 1.0f);
+    iren->AddObserver(vtkCommand::LeftButtonReleaseEvent, cb, 1.0f);
     m_clickObserver = cb;
     m_hooked = true;
 }

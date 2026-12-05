@@ -109,6 +109,8 @@ add_test(NAME SceneVisibilityChecks COMMAND UiGeometryPostChecks "${CMAKE_BINARY
 set_tests_properties(SceneVisibilityChecks PROPERTIES TIMEOUT 120 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")
 add_test(NAME MeshDomainRebuildChecks COMMAND UiGeometryPostChecks "${CMAKE_BINARY_DIR}/test-evidence/mesh-domains" --mesh-domains)
 set_tests_properties(MeshDomainRebuildChecks PROPERTIES TIMEOUT 120 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")
+add_test(NAME MeshPreviewInteractionChecks COMMAND UiGeometryPostChecks "${CMAKE_BINARY_DIR}" --mesh-preview)
+set_tests_properties(MeshPreviewInteractionChecks PROPERTIES TIMEOUT 60 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")
 add_test(NAME MaterialTensileStrengthChecks COMMAND UiGeometryPostChecks "${CMAKE_BINARY_DIR}/test-evidence/material-tensile" --material-tensile)
 set_tests_properties(MaterialTensileStrengthChecks PROPERTIES TIMEOUT 60 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")
 add_test(NAME SettingsPageLayoutChecks COMMAND UiGeometryPostChecks "${CMAKE_BINARY_DIR}/test-evidence/settings-layout" --layout-audit)

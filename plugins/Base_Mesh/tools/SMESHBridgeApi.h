@@ -19,6 +19,11 @@ struct CaeSMESHSweepRequest
     const char* vtkPathUtf8;
     std::int32_t layers;
     double sourceSize;
+    // 0 = triangle source + Prism_3D,
+    // 1 = quad/quad-allowed source + Prism_3D,
+    // 2 = structured 3D mapped hexa (Regular_1D + Quadrangle_2D + Hexa_3D / CompositeHexa_3D);
+    // 3 = radial nested-shell prism (NETGEN_2D + NumberOfLayers + RadialPrism_3D);
+    //     sourceShapeIndex and targetShapeIndex may be 0 when quadrangleSource >= 2.
     std::int32_t quadrangleSource;
     double tolerance;
     // Index in TopExp::MapShapes(ExportedModel.brep, ...); zero is invalid.
