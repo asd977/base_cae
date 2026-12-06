@@ -9,18 +9,24 @@
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepGProp.hxx>
+#include <BRepLProp_SLProps.hxx>
 #include <GProp_GProps.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
+#include <TopTools_ListIteratorOfListOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Cylinder.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Torus.hxx>
 
 #include <QMap>
 #include <QSet>
@@ -48,14 +54,22 @@ struct MeshDomainSolidStats
     double extent = 0.0;
     double minDim = 0.0;
     double volume = 0.0;
+    double surfaceArea = 0.0;
+    double characteristicThickness = 0.0;
+    double oppositeWallThickness = 0.0;
     double minCylRadius = 0.0;
+    double minHoleRadius = 0.0;
     double featureEdgeLength = 0.0;
     int faceCount = 0;
     int edgeCount = 0;
     int cylindricalFaceCount = 0;
     int planarFaceCount = 0;
     int freeformFaceCount = 0;
+    int filletFaceCount = 0;
+    int holeCylCount = 0;
+    int innerHoleCount = 0;
     int scaleBucket = 0;
+    bool hasThinWall = false;
 };
 
 struct MeshDomainGroup
@@ -134,17 +148,69 @@ public:
         BRepGProp::VolumeProperties(shape, props);
         stats.volume = std::abs(props.Mass());
 
+        GProp_GProps sprops;
+        BRepGProp::SurfaceProperties(shape, sprops);
+        stats.surfaceArea = std::abs(sprops.Mass());
+        stats.characteristicThickness =
+            (stats.surfaceArea > 1.0e-12 && stats.volume > 0.0)
+                ? (2.0 * stats.volume / stats.surfaceArea) : 0.0;
+        stats.hasThinWall =
+            (stats.characteristicThickness > 0.0 && stats.extent > 0.0 &&
+             stats.extent / stats.characteristicThickness >= 8.0);
+
         TopTools_IndexedMapOfShape faces, edges;
         TopExp::MapShapes(shape, TopAbs_FACE, faces);
         TopExp::MapShapes(shape, TopAbs_EDGE, edges);
         stats.faceCount = faces.Extent();
         stats.edgeCount = edges.Extent();
 
-        for (int f = 1; f <= faces.Extent(); ++f)
+        TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+        TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+
+        const int nf = faces.Extent();
+        std::vector<gp_Dir> faceNormals(std::size_t(nf + 1), gp_Dir(0.0, 0.0, 1.0));
+        std::vector<bool> faceNormalValid(std::size_t(nf + 1), false);
+        std::vector<gp_Pnt> faceCenters(std::size_t(nf + 1));
+        std::vector<GeomAbs_SurfaceType> faceTypes(std::size_t(nf + 1), GeomAbs_OtherSurface);
+        std::vector<double> faceRadii(std::size_t(nf + 1), 0.0);
+        std::vector<Bnd_Box> faceBoxes(std::size_t(nf <= 64 ? nf + 1 : 0));
+
+        for (int f = 1; f <= nf; ++f)
         {
             const TopoDS_Face face = TopoDS::Face(faces(f));
+            int wireCount = 0;
+            for (TopExp_Explorer wEx(face, TopAbs_WIRE); wEx.More(); wEx.Next())
+                ++wireCount;
+            if (wireCount > 1)
+                stats.innerHoleCount += (wireCount - 1);
+
             const BRepAdaptor_Surface surf(face, false);
-            switch (surf.GetType())
+            const GeomAbs_SurfaceType st = surf.GetType();
+            faceTypes[std::size_t(f)] = st;
+            try
+            {
+                const double u0 = surf.FirstUParameter(), u1 = surf.LastUParameter();
+                const double v0 = surf.FirstVParameter(), v1 = surf.LastVParameter();
+                if (std::isfinite(u0) && std::isfinite(u1) && std::isfinite(v0) && std::isfinite(v1))
+                {
+                    const double um = 0.5 * (u0 + u1), vm = 0.5 * (v0 + v1);
+                    BRepLProp_SLProps props(surf, um, vm, 1, 1.0e-7);
+                    if (props.IsNormalDefined())
+                    {
+                        gp_Dir n = props.Normal();
+                        if (face.Orientation() == TopAbs_REVERSED) n.Reverse();
+                        faceNormals[std::size_t(f)] = n;
+                        faceNormalValid[std::size_t(f)] = true;
+                        faceCenters[std::size_t(f)] = props.Value();
+                    }
+                }
+            }
+            catch (...) {}
+
+            if (nf <= 64)
+                BRepBndLib::Add(face, faceBoxes[std::size_t(f)], false);
+
+            switch (st)
             {
             case GeomAbs_Plane:
                 ++stats.planarFaceCount;
@@ -155,14 +221,24 @@ public:
                     const double r = surf.Cylinder().Radius();
                     if (std::isfinite(r) && r > stats.extent * 1.0e-6)
                     {
+                        faceRadii[std::size_t(f)] = r;
                         stats.minCylRadius = (stats.minCylRadius <= 0.0)
                             ? r : std::min(stats.minCylRadius, r);
                     }
                 }
                 break;
+            case GeomAbs_Torus:
+                ++stats.freeformFaceCount;
+                try
+                {
+                    const double rMin = surf.Torus().MinorRadius();
+                    if (std::isfinite(rMin) && rMin > stats.extent * 1.0e-6)
+                        faceRadii[std::size_t(f)] = rMin;
+                }
+                catch (...) {}
+                break;
             case GeomAbs_Cone:
             case GeomAbs_Sphere:
-            case GeomAbs_Torus:
             case GeomAbs_BezierSurface:
             case GeomAbs_BSplineSurface:
             case GeomAbs_SurfaceOfRevolution:
@@ -171,6 +247,122 @@ public:
             case GeomAbs_OtherSurface:
                 ++stats.freeformFaceCount;
                 break;
+            }
+        }
+
+        // Lightweight AAG classification: distinguish G1-smooth fillet/blend strips from functional holes.
+        for (int f = 1; f <= nf; ++f)
+        {
+            const GeomAbs_SurfaceType st = faceTypes[std::size_t(f)];
+            if (st != GeomAbs_Cylinder && st != GeomAbs_Torus)
+                continue;
+            const double r = faceRadii[std::size_t(f)];
+            if (!(r > stats.extent * 1.0e-6))
+                continue;
+
+            int smoothEdgeCount = 0;
+            bool isFullLoop = false;
+            TopTools_IndexedMapOfShape fEdges;
+            TopExp::MapShapes(faces(f), TopAbs_EDGE, fEdges);
+            if (st == GeomAbs_Cylinder && faceNormalValid[std::size_t(f)])
+            {
+                const BRepAdaptor_Surface surf(TopoDS::Face(faces(f)), false);
+                if (std::abs(surf.LastUParameter() - surf.FirstUParameter()) > 6.2)
+                    isFullLoop = true;
+            }
+            if (faceNormalValid[std::size_t(f)])
+            {
+                for (int ei = 1; ei <= fEdges.Extent(); ++ei)
+                {
+                    const int ancIdx = edgeFaces.FindIndex(fEdges(ei));
+                    if (ancIdx <= 0) continue;
+                    const TopTools_ListOfShape& adj = edgeFaces.FindFromIndex(ancIdx);
+                    for (TopTools_ListIteratorOfListOfShape it(adj); it.More(); it.Next())
+                    {
+                        const int nb = faces.FindIndex(it.Value());
+                        if (nb <= 0 || nb == f || !faceNormalValid[std::size_t(nb)]) continue;
+                        if (faceNormals[std::size_t(f)].Dot(faceNormals[std::size_t(nb)]) > 0.985)
+                        {
+                            ++smoothEdgeCount;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!isFullLoop && smoothEdgeCount >= 2 && r < 0.06 * stats.extent)
+            {
+                ++stats.filletFaceCount;
+            }
+            else if (st == GeomAbs_Cylinder)
+            {
+                ++stats.holeCylCount;
+                stats.minHoleRadius = (stats.minHoleRadius <= 0.0)
+                    ? r : std::min(stats.minHoleRadius, r);
+            }
+        }
+
+        // True opposite-wall thickness between non-adjacent opposing planar faces (AAG check avoids 0-distance edge neighbors).
+        if (nf <= 64)
+        {
+            double bestThick = 0.0;
+            for (int i = 1; i <= nf; ++i)
+            {
+                if (faceTypes[std::size_t(i)] != GeomAbs_Plane || !faceNormalValid[std::size_t(i)])
+                    continue;
+                TopTools_IndexedMapOfShape adjSet;
+                TopTools_IndexedMapOfShape iEdges;
+                TopExp::MapShapes(faces(i), TopAbs_EDGE, iEdges);
+                for (int ei = 1; ei <= iEdges.Extent(); ++ei)
+                {
+                    const int ancIdx = edgeFaces.FindIndex(iEdges(ei));
+                    if (ancIdx <= 0) continue;
+                    for (TopTools_ListIteratorOfListOfShape it(edgeFaces.FindFromIndex(ancIdx)); it.More(); it.Next())
+                    {
+                        const int nb = faces.FindIndex(it.Value());
+                        if (nb > 0) adjSet.Add(faces(nb));
+                    }
+                }
+                double xi0 = 0, yi0 = 0, zi0 = 0, xi1 = 0, yi1 = 0, zi1 = 0;
+                if (!faceBoxes[std::size_t(i)].IsVoid())
+                    faceBoxes[std::size_t(i)].Get(xi0, yi0, zi0, xi1, yi1, zi1);
+
+                for (int j = i + 1; j <= nf; ++j)
+                {
+                    if (faceTypes[std::size_t(j)] != GeomAbs_Plane || !faceNormalValid[std::size_t(j)])
+                        continue;
+                    if (adjSet.Contains(faces(j)))
+                        continue;
+                    if (faceNormals[std::size_t(i)].Dot(faceNormals[std::size_t(j)]) > -0.95)
+                        continue;
+                    if (!faceBoxes[std::size_t(i)].IsVoid() && !faceBoxes[std::size_t(j)].IsVoid())
+                    {
+                        double xj0 = 0, yj0 = 0, zj0 = 0, xj1 = 0, yj1 = 0, zj1 = 0;
+                        faceBoxes[std::size_t(j)].Get(xj0, yj0, zj0, xj1, yj1, zj1);
+                        const gp_Dir& n = faceNormals[std::size_t(i)];
+                        const double ax = std::abs(n.X()), ay = std::abs(n.Y()), az = std::abs(n.Z());
+                        bool overlap2d = true;
+                        if (ax >= ay && ax >= az)
+                            overlap2d = (std::min(yi1, yj1) > std::max(yi0, yj0)) && (std::min(zi1, zj1) > std::max(zi0, zj0));
+                        else if (ay >= ax && ay >= az)
+                            overlap2d = (std::min(xi1, xj1) > std::max(xi0, xj0)) && (std::min(zi1, zj1) > std::max(zi0, zj0));
+                        else
+                            overlap2d = (std::min(xi1, xj1) > std::max(xi0, xj0)) && (std::min(yi1, yj1) > std::max(yi0, yj0));
+                        if (!overlap2d)
+                            continue;
+                    }
+                    const gp_Vec diff(faceCenters[std::size_t(i)], faceCenters[std::size_t(j)]);
+                    const double d = std::abs(diff.Dot(gp_Vec(faceNormals[std::size_t(i)])));
+                    if (std::isfinite(d) && d > stats.extent * 1.0e-5)
+                        bestThick = (bestThick <= 0.0) ? d : std::min(bestThick, d);
+                }
+            }
+            if (bestThick > 0.0)
+            {
+                stats.oppositeWallThickness = bestThick;
+                const double effThick = (stats.characteristicThickness > 0.0)
+                    ? std::min(stats.characteristicThickness, bestThick)
+                    : bestThick;
+                stats.hasThinWall = (effThick > 0.0 && stats.extent > 0.0 && stats.extent / effThick >= 8.0);
             }
         }
 
@@ -262,7 +454,7 @@ public:
                                                    const QSet<int>& excludedUiIds = {},
                                                    int targetFineness = 0)
     {
-        const int tf = std::clamp(targetFineness, 0, 2);
+        const int tf = std::clamp(targetFineness, 0, 4);
         MeshDomainClassificationResult result;
         if (solids.IsEmpty())
             return result;
@@ -378,7 +570,11 @@ public:
             int maxCylFaces = 0;
             int maxFreeformFaces = 0;
             int maxTotalFaces = 0;
+            int groupInnerHoles = 0;
+            int groupThinWallCount = 0;
+            int groupFilletFaces = 0;
             double groupMinCylRadius = 0.0;
+            double groupMinHoleRadius = 0.0;
 
             for (const auto& m : c.members)
             {
@@ -388,10 +584,19 @@ public:
                 maxCylFaces = std::max(maxCylFaces, m.cylindricalFaceCount);
                 maxFreeformFaces = std::max(maxFreeformFaces, m.freeformFaceCount);
                 maxTotalFaces = std::max(maxTotalFaces, m.faceCount);
+                groupInnerHoles += m.innerHoleCount;
+                groupFilletFaces += m.filletFaceCount;
+                if (m.hasThinWall)
+                    ++groupThinWallCount;
                 if (m.minCylRadius > 0.0)
                 {
                     groupMinCylRadius = (groupMinCylRadius <= 0.0)
                         ? m.minCylRadius : std::min(groupMinCylRadius, m.minCylRadius);
+                }
+                if (m.minHoleRadius > 0.0)
+                {
+                    groupMinHoleRadius = (groupMinHoleRadius <= 0.0)
+                        ? m.minHoleRadius : std::min(groupMinHoleRadius, m.minHoleRadius);
                 }
             }
             std::sort(group.solidUiIds.begin(), group.solidUiIds.end());
@@ -403,44 +608,34 @@ public:
             group.medianExtent = extents[extents.size() / 2];
             const double medianMinDim = minDims[minDims.size() / 2];
 
+            const double effHoleRadius = (groupMinHoleRadius > 0.0) ? groupMinHoleRadius : groupMinCylRadius;
             const auto safeMinSizeFloor = [&](double maxSize) -> double {
-                if (groupMinCylRadius > 0.0)
+                if (effHoleRadius > 0.0)
                 {
-                    const double radiusFactor = (tf == 0) ? 0.90 : (tf == 1 ? 0.75 : 0.55);
-                    return std::clamp(groupMinCylRadius * radiusFactor, maxSize * 0.02, maxSize * 0.25);
+                    constexpr double kSegsPer2Pi[5] = {6.7, 8.5, 12.0, 16.0, 22.0};
+                    const double hCurv = (2.0 * 3.14159265358979323846 * effHoleRadius) / kSegsPer2Pi[tf];
+                    return std::clamp(hCurv, maxSize * 0.02, maxSize * 0.25);
                 }
-                const double spanDiv = (tf == 0) ? 80.0 : (tf == 1 ? 120.0 : 180.0);
-                return std::clamp(group.medianExtent / spanDiv, maxSize * 0.02, maxSize * 0.20);
+                constexpr double kSpanDivs[5] = {45.0, 75.0, 120.0, 180.0, 260.0};
+                return std::clamp(group.medianExtent / kSpanDivs[tf], maxSize * 0.02, maxSize * 0.20);
             };
 
             switch (group.domainClass)
             {
             case MeshDomainClass::MappedHex:
             {
-                if (tf == 0)
-                {
-                    const double rawMax = std::min(group.medianExtent / 10.0,
-                                                   std::max(medianMinDim * 3.0, group.medianExtent / 20.0));
-                    group.recommendedMaxSize =
-                        std::clamp(rawMax, group.medianExtent / 20.0, group.medianExtent / 4.0);
-                }
-                else if (tf == 2)
-                {
-                    const double rawMax = std::min(group.medianExtent / 16.0,
-                                                   std::max(medianMinDim * 3.0, group.medianExtent / 30.0));
-                    group.recommendedMaxSize =
-                        std::clamp(rawMax, group.medianExtent / 30.0, group.medianExtent / 6.0);
-                }
-                else
-                {
-                    const double rawMax = std::min(group.medianExtent / 12.0,
-                                                   std::max(medianMinDim * 3.0, group.medianExtent / 25.0));
-                    group.recommendedMaxSize =
-                        std::clamp(rawMax, group.medianExtent / 25.0, group.medianExtent / 4.0);
-                }
+                constexpr double kMapDiv[5] = {5.0, 8.0, 12.0, 18.0, 26.0};
+                constexpr double kMapMinDiv[5] = {10.0, 16.0, 24.0, 32.0, 44.0};
+                constexpr double kMapMaxDiv[5] = {3.0, 4.0, 5.0, 6.0, 8.0};
+                const double minDimMult = (tf == 0) ? 4.0 : 3.0;
+                const double rawMax = std::min(
+                    group.medianExtent / kMapDiv[tf],
+                    std::max(medianMinDim * minDimMult, group.medianExtent / kMapMinDiv[tf]));
+                group.recommendedMaxSize = std::clamp(
+                    rawMax, group.medianExtent / kMapMinDiv[tf], group.medianExtent / kMapMaxDiv[tf]);
                 group.recommendedMinMode = 0;
                 group.recommendedMinSize = 0.0;
-                group.recommendedFineness = (tf == 0 || group.solidUiIds.size() >= 30) ? 0 : tf;
+                group.recommendedFineness = (tf == 0 || (tf == 1 && group.solidUiIds.size() >= 30)) ? 0 : tf;
                 group.recommendedSurfaceCurvature = 1;
                 break;
             }
@@ -459,7 +654,7 @@ public:
                 group.recommendedMaxSize = plateMax;
                 group.recommendedMinMode = 1;
                 group.recommendedMinSize = safeMinSizeFloor(plateMax);
-                group.recommendedFineness = (tf <= 1) ? 0 : 1;
+                group.recommendedFineness = (tf <= 1) ? 0 : (tf == 2 ? 1 : tf - 1);
                 const bool safeToDisableCurvature =
                     (groupMinCylRadius <= 0.0) ||
                     (group.recommendedMaxSize <= 0.85 * groupMinCylRadius);
@@ -492,10 +687,11 @@ public:
                 break;
             }
             }
-            group.recommendedAlgorithmMode =
-                (group.domainClass == MeshDomainClass::ComplexCurved && maxFreeformFaces > 0)
-                    ? SmeshMeshOptions::ForceTet
-                    : SmeshMeshOptions::Inherit;
+            // Do not prematurely force ForceTet during Stage 02 feature
+            // classification; let Stage 04 decide sweep/decompose feasibility
+            // on the post-Partition computational topology.
+            (void)maxFreeformFaces;
+            group.recommendedAlgorithmMode = SmeshMeshOptions::Inherit;
 
             qint64 estSum = 0;
             for (const auto& m : c.members)
@@ -535,8 +731,14 @@ public:
                          .arg(group.maxExtent, 0, 'g', 4);
             if (maxCylFaces >= 12)
                 notes << QStringLiteral("最多 %1 柱面 / %2 面").arg(maxCylFaces).arg(maxTotalFaces);
-            if (groupMinCylRadius > 0.0)
-                notes << QStringLiteral("最小孔半径 %1").arg(groupMinCylRadius, 0, 'g', 4);
+            if (effHoleRadius > 0.0)
+                notes << QStringLiteral("最小孔半径 %1").arg(effHoleRadius, 0, 'g', 4);
+            if (groupFilletFaces > 0)
+                notes << QStringLiteral("圆角/倒角 %1 面").arg(groupFilletFaces);
+            if (groupThinWallCount > 0)
+                notes << QStringLiteral("薄壁特征");
+            if (groupInnerHoles > 0)
+                notes << QStringLiteral("含内孔");
             if (group.recommendedSurfaceCurvature == 0)
                 notes << QStringLiteral("孔径与网格尺寸匹配，已关闭曲率细化");
             else if (group.recommendedMinMode == 1)

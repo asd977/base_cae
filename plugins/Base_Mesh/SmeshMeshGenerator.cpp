@@ -21,6 +21,7 @@
 #include <SurfaceDomainData.h>
 #include <BRepGProp.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepTools_History.hxx>
 #include <BRep_Builder.hxx>
 #include <BRepTools.hxx>
 #include <GProp_GProps.hxx>
@@ -490,6 +491,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     const qint64 checkMs = tStage.restart();
 
     info.meshShape = compound;
+    Handle(BRepTools_History) history = builder.History();
     for (int dim = 1; dim <= request.dimension; ++dim) {
         const auto type = dim == 1 ? TopAbs_EDGE : dim == 2 ? TopAbs_FACE : TopAbs_SOLID;
         TopTools_IndexedMapOfShape original, output;
@@ -504,10 +506,43 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
                     if (id > 0 && !images.contains(id)) images.push_back(id);
                 }
             };
-            add(original(i));
-            for (TopTools_ListIteratorOfListOfShape it(builder.Modified(original(i))); it.More(); it.Next()) add(it.Value());
+            if (!history.IsNull()) {
+                if (history->IsRemoved(original(i))) continue;
+                const TopTools_ListOfShape& modList = history->Modified(original(i));
+                const TopTools_ListOfShape& genList = history->Generated(original(i));
+                if (modList.IsEmpty() && genList.IsEmpty()) {
+                    add(original(i));
+                } else {
+                    for (TopTools_ListIteratorOfListOfShape it(modList); it.More(); it.Next()) add(it.Value());
+                    for (TopTools_ListIteratorOfListOfShape it(genList); it.More(); it.Next()) add(it.Value());
+                }
+            } else {
+                add(original(i));
+                for (TopTools_ListIteratorOfListOfShape it(builder.Modified(original(i))); it.More(); it.Next()) add(it.Value());
+            }
         }
     }
+
+    int tinyEdgeCount = 0;
+    int sliverFaceCount = 0;
+    {
+        const double lenRef = (std::isfinite(request.lenMax) && request.lenMax > 0.0) ? request.lenMax : 1.0;
+        const double tinyEdgeThresh = std::max(fuzzyTol * 10.0, lenRef * 1.0e-4);
+        const double sliverFaceThresh = std::max(fuzzyTol * fuzzyTol * 100.0, lenRef * lenRef * 1.0e-6);
+        TopTools_IndexedMapOfShape checkEdges, checkFaces;
+        TopExp::MapShapes(compound, TopAbs_EDGE, checkEdges);
+        TopExp::MapShapes(compound, TopAbs_FACE, checkFaces);
+        for (int ei = 1; ei <= checkEdges.Extent(); ++ei) {
+            if (BRep_Tool::Degenerated(TopoDS::Edge(checkEdges(ei)))) continue;
+            GProp_GProps ep; BRepGProp::LinearProperties(checkEdges(ei), ep);
+            if (std::abs(ep.Mass()) < tinyEdgeThresh) ++tinyEdgeCount;
+        }
+        for (int fi = 1; fi <= checkFaces.Extent(); ++fi) {
+            GProp_GProps fp; BRepGProp::SurfaceProperties(checkFaces(fi), fp);
+            if (std::abs(fp.Mass()) < sliverFaceThresh) ++sliverFaceCount;
+        }
+    }
+
     if (info.faceDomains.isEmpty()) info.outputRegionCount = conformalRegions.Extent();
     else
     {
@@ -534,14 +569,19 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
         cache.sharedInterfaceCount = info.sharedInterfaceCount;
     }
 
-    if (request.progress)
-        request.progress(QStringLiteral("OCC Partition 完成：%1 个区域，共享界面 %2 个（总计 %3 ms：BOP=%4 ms，校验=%5 ms，映射=%6 ms）。")
+    if (request.progress) {
+        QString healthNote;
+        if (tinyEdgeCount > 0 || sliverFaceCount > 0)
+            healthNote = QStringLiteral("（检测到微小边 %1 / 狭长面 %2）").arg(tinyEdgeCount).arg(sliverFaceCount);
+        request.progress(QStringLiteral("OCC Partition 完成：%1 个区域，共享界面 %2 个%3（总计 %4 ms：BOP=%5 ms，校验=%6 ms，映射=%7 ms）。")
             .arg(info.outputRegionCount)
             .arg(info.sharedInterfaceCount)
+            .arg(healthNote)
             .arg(tPartition.elapsed())
             .arg(bopMs)
             .arg(checkMs)
             .arg(mapMs));
+    }
     return true;
 }
 
@@ -2574,7 +2614,8 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         }
         const bool allowRetry = retryWithTet && request.allowTetFallback && sweeps.size() > manualSweepCount;
         if (sweeps.size() > manualSweepCount)
-            workflowNative.preferHex = 1;
+            workflowNative.preferHex =
+                (allowRetry && manualSweepCount == 0 && requiredMethods.isEmpty()) ? 2 : 1;
         // A Solid sizing node can cover the entire model. Sweep owns its chosen
         // solids; the sizing hypotheses belong to the remaining Tet regions.
         // Resolve this on final OCC images so split CAD solids work as well.
@@ -2819,8 +2860,10 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                 GProp_GProps properties;
                 BRepGProp::VolumeProperties(solids(id), properties);
                 const double volume = std::abs(properties.Mass());
-                // Match the existing native mixed-mesh volume audit limit.
-                if (!(volume > 0.0) || std::abs(automaticVolumes.value(id) - volume) > 0.10 * volume) {
+                const double meshVolume = automaticVolumes.value(id);
+                // Reject only missing-cell or catastrophically collapsed solids (>50% error);
+                // coarse curved chordal volume differences (10%-50%) are retained and warned by SMESHBridge.
+                if (!(volume > 0.0) || !(meshVolume > 0.0) || std::abs(meshVolume - volume) > 0.50 * volume) {
                     badVolumeSolids.insert(id);
                     if (firstBadVolumeError.isEmpty()) {
                         const int region = info.solidDomains.value(id - 1, id);

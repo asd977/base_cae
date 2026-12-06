@@ -8,7 +8,10 @@ struct Sizes { double maximum = 0.0; double minimum = 0.0; int fineness = 2; };
 
 inline double maximumFromSpan(double span, int fineness)
 {
-    constexpr double divisions[]{12., 18., 25., 35., 50., 25.};
+    // Aligned with COMSOL / SALOME / PrePoMax sizing tiers:
+    // 0=VeryCoarse (L/6), 1=Coarse (L/9), 2=Moderate (L/15),
+    // 3=Fine (L/24), 4=VeryFine (L/38), 5=UserDefined (L/15)
+    constexpr double divisions[]{6., 9., 15., 24., 38., 15.};
     return span / divisions[std::clamp(fineness, 0, 5)];
 }
 

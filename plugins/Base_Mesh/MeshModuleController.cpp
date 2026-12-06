@@ -9575,7 +9575,7 @@ void MeshModuleController::autoCreateDomainSubmeshes()
     const int initialTargetFineness =
         (snap->entities[3].Extent() >= 20 || snap->entities[2].Extent() >= 1000)
             ? 0
-            : std::clamp(global->saveJson().value(QStringLiteral("smesh_fineness")).toInt(2), 0, 2);
+            : std::clamp(global->saveJson().value(QStringLiteral("smesh_fineness")).toInt(2), 0, 4);
     MeshDomainClassificationResult classified =
         MeshDomainClassifier::classify(*snap, scopeIds, reservedSweeps, initialTargetFineness);
     if (classified.groups.isEmpty()) {
@@ -9599,7 +9599,9 @@ void MeshModuleController::autoCreateDomainSubmeshes()
     auto* finenessCombo = new QComboBox(&dialog);
     finenessCombo->addItem(tr("很粗（推荐大装配）"), 0);
     finenessCombo->addItem(tr("粗"), 1);
-    finenessCombo->addItem(tr("标准"), 2);
+    finenessCombo->addItem(tr("中等（标准）"), 2);
+    finenessCombo->addItem(tr("细"), 3);
+    finenessCombo->addItem(tr("很细"), 4);
     const int comboIdx = finenessCombo->findData(initialTargetFineness);
     if (comboIdx >= 0)
         finenessCombo->setCurrentIndex(comboIdx);

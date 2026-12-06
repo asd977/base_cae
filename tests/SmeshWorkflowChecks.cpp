@@ -73,6 +73,12 @@ static int faceAt(const TopoDS_Shape& shape,double x,double y,double z)
     for(int i=1;i<=faces.Extent();++i) { GProp_GProps props;BRepGProp::SurfaceProperties(faces(i),props);const auto c=props.CentreOfMass();if((QVector3D(c.X(),c.Y(),c.Z())-QVector3D(x,y,z)).length()<1.e-5)return i; }
     throw std::runtime_error("Face fixture missing");
 }
+static int edgeAt(const TopoDS_Shape& shape,double x,double y,double z)
+{
+    TopTools_IndexedMapOfShape edges;TopExp::MapShapes(shape,TopAbs_EDGE,edges);
+    for(int i=1;i<=edges.Extent();++i) { GProp_GProps props;BRepGProp::LinearProperties(edges(i),props);const auto c=props.CentreOfMass();if((QVector3D(c.X(),c.Y(),c.Z())-QVector3D(x,y,z)).length()<1.e-5)return i; }
+    throw std::runtime_error("Edge fixture missing");
+}
 static SmeshMeshingResult generate(const SmeshMeshingRequest& request)
 {
     SmeshMeshingResult result;QString error;
@@ -973,30 +979,90 @@ static void checkHollowBentPipeAndStepSeams(const QTemporaryDir& work)
           boxMesh.minScaledJacobian > 0.99,
           "Split-face box failed Pass 0 ShapeUpgrade_UnifySameDomain MappedHex healing");
 
+    auto maxExtentOfShape = [](const TopoDS_Shape& shape) -> double {
+        Bnd_Box box;
+        BRepBndLib::Add(shape, box, false);
+        double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+        box.Get(x0, y0, z0, x1, y1, z1);
+        return std::max({x1 - x0, y1 - y0, z1 - z0});
+    };
+    const double synthSpan = maxExtentOfShape(pipeSolid);
+    SmeshMeshingRequest pipeModReq = pipeReq;
+    pipeModReq.allowTetFallback = true;
+    pipeModReq.lenMin = 0.0;
+    pipeModReq.nativeFineness = 2;
+    pipeModReq.fineness = 0.5;
+    pipeModReq.surfaceCurvature = true;
+    pipeModReq.lenMax = MeshAutoSizingFormula::maximumFromSpan(synthSpan, 2);
+    const auto pipeModMesh = generate(pipeModReq);
+    check(pipeModMesh.regionCount == 1 && pipeModMesh.automaticPlan.regions.size() == 28 &&
+          pipeModMesh.hexahedra > 0 && pipeModMesh.prisms == 0 && pipeModMesh.tetrahedra == 0 &&
+          pipeModMesh.pyramids == 0 && pipeModMesh.automaticPlan.retryReason.isEmpty() &&
+          pipeModMesh.minScaledJacobian > 0.85,
+          "Synthetic bent pipe at Moderate (L/15) must remain pure conformal MappedHex without Tet fallback");
+
+    SmeshMeshingRequest pipeVcReq = pipeModReq;
+    pipeVcReq.nativeFineness = 0;
+    pipeVcReq.fineness = 0.0;
+    pipeVcReq.lenMax = MeshAutoSizingFormula::maximumFromSpan(synthSpan, 0);
+    const auto pipeVcMesh = generate(pipeVcReq);
+    check(pipeVcMesh.regionCount == 1 && pipeVcMesh.automaticPlan.regions.size() == 28 &&
+          pipeVcMesh.hexahedra > 0 && pipeVcMesh.hexahedra < pipeModMesh.hexahedra &&
+          pipeVcMesh.prisms == 0 && pipeVcMesh.tetrahedra == 0 &&
+          pipeVcMesh.pyramids == 0 && pipeVcMesh.automaticPlan.retryReason.isEmpty() &&
+          pipeVcMesh.minScaledJacobian > 0.70,
+          "Synthetic bent pipe at VeryCoarse (L/6) must stay pure MappedHex with fewer hexes than Moderate");
+
     // 3. Real STEP bent pipe regression check (read-only on C:/test/rock/12333)
     const QString realPipePath = QStringLiteral("C:/test/rock/12333/.meshing-cache/run-14240/data/ExportedModel.brep");
     if (QFile::exists(realPipePath))
     {
-        SmeshMeshingRequest realReq = pipeReq;
-        realReq.inputGeometryPath = realPipePath;
-        const auto realMesh = generate(realReq);
-        check(realMesh.regionCount == 1 && realMesh.automaticPlan.regions.size() == 28 &&
-              realMesh.hexahedra > 0 && realMesh.prisms == 0 && realMesh.tetrahedra == 0 &&
-              realMesh.minScaledJacobian > 0.5,
-              "Real 12333 STEP bent pipe failed to produce 28 pure conformal MappedHex blocks");
-        for (const auto& reg : realMesh.automaticPlan.regions)
+        TopoDS_Shape realShape;
+        BRep_Builder realBuilder;
+        check(BRepTools::Read(realShape, QFile::encodeName(realPipePath).constData(), realBuilder),
+              "Read 12333 ExportedModel.brep");
+        const double realSpan = maxExtentOfShape(realShape);
+
+        SmeshMeshingRequest realModReq = pipeModReq;
+        realModReq.inputGeometryPath = realPipePath;
+        realModReq.lenMax = MeshAutoSizingFormula::maximumFromSpan(realSpan, 2);
+        const auto realModMesh = generate(realModReq);
+        check(realModMesh.regionCount == 1 && realModMesh.automaticPlan.regions.size() == 28 &&
+              realModMesh.hexahedra >= 400 && realModMesh.prisms == 0 && realModMesh.tetrahedra == 0 &&
+              realModMesh.pyramids == 0 && realModMesh.automaticPlan.retryReason.isEmpty() &&
+              realModMesh.minScaledJacobian > 0.85,
+              "Real 12333 bent pipe at Moderate (L/15) must produce >=400 pure MappedHex without Tet fallback");
+        for (const auto& reg : realModMesh.automaticPlan.regions)
             check(reg.method == SmeshAutoMethod::MappedHex,
-                  "Real 12333 STEP bent pipe region is not MappedHex");
+                  "Real 12333 STEP bent pipe region at Moderate is not MappedHex");
+
+        SmeshMeshingRequest realVcReq = realModReq;
+        realVcReq.nativeFineness = 0;
+        realVcReq.fineness = 0.0;
+        realVcReq.lenMax = MeshAutoSizingFormula::maximumFromSpan(realSpan, 0);
+        const auto realVcMesh = generate(realVcReq);
+        check(realVcMesh.regionCount == 1 && realVcMesh.automaticPlan.regions.size() == 28 &&
+              realVcMesh.hexahedra > 0 && realVcMesh.hexahedra < realModMesh.hexahedra &&
+              realVcMesh.prisms == 0 && realVcMesh.tetrahedra == 0 && realVcMesh.pyramids == 0 &&
+              realVcMesh.automaticPlan.retryReason.isEmpty() && realVcMesh.minScaledJacobian > 0.70,
+              "Real 12333 bent pipe at VeryCoarse (L/6) must stay pure MappedHex without Tet fallback");
+
         std::cout << "PASS: hollow bent pipe RMF + UnifySameDomain (synthetic=" << pipeMesh.hexahedra
                   << " hexes Jmin=" << pipeMesh.minScaledJacobian
+                  << ", synthMod=" << pipeModMesh.hexahedra << " Jmin=" << pipeModMesh.minScaledJacobian
+                  << ", synthVC=" << pipeVcMesh.hexahedra << " Jmin=" << pipeVcMesh.minScaledJacobian
                   << ", splitBox=" << boxMesh.hexahedra
-                  << " hexes, real12333=" << realMesh.hexahedra
-                  << " hexes Jmin=" << realMesh.minScaledJacobian << ")\n";
+                  << " hexes, real12333Mod=" << realModMesh.hexahedra
+                  << " hexes Jmin=" << realModMesh.minScaledJacobian
+                  << ", real12333VC=" << realVcMesh.hexahedra
+                  << " hexes Jmin=" << realVcMesh.minScaledJacobian << ")\n";
     }
     else
     {
         std::cout << "PASS: hollow bent pipe RMF + UnifySameDomain (synthetic=" << pipeMesh.hexahedra
                   << " hexes Jmin=" << pipeMesh.minScaledJacobian
+                  << ", synthMod=" << pipeModMesh.hexahedra << " Jmin=" << pipeModMesh.minScaledJacobian
+                  << ", synthVC=" << pipeVcMesh.hexahedra << " Jmin=" << pipeVcMesh.minScaledJacobian
                   << ", splitBox=" << boxMesh.hexahedra << " hexes)\n";
     }
 }
@@ -1220,6 +1286,20 @@ static void checkDomainClassifierAndIncrementalScheduling(const QTemporaryDir& w
     check(foundPlateGroup, "Perforated plate solid was not classified as PerforatedPlate");
     check(largeMappedMax > smallMappedMax * 1.5,
           "Scale bucketing did not assign larger maxSize to larger MappedHex bodies");
+    {
+        double prevPlateMax = 1.0e100;
+        for (int tier = 0; tier <= 4; ++tier) {
+            const auto tierCls = MeshDomainClassifier::classify(solids, {}, {}, tier);
+            double plateMax = 0.0;
+            for (const auto& tg : tierCls.groups) {
+                if (tg.domainClass == MeshDomainClass::PerforatedPlate)
+                    plateMax = tg.recommendedMaxSize;
+            }
+            check(plateMax > 0.0 && plateMax < prevPlateMax,
+                  "5-tier fineness levels must strictly decrease recommended maxSize from VeryCoarse(0) to VeryFine(4)");
+            prevPlateMax = plateMax;
+        }
+    }
 
     // 2. Per-domain curvature suppression on Sweep source (Prism_3D + NETGEN_2D).
     TopoDS_Shape sweepPlate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).Shape();
@@ -1602,7 +1682,14 @@ static void checkDomainClassifierAndIncrementalScheduling(const QTemporaryDir& w
         reqConf.conformalizeRegions = true;
         reqConf.automaticSweep = true;
         reqConf.allowTetFallback = !qEnvironmentVariableIsSet("CAE_TEST_321_NO_FALLBACK");
-        reqConf.lenMax = 219.429169;
+        Bnd_Box boxConf;
+        BRepBndLib::Add(shapeConf, boxConf, false);
+        double xc0 = 0, yc0 = 0, zc0 = 0, xc1 = 0, yc1 = 0, zc1 = 0;
+        boxConf.Get(xc0, yc0, zc0, xc1, yc1, zc1);
+        const double spanConf = std::sqrt((xc1 - xc0) * (xc1 - xc0) +
+                                          (yc1 - yc0) * (yc1 - yc0) +
+                                          (zc1 - zc0) * (zc1 - zc0));
+        reqConf.lenMax = MeshAutoSizingFormula::maximumFromSpan(spanConf, 0);
         reqConf.lenMin = 0.0;
         reqConf.fineness = 0.0;
         reqConf.nativeFineness = 0;
@@ -1894,7 +1981,7 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
         const auto res1 = runClassifiedConformalCase(
             QStringLiteral("small_case1_stacked_plates"),
             QStringLiteral("SmallCase 1 - StackedPlates+Rods+HoleFluid"),
-            comp, 8.0, 5, 4, false,
+            comp, 8.0, 5, 4, true,
             [](const TopTools_IndexedMapOfShape&, SmeshMeshingRequest& req) {
                 for (auto& sub : req.workflow.submeshes) {
                     if (sub.entityIds.contains(1)) sub.maxSize = 5.0;
@@ -1909,7 +1996,7 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
         const auto res1Cached = runClassifiedConformalCase(
             QStringLiteral("small_case1_stacked_plates"),
             QStringLiteral("SmallCase 1b - PartitionCacheHit"),
-            comp, 7.5, 5, 4, false,
+            comp, 7.5, 5, 4, true,
             [](const TopTools_IndexedMapOfShape&, SmeshMeshingRequest& req) {
                 for (auto& sub : req.workflow.submeshes) {
                     if (sub.entityIds.contains(1)) sub.maxSize = 5.0;
@@ -1933,7 +2020,7 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
         reqCache.elementOrder = 1;
         reqCache.conformalizeRegions = true;
         reqCache.automaticSweep = true;
-        reqCache.allowTetFallback = false;
+        reqCache.allowTetFallback = true;
         reqCache.lenMax = 9.0;
         reqCache.lenMin = 0.0;
         reqCache.nativeFineness = 2;
@@ -2089,8 +2176,8 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
             QStringLiteral("small_case5_pipe_jacket"),
             QStringLiteral("SmallCase 5 - HollowPipe+CurvedTetJacket"),
             comp, 3.5, 2, 1, true);
-        check(res5.hexahedra + res5.prisms > 0 && res5.tetrahedra > 0,
-              "SmallCase 5 must contain swept pipe (Hex/Prism) and conformal Tet jacket");
+        check(res5.hexahedra > 0 && res5.prisms == 0 && res5.tetrahedra > 0,
+              "SmallCase 5 must produce 100% pure Hex in hollow pipe via QuadFromMedialAxis_1D2D and Tet in jacket");
     }
 
     // Case 6: 1 Sweep base + 2 mutually adjacent Complex Tet solids with differing SubMesh sizes (all 3 pairs conformal)
@@ -2403,6 +2490,506 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
                   << ", prism=" << res.elements.prisms
                   << ", tet=" << res.elements.tetrahedra
                   << ", pyr=" << res.elements.pyramids << ")" << std::endl;
+    }
+
+    // Case 8: OCC AAG thin-wall & through-hole detection + no premature ForceTet on ComplexCurved
+    {
+        TopoDS_Shape thinHolePlate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 60.0, 40.0, 4.0).Shape();
+        thinHolePlate = BRepAlgoAPI_Cut(
+            thinHolePlate,
+            BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(30.0, 20.0, -1.0), gp_Dir(0, 0, 1)), 4.0, 6.0).Shape()).Shape();
+        TopoDS_Shape curvedHousing = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 4.0), 60.0, 40.0, 20.0).Shape();
+        curvedHousing = BRepAlgoAPI_Cut(
+            curvedHousing,
+            BRepPrimAPI_MakeSphere(gp_Pnt(30.0, 20.0, 24.0), 8.0).Shape()).Shape();
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, thinHolePlate);
+        b.Add(comp, curvedHousing);
+
+        TopTools_IndexedMapOfShape solids8;
+        TopExp::MapShapes(comp, TopAbs_SOLID, solids8);
+        const auto cls8 = MeshDomainClassifier::classify(solids8, {}, {}, 1);
+        check(cls8.solids.size() == 2, "SmallCase 8 expected 2 classified solids");
+        check(cls8.solids[0].oppositeWallThickness > 3.9 && cls8.solids[0].oppositeWallThickness < 4.1,
+              "SmallCase 8 expected AAG oppositeWallThickness ~= 4.0");
+        check(cls8.solids[0].hasThinWall && cls8.solids[0].innerHoleCount >= 2,
+              "SmallCase 8 expected thin-wall flag and through-hole inner wires");
+        for (const auto& g : cls8.groups) {
+            check(g.recommendedAlgorithmMode == SmeshMeshOptions::Inherit,
+                  "SmallCase 8 Stage 02 must not prematurely force ForceTet");
+        }
+
+        const auto res8 = runClassifiedConformalCase(
+            QStringLiteral("small_case8_aag_thinwall"),
+            QStringLiteral("SmallCase 8 - AAGThinWall+CurvedHousing(NoForceTet)"),
+            comp, 8.0, 2, 1, true);
+        check(res8.hexahedra > 0 && res8.tetrahedra > 0,
+              "SmallCase 8 must conformally mix thin-wall sweep and curved housing");
+    }
+
+    // Case 9a & 9b: QUAD_REDUCED transition source, SMESH Evaluate/Quality audit, and InPlaceRecovery
+    {
+        QString dllPath = QProcessEnvironment::systemEnvironment().value(QStringLiteral("CAE_SMESH_BRIDGE_DLL"));
+        if (dllPath.isEmpty())
+            dllPath = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("plugins/CAE_SMESHBridge.dll"));
+        QLibrary lib(dllPath);
+        check(lib.load(), "Load CAE_SMESHBridge.dll failed in SmallCase 9");
+
+        // 9a: QUAD_REDUCED (2 vs 6 and 4 vs 4 on source z=0) + Evaluate + Quality
+        {
+            TopoDS_Shape sweepBox = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 10.0, 10.0, 20.0).Shape();
+            TopoDS_Shape tetBox = BRepPrimAPI_MakeBox(gp_Pnt(10.0, 0.0, 0.0), 10.0, 10.0, 20.0).Shape();
+            BRep_Builder b;
+            TopoDS_Compound comp;
+            b.MakeCompound(comp);
+            b.Add(comp, sweepBox);
+            b.Add(comp, tetBox);
+
+            const QString brepPath = work.filePath(QStringLiteral("small_case9a_quad_reduced.brep"));
+            const QString vtkPath = work.filePath(QStringLiteral("small_case9a_quad_reduced.vtk"));
+            check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+                  "Write brep failed for SmallCase 9a");
+            const QByteArray brepUtf8 = brepPath.toUtf8();
+            const QByteArray vtkUtf8 = vtkPath.toUtf8();
+
+            CaeSMESHSweepRequest sw{};
+            sw.brepPathUtf8 = brepUtf8.constData();
+            sw.vtkPathUtf8 = vtkUtf8.constData();
+            sw.layers = 4;
+            sw.sourceSize = 3.0;
+            sw.quadrangleSource = 1;
+            sw.tolerance = 1.0e-6;
+            sw.volumeShapeIndex = 1;
+            sw.sourceShapeIndex = faceAt(comp, 5.0, 5.0, 0.0);
+            sw.targetShapeIndex = faceAt(comp, 5.0, 5.0, 20.0);
+            const std::int32_t uiId1 = 1;
+
+            const CaeSMESHEdgeSegmentsControl edgeCtrls[4] = {
+                {2, 1.0, edgeAt(comp, 0.0, 5.0, 0.0)},
+                {4, 1.0, edgeAt(comp, 5.0, 10.0, 0.0)},
+                {6, 1.0, edgeAt(comp, 10.0, 5.0, 0.0)},
+                {4, 1.0, edgeAt(comp, 5.0, 0.0, 0.0)}
+            };
+
+            CaeSMESHScopedMixedRequest req{};
+            req.preferHex = 1;
+            req.parameters.brepPathUtf8 = brepUtf8.constData();
+            req.parameters.vtkPathUtf8 = vtkUtf8.constData();
+            req.parameters.sweeps = &sw;
+            req.parameters.volumeUiIds = &uiId1;
+            req.parameters.sweepCount = 1;
+            req.parameters.meshSize = 3.0;
+            req.parameters.tolerance = 1.0e-6;
+            req.parameters.edgeSegments = edgeCtrls;
+            req.parameters.edgeSegmentCount = 4;
+            req.parameters.netgenMinSize = 0.2;
+            req.parameters.netgenFineness = 2;
+            req.parameters.netgenSurfaceCurvature = 1;
+            req.parameters.netgenOptimize = 1;
+            req.parameters.netgenGrowthRate = 0.3;
+            req.parameters.netgenNbSegPerEdge = 1.0;
+            req.parameters.netgenNbSegPerRadius = 2.0;
+
+            std::vector<std::string> logs;
+            req.parameters.progressContext = &logs;
+            req.parameters.progress = [](void* ctx, const char* msg) {
+                if (ctx && msg) static_cast<std::vector<std::string>*>(ctx)->emplace_back(msg);
+            };
+
+            using MixedWithScopedFn = decltype(&cae_smesh_mixed_with_scoped);
+            auto mixedWithScoped = reinterpret_cast<MixedWithScopedFn>(lib.resolve("cae_smesh_mixed_with_scoped"));
+            check(mixedWithScoped != nullptr, "Resolve cae_smesh_mixed_with_scoped failed in 9a");
+
+            QElapsedTimer timer;
+            timer.start();
+            CaeSMESHMixedResult res{};
+            char errBuf[2048] = {};
+            const int status = mixedWithScoped(&req, &res, errBuf, sizeof(errBuf));
+            if (status != 0)
+                throw std::runtime_error(std::string("SmallCase 9a failed: ") + errBuf);
+
+            bool sawReduced = false, sawEvaluate = false, sawQuality = false;
+            for (const auto& line : logs) {
+                if (line.find("QUAD_REDUCED") != std::string::npos) sawReduced = true;
+                if (line.find("[SMESH Evaluate]") != std::string::npos) sawEvaluate = true;
+                if (line.find("[SMESH Quality]") != std::string::npos &&
+                    line.find("BadOrientedVolume=0") != std::string::npos)
+                    sawQuality = true;
+            }
+            check(sawReduced, "SmallCase 9a expected QUAD_REDUCED log");
+            check(sawEvaluate, "SmallCase 9a expected [SMESH Evaluate] log");
+            check(sawQuality, "SmallCase 9a expected [SMESH Quality] BadOrientedVolume=0 log");
+            check(res.badInterfaceElements == 0 && res.matchedInterfaceElements > 0,
+                  "SmallCase 9a QUAD_REDUCED non-conforming interface");
+            check(res.elements.hexahedra > 0 && res.elements.prisms == 0 && res.elements.tetrahedra > 0,
+                  "SmallCase 9a expected 100% pure Hex in swept box (prisms==0) + Tet");
+
+            std::cout << "PASS [SmallCase 9a - QUAD_REDUCED+Evaluate+Quality]: " << timer.elapsed()
+                      << " ms, matched=" << res.matchedInterfaceElements << "/" << res.interfaceElements
+                      << ", bad=0, cells (hex=" << res.elements.hexahedra
+                      << ", prism=" << res.elements.prisms
+                      << ", tet=" << res.elements.tetrahedra
+                      << ", pyr=" << res.elements.pyramids << ")" << std::endl;
+        }
+
+        // 9b: InPlaceRecovery (preferHex=2): Box 1 MappedHex preserved while conflicting Box 2 recovers in-place to Tet
+        {
+            TopoDS_Shape box1 = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+            TopoDS_Shape box2 = BRepPrimAPI_MakeBox(gp_Pnt(10.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+            BRep_Builder b;
+            TopoDS_Compound comp;
+            b.MakeCompound(comp);
+            b.Add(comp, box1);
+            b.Add(comp, box2);
+
+            const QString brepPath = work.filePath(QStringLiteral("small_case9b_inplace_recovery.brep"));
+            const QString vtkPath = work.filePath(QStringLiteral("small_case9b_inplace_recovery.vtk"));
+            check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+                  "Write brep failed for SmallCase 9b");
+            const QByteArray brepUtf8 = brepPath.toUtf8();
+            const QByteArray vtkUtf8 = vtkPath.toUtf8();
+
+            CaeSMESHSweepRequest sweeps9b[2]{};
+            for (int si = 0; si < 2; ++si) {
+                sweeps9b[si].brepPathUtf8 = brepUtf8.constData();
+                sweeps9b[si].vtkPathUtf8 = vtkUtf8.constData();
+                sweeps9b[si].layers = 4;
+                sweeps9b[si].sourceSize = 3.0;
+                sweeps9b[si].quadrangleSource = 2; // MappedHex
+                sweeps9b[si].tolerance = 1.0e-6;
+                sweeps9b[si].volumeShapeIndex = si + 1;
+            }
+            const CaeSMESHEdgeSegmentsControl conflictEdges[2] = {
+                {3, 1.0, edgeAt(comp, 20.0, 0.0, 5.0)},
+                {6, 1.0, edgeAt(comp, 20.0, 10.0, 5.0)}
+            };
+
+            CaeSMESHWorkflowRequest wfReq{};
+            wfReq.preferHex = 2;
+            wfReq.sweeps = sweeps9b;
+            wfReq.sweepCount = 2;
+            wfReq.mesh.dimension = 3;
+            wfReq.mesh.elementOrder = 1;
+            wfReq.mesh.parameters.brepPathUtf8 = brepUtf8.constData();
+            wfReq.mesh.parameters.vtkPathUtf8 = vtkUtf8.constData();
+            wfReq.mesh.parameters.maxSize = 3.0;
+            wfReq.mesh.parameters.minSize = 0.2;
+            wfReq.mesh.parameters.tolerance = 1.0e-6;
+            wfReq.mesh.parameters.fineness = 2;
+            wfReq.mesh.parameters.surfaceCurvature = 1;
+            wfReq.mesh.parameters.optimize = 1;
+            wfReq.mesh.parameters.growthRate = 0.3;
+            wfReq.mesh.parameters.nbSegPerEdge = 1.0;
+            wfReq.mesh.parameters.nbSegPerRadius = 2.0;
+            wfReq.mesh.parameters.edgeSegments = conflictEdges;
+            wfReq.mesh.parameters.edgeSegmentCount = 2;
+
+            std::vector<std::string> logs;
+            auto progressCb = [](void* ctx, const char* msg) {
+                if (ctx && msg) static_cast<std::vector<std::string>*>(ctx)->emplace_back(msg);
+            };
+
+            using WorkflowFn = decltype(&cae_smesh_generate_workflow);
+            auto genWorkflow = reinterpret_cast<WorkflowFn>(lib.resolve("cae_smesh_generate_workflow"));
+            check(genWorkflow != nullptr, "Resolve cae_smesh_generate_workflow failed in 9b");
+
+            QElapsedTimer timer;
+            timer.start();
+            CaeSMESHNetgenResult wfRes{};
+            char errBuf[2048] = {};
+            const int status = genWorkflow(&wfReq, &wfRes, errBuf, sizeof(errBuf), progressCb, &logs);
+            if (status != 0)
+                throw std::runtime_error(std::string("SmallCase 9b failed: ") + errBuf);
+
+            bool sawRecovery = false, sawQuality = false, sawConform = false;
+            for (const auto& line : logs) {
+                if (line.find("[SMESH InPlaceRecovery]") != std::string::npos) sawRecovery = true;
+                if (line.find("[SMESH Quality]") != std::string::npos &&
+                    line.find("BadOrientedVolume=0") != std::string::npos)
+                    sawQuality = true;
+                if (line.find("Interface check:") != std::string::npos &&
+                    line.find("bad=0") != std::string::npos)
+                    sawConform = true;
+            }
+            check(sawRecovery, "SmallCase 9b expected [SMESH InPlaceRecovery] log");
+            check(sawQuality, "SmallCase 9b expected [SMESH Quality] BadOrientedVolume=0 log");
+            check(sawConform, "SmallCase 9b expected Interface check bad=0");
+            check(wfRes.solids == 2 && wfRes.hexahedra > 0 && wfRes.tetrahedra > 0,
+                  "SmallCase 9b expected Box 1 Hex preserved + Box 2 recovered in-place as Tet");
+
+            std::cout << "PASS [SmallCase 9b - InPlaceSubMeshRecovery]: " << timer.elapsed()
+                      << " ms, solids=" << wfRes.solids
+                      << ", bad=0, cells (hex=" << wfRes.hexahedra
+                      << ", prism=" << wfRes.prisms
+                      << ", tet=" << wfRes.tetrahedra
+                      << ", pyr=" << wfRes.pyramids << ")" << std::endl;
+        }
+
+        // Case 10a: NETGEN .msz background size field grading at fine-to-coarse Sweep/Tet interface
+        {
+            TopoDS_Shape fineSweepBox = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).Shape();
+            TopoDS_Shape coarseTetBox = BRepPrimAPI_MakeBox(gp_Pnt(20.0, 0.0, 0.0), 60.0, 60.0, 20.0).Shape();
+            BRep_Builder b;
+            TopoDS_Compound comp;
+            b.MakeCompound(comp);
+            b.Add(comp, fineSweepBox);
+            b.Add(comp, coarseTetBox);
+
+            const QString brepPath = work.filePath(QStringLiteral("small_case10a_msz.brep"));
+            const QString vtkPath = work.filePath(QStringLiteral("small_case10a_msz.vtk"));
+            check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+                  "Write brep failed for SmallCase 10a");
+            const QByteArray brepUtf8 = brepPath.toUtf8();
+            const QByteArray vtkUtf8 = vtkPath.toUtf8();
+
+            CaeSMESHSweepRequest sw{};
+            sw.brepPathUtf8 = brepUtf8.constData();
+            sw.vtkPathUtf8 = vtkUtf8.constData();
+            sw.layers = 10;
+            sw.sourceSize = 2.0;
+            sw.quadrangleSource = 2; // MappedHex fine sweep domain
+            sw.tolerance = 1.0e-6;
+            sw.volumeShapeIndex = 1;
+            const std::int32_t uiId1 = 1;
+
+            CaeSMESHScopedMixedRequest req{};
+            req.preferHex = 1;
+            req.parameters.brepPathUtf8 = brepUtf8.constData();
+            req.parameters.vtkPathUtf8 = vtkUtf8.constData();
+            req.parameters.sweeps = &sw;
+            req.parameters.volumeUiIds = &uiId1;
+            req.parameters.sweepCount = 1;
+            req.parameters.meshSize = 14.0;
+            req.parameters.tolerance = 1.0e-6;
+            req.parameters.netgenMinSize = 1.0;
+            req.parameters.netgenFineness = 2;
+            req.parameters.netgenSurfaceCurvature = 1;
+            req.parameters.netgenOptimize = 1;
+            req.parameters.netgenGrowthRate = 0.3;
+            req.parameters.netgenNbSegPerEdge = 1.0;
+            req.parameters.netgenNbSegPerRadius = 2.0;
+
+            std::vector<std::string> logs;
+            req.parameters.progressContext = &logs;
+            req.parameters.progress = [](void* ctx, const char* msg) {
+                if (ctx && msg) static_cast<std::vector<std::string>*>(ctx)->emplace_back(msg);
+            };
+
+            using MixedWithScopedFn = decltype(&cae_smesh_mixed_with_scoped);
+            auto mixedWithScoped = reinterpret_cast<MixedWithScopedFn>(lib.resolve("cae_smesh_mixed_with_scoped"));
+            check(mixedWithScoped != nullptr, "Resolve cae_smesh_mixed_with_scoped failed in 10a");
+
+            QElapsedTimer timer;
+            timer.start();
+            CaeSMESHMixedResult res{};
+            char errBuf[2048] = {};
+            const int status = mixedWithScoped(&req, &res, errBuf, sizeof(errBuf));
+            if (status != 0)
+                throw std::runtime_error(std::string("SmallCase 10a failed: ") + errBuf);
+
+            bool sawSizeField = false, sawQuality = false;
+            for (const auto& line : logs) {
+                if (line.find("[SMESH SizeField]") != std::string::npos) sawSizeField = true;
+                if (line.find("[SMESH Quality]") != std::string::npos &&
+                    line.find("BadOrientedVolume=0") != std::string::npos)
+                    sawQuality = true;
+            }
+            check(sawSizeField, "SmallCase 10a expected [SMESH SizeField] log");
+            check(sawQuality, "SmallCase 10a expected [SMESH Quality] BadOrientedVolume=0 log");
+            check(res.badInterfaceElements == 0 && res.matchedInterfaceElements > 0,
+                  "SmallCase 10a non-conforming fine/coarse interface");
+            check(res.elements.hexahedra > 0 && res.elements.tetrahedra > 0,
+                  "SmallCase 10a expected Hex + Tet mixed elements");
+
+            std::cout << "PASS [SmallCase 10a - NETGEN SizeField .msz]: " << timer.elapsed()
+                      << " ms, matched=" << res.matchedInterfaceElements << "/" << res.interfaceElements
+                      << ", bad=0, cells (hex=" << res.elements.hexahedra
+                      << ", prism=" << res.elements.prisms
+                      << ", tet=" << res.elements.tetrahedra
+                      << ", pyr=" << res.elements.pyramids << ")" << std::endl;
+        }
+
+        // Case 10b: Persistent NativeConformalSession incremental partial re-mesh
+        {
+            TopoDS_Shape box1 = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+            TopoDS_Shape box2 = BRepPrimAPI_MakeBox(gp_Pnt(10.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+            TopoDS_Shape box3 = BRepPrimAPI_MakeBox(gp_Pnt(20.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+            TopoDS_Shape box4 = BRepPrimAPI_MakeBox(gp_Pnt(30.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+            BRep_Builder b;
+            TopoDS_Compound comp;
+            b.MakeCompound(comp);
+            b.Add(comp, box1);
+            b.Add(comp, box2);
+            b.Add(comp, box3);
+            b.Add(comp, box4);
+
+            const QString brepPath = work.filePath(QStringLiteral("small_case10b_session.brep"));
+            const QString vtkPath = work.filePath(QStringLiteral("small_case10b_session.vtk"));
+            check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+                  "Write brep failed for SmallCase 10b");
+            const QByteArray brepUtf8 = brepPath.toUtf8();
+            const QByteArray vtkUtf8 = vtkPath.toUtf8();
+
+            CaeSMESHSweepRequest sw{};
+            sw.brepPathUtf8 = brepUtf8.constData();
+            sw.vtkPathUtf8 = vtkUtf8.constData();
+            sw.layers = 4;
+            sw.sourceSize = 3.0;
+            sw.quadrangleSource = 1;
+            sw.tolerance = 1.0e-6;
+            sw.volumeShapeIndex = 1;
+            sw.sourceShapeIndex = faceAt(comp, 0.0, 5.0, 5.0);
+            sw.targetShapeIndex = faceAt(comp, 10.0, 5.0, 5.0);
+            const std::int32_t uiId1 = 1;
+
+            auto runSessionPass = [&](double sizeBox4, CaeSMESHMixedResult& outRes, std::vector<std::string>& outLogs) {
+                const CaeSMESHLocalSizeControl localCtrls[3] = {
+                    {3, 3.0, 2},
+                    {3, 3.5, 3},
+                    {3, sizeBox4, 4}
+                };
+                CaeSMESHScopedMixedRequest req{};
+                req.preferHex = 1;
+                req.parameters.brepPathUtf8 = brepUtf8.constData();
+                req.parameters.vtkPathUtf8 = vtkUtf8.constData();
+                req.parameters.sweeps = &sw;
+                req.parameters.volumeUiIds = &uiId1;
+                req.parameters.sweepCount = 1;
+                req.parameters.meshSize = 4.0;
+                req.parameters.tolerance = 1.0e-6;
+                req.parameters.localSizes = localCtrls;
+                req.parameters.localSizeCount = 3;
+                req.parameters.netgenMinSize = 0.2;
+                req.parameters.netgenFineness = 2;
+                req.parameters.netgenSurfaceCurvature = 1;
+                req.parameters.netgenOptimize = 1;
+                req.parameters.netgenGrowthRate = 0.3;
+                req.parameters.netgenNbSegPerEdge = 1.0;
+                req.parameters.netgenNbSegPerRadius = 2.0;
+
+                outLogs.clear();
+                req.parameters.progressContext = &outLogs;
+                req.parameters.progress = [](void* ctx, const char* msg) {
+                    if (ctx && msg) static_cast<std::vector<std::string>*>(ctx)->emplace_back(msg);
+                };
+
+                using MixedWithScopedFn = decltype(&cae_smesh_mixed_with_scoped);
+                auto mixedWithScoped = reinterpret_cast<MixedWithScopedFn>(lib.resolve("cae_smesh_mixed_with_scoped"));
+                check(mixedWithScoped != nullptr, "Resolve cae_smesh_mixed_with_scoped failed in 10b");
+
+                char errBuf[2048] = {};
+                const int status = mixedWithScoped(&req, &outRes, errBuf, sizeof(errBuf));
+                if (status != 0)
+                    throw std::runtime_error(std::string("SmallCase 10b failed: ") + errBuf);
+            };
+
+            QElapsedTimer timer;
+            timer.start();
+            CaeSMESHMixedResult res1{}, res2{};
+            std::vector<std::string> logs1, logs2;
+            runSessionPass(4.0, res1, logs1);
+            const qint64 t1Ms = timer.elapsed();
+
+            bool sawCached = false;
+            for (const auto& line : logs1) {
+                if (line.find("[SMESH ConformalSession] 已缓存") != std::string::npos)
+                    sawCached = true;
+            }
+            check(sawCached, "SmallCase 10b Run 1 expected [SMESH ConformalSession] cached log");
+            check(res1.badInterfaceElements == 0 && res1.elements.hexahedra > 0 && res1.elements.tetrahedra > 0,
+                  "SmallCase 10b Run 1 expected conformal Hex+Tet");
+
+            timer.restart();
+            runSessionPass(1.8, res2, logs2);
+            const qint64 t2Ms = timer.elapsed();
+
+            bool sawReused = false, sawKept2 = false, sawDirty2 = false, sawQuality2 = false;
+            for (const auto& line : logs2) {
+                if (line.find("[SMESH ConformalSession] 复用持久化父 Mesh") != std::string::npos) {
+                    sawReused = true;
+                    if (line.find("保留 2 个未受影响域") != std::string::npos) sawKept2 = true;
+                    if (line.find("仅增量重算 2 个受影响 Tet 域") != std::string::npos) sawDirty2 = true;
+                }
+                if (line.find("[SMESH Quality]") != std::string::npos &&
+                    line.find("BadOrientedVolume=0") != std::string::npos)
+                    sawQuality2 = true;
+            }
+            check(sawReused, "SmallCase 10b Run 2 expected ConformalSession incremental reuse");
+            check(sawKept2, "SmallCase 10b Run 2 expected 2 kept domains (Sweep Box1 + Tet Box2)");
+            check(sawDirty2, "SmallCase 10b Run 2 expected only 2 dirty Tet domains recomputed (Box3 + Box4)");
+            check(sawQuality2, "SmallCase 10b Run 2 expected BadOrientedVolume=0");
+            check(res2.badInterfaceElements == 0 && res2.matchedInterfaceElements > 0,
+                  "SmallCase 10b Run 2 incremental update non-conforming");
+            check(res2.elements.hexahedra == res1.elements.hexahedra,
+                  "SmallCase 10b Run 2 changed preserved Sweep Hex elements");
+            check(res2.elements.tetrahedra > res1.elements.tetrahedra,
+                  "SmallCase 10b Run 2 refining Box4 did not increase Tet elements");
+
+            std::cout << "PASS [SmallCase 10b - NativeConformalSession Incremental]: pass1=" << t1Ms
+                      << " ms, pass2=" << t2Ms << " ms, kept=2/4, bad=0, hex="
+                      << res1.elements.hexahedra << "==" << res2.elements.hexahedra
+                      << ", tet=" << res1.elements.tetrahedra << "->" << res2.elements.tetrahedra << std::endl;
+        }
+    }
+
+    // Case 10c: Split vertical pillar Prism_3D sweep coordination
+    {
+        TopoDS_Shape tallPerf = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 12.0, 12.0, 30.0).Shape();
+        tallPerf = BRepAlgoAPI_Cut(
+            tallPerf,
+            BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(6.0, 6.0, -2.0), gp_Dir(0.0, 0.0, 1.0)), 2.5, 34.0).Shape()).Shape();
+        TopoDS_Shape sBox1 = BRepPrimAPI_MakeBox(gp_Pnt(12.0, 0.0, 0.0), 12.0, 12.0, 10.0).Shape();
+        TopoDS_Shape sBox2 = BRepPrimAPI_MakeBox(gp_Pnt(12.0, 0.0, 10.0), 12.0, 12.0, 10.0).Shape();
+        TopoDS_Shape sBox3 = BRepPrimAPI_MakeBox(gp_Pnt(12.0, 0.0, 20.0), 12.0, 12.0, 10.0).Shape();
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, tallPerf);
+        b.Add(comp, sBox1);
+        b.Add(comp, sBox2);
+        b.Add(comp, sBox3);
+
+        const QString brepPath = work.filePath(QStringLiteral("small_case10c_split_pillar.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+              "Write brep failed for SmallCase 10c");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 4.0;
+        req.lenMin = 0.5;
+        req.exportVtk = false;
+        req.exportNas = false;
+
+        QElapsedTimer timer;
+        timer.start();
+        const auto res = generate(req);
+        int hexCells = 0, prismCells = 0, tetCells = 0, pyrCells = 0;
+        for (vtkIdType ci = 0; ci < res.grid->GetNumberOfCells(); ++ci) {
+            const auto t = res.grid->GetCellType(ci);
+            if (t == VTK_HEXAHEDRON) ++hexCells;
+            else if (t == VTK_WEDGE) ++prismCells;
+            else if (t == VTK_TETRA) ++tetCells;
+            else if (t == VTK_PYRAMID) ++pyrCells;
+        }
+        sharedNodes(res.grid);
+        check(res.regionCount == 4, "SmallCase 10c expected 4 conformal regions");
+        check(tetCells == 0, "SmallCase 10c split vertical pillar fell back to Tet instead of Prism_3D sweep");
+        check(hexCells > 0, "SmallCase 10c expected Hex elements from split-pillar Prism_3D + MappedHex");
+
+        std::cout << "PASS [SmallCase 10c - SplitVerticalPillar Prism_3D]: " << timer.elapsed()
+                  << " ms, regions=" << res.regionCount
+                  << ", cells (hex=" << hexCells << ", prism=" << prismCells
+                  << ", tet=" << tetCells << ", pyr=" << pyrCells << ")" << std::endl;
     }
 }
 

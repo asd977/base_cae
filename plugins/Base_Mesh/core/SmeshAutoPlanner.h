@@ -4,7 +4,14 @@
 #include "../tools/SMESHBridgeApi.h"
 #include <SmeshSweepAnalysis.h>
 
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepGProp.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepTools_WireExplorer.hxx>
+#include <QCryptographicHash>
+#include <TopExp.hxx>
+#include <TopoDS.hxx>
+#include <gp_Vec.hxx>
 #include <QCryptographicHash>
 #include <TopoDS.hxx>
 #include <QElapsedTimer>
@@ -187,7 +194,250 @@ struct SweepOption
     bool planarSource = true;
     QVector3D direction;
     QVector<int> verticalEdges;
+    QMap<int, int> verticalEdgeDivs;
+    bool hasSplitVertical = false;
 };
+
+struct VerticalChainInfo
+{
+    QVector<QVector<int>> chains;
+    QVector<QVector<double>> chainLengths;
+    QVector<int> allVerticalEdges;
+    bool hasSplitChain = false;
+    bool clean = true;
+};
+
+inline VerticalChainInfo extractVerticalChains(const TopoDS_Shape& solid, const TopoDS_Shape& source,
+                                               const TopoDS_Shape& target,
+                                               const TopTools_IndexedMapOfShape& globalEdges)
+{
+    VerticalChainInfo info;
+    TopTools_IndexedMapOfShape sourceVerts, targetVerts, caps, allEdges, solidVerts;
+    TopExp::MapShapes(source, TopAbs_VERTEX, sourceVerts);
+    TopExp::MapShapes(target, TopAbs_VERTEX, targetVerts);
+    TopExp::MapShapes(source, TopAbs_EDGE, caps);
+    TopExp::MapShapes(target, TopAbs_EDGE, caps);
+    TopExp::MapShapes(solid, TopAbs_EDGE, allEdges);
+
+    for (int i = 1; i <= sourceVerts.Extent(); ++i) {
+        if (targetVerts.Contains(sourceVerts(i))) {
+            info.clean = false;
+            return info;
+        }
+    }
+
+    struct NonCapEdge
+    {
+        int globalEdgeId = 0;
+        int va = 0;
+        int vb = 0;
+        double len = 0.0;
+        gp_Vec dirAtA;
+        gp_Vec dirAtB;
+        bool validTangent = false;
+    };
+    QVector<NonCapEdge> nonCapEdges;
+    QHash<int, QVector<int>> vertToEdges;
+
+    auto edgeTangents = [](const TopoDS_Edge& edge, gp_Vec& dirAtFirst, gp_Vec& dirAtLast) -> bool {
+        try {
+            BRepAdaptor_Curve curve(edge);
+            const double u0 = curve.FirstParameter();
+            const double u1 = curve.LastParameter();
+            gp_Pnt p;
+            gp_Vec d1a, d1b;
+            curve.D1(u0, p, d1a);
+            curve.D1(u1, p, d1b);
+            if (d1a.Magnitude() < 1.0e-12 || d1b.Magnitude() < 1.0e-12)
+                return false;
+            if (edge.Orientation() == TopAbs_REVERSED) {
+                dirAtFirst = -d1b.Normalized();
+                dirAtLast = -d1a.Normalized();
+            } else {
+                dirAtFirst = d1a.Normalized();
+                dirAtLast = d1b.Normalized();
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    for (int i = 1; i <= allEdges.Extent(); ++i) {
+        if (caps.Contains(allEdges(i))) continue;
+        const TopoDS_Edge edge = TopoDS::Edge(allEdges(i));
+        if (BRep_Tool::Degenerated(edge)) continue;
+        const int gEdge = globalEdges.FindIndex(edge);
+        if (gEdge <= 0) {
+            info.clean = false;
+            return info;
+        }
+        TopoDS_Vertex vFirst, vLast;
+        TopExp::Vertices(edge, vFirst, vLast, true);
+        if (vFirst.IsNull() || vLast.IsNull() || vFirst.IsSame(vLast)) {
+            info.clean = false;
+            return info;
+        }
+        const int va = solidVerts.Add(vFirst);
+        const int vb = solidVerts.Add(vLast);
+        NonCapEdge item;
+        item.globalEdgeId = gEdge;
+        item.va = va;
+        item.vb = vb;
+        GProp_GProps props;
+        BRepGProp::LinearProperties(edge, props);
+        item.len = std::max(1.0e-9, std::abs(props.Mass()));
+        item.validTangent = edgeTangents(edge, item.dirAtA, item.dirAtB);
+        if (!item.validTangent) {
+            const gp_Vec chord(BRep_Tool::Pnt(vFirst), BRep_Tool::Pnt(vLast));
+            if (chord.Magnitude() > 1.0e-12) {
+                item.dirAtA = chord.Normalized();
+                item.dirAtB = item.dirAtA;
+                item.validTangent = true;
+            }
+        }
+        const int idx = nonCapEdges.size();
+        nonCapEdges.push_back(item);
+        vertToEdges[va].push_back(idx);
+        vertToEdges[vb].push_back(idx);
+    }
+
+    if (nonCapEdges.isEmpty()) {
+        info.clean = false;
+        return info;
+    }
+
+    QVector<bool> visited(nonCapEdges.size(), false);
+    QSet<int> usedEdgeIds;
+
+    for (int ei = 0; ei < nonCapEdges.size(); ++ei) {
+        const auto& start = nonCapEdges[ei];
+        const bool aIsSrc = sourceVerts.Contains(solidVerts(start.va));
+        const bool bIsSrc = sourceVerts.Contains(solidVerts(start.vb));
+        if (aIsSrc == bIsSrc) continue; // Only start from an edge anchored at one source vertex.
+        if (visited[ei]) continue;
+
+        QVector<int> chain;
+        QVector<double> chainLens;
+        int prevEdge = ei;
+        int curV = aIsSrc ? start.va : start.vb;
+        int nextV = aIsSrc ? start.vb : start.va;
+        visited[ei] = true;
+        chain.push_back(start.globalEdgeId);
+        chainLens.push_back(start.len);
+        usedEdgeIds.insert(start.globalEdgeId);
+
+        int guard = 0;
+        while (!targetVerts.Contains(solidVerts(nextV)) && guard++ <= nonCapEdges.size()) {
+            if (sourceVerts.Contains(solidVerts(nextV))) {
+                info.clean = false;
+                return info;
+            }
+            const auto& pe = nonCapEdges[prevEdge];
+            const gp_Vec incomingDir = (nextV == pe.vb) ? pe.dirAtB : -pe.dirAtA;
+            int bestNext = -1;
+            double bestDot = 0.75;
+            for (int cand : vertToEdges.value(nextV)) {
+                if (visited[cand]) continue;
+                const auto& ce = nonCapEdges[cand];
+                const gp_Vec outDir = (ce.va == nextV) ? ce.dirAtA : -ce.dirAtB;
+                if (!pe.validTangent || !ce.validTangent) continue;
+                const double dot = incomingDir.Dot(outDir);
+                if (dot > bestDot) {
+                    bestDot = dot;
+                    bestNext = cand;
+                }
+            }
+            if (bestNext < 0) {
+                info.clean = false;
+                return info;
+            }
+            visited[bestNext] = true;
+            const auto& picked = nonCapEdges[bestNext];
+            chain.push_back(picked.globalEdgeId);
+            chainLens.push_back(picked.len);
+            usedEdgeIds.insert(picked.globalEdgeId);
+            curV = nextV;
+            nextV = (picked.va == curV) ? picked.vb : picked.va;
+            prevEdge = bestNext;
+        }
+        if (!targetVerts.Contains(solidVerts(nextV))) {
+            info.clean = false;
+            return info;
+        }
+        if (chain.size() > 1)
+            info.hasSplitChain = true;
+        info.chains.push_back(std::move(chain));
+        info.chainLengths.push_back(std::move(chainLens));
+    }
+
+    // Any remaining unvisited non-cap edge must be strictly internal to intermediate
+    // vertices (a horizontal seam on a split side face). If it touches a cap vertex,
+    // the pillar topology is non-standard -> fall back cleanly.
+    for (int ei = 0; ei < nonCapEdges.size(); ++ei) {
+        if (visited[ei]) continue;
+        const auto& e = nonCapEdges[ei];
+        if (sourceVerts.Contains(solidVerts(e.va)) || targetVerts.Contains(solidVerts(e.va)) ||
+            sourceVerts.Contains(solidVerts(e.vb)) || targetVerts.Contains(solidVerts(e.vb))) {
+            info.clean = false;
+            return info;
+        }
+    }
+
+    if (info.chains.isEmpty()) {
+        info.clean = false;
+        return info;
+    }
+    QList<int> sortedIds = usedEdgeIds.values();
+    std::sort(sortedIds.begin(), sortedIds.end());
+    info.allVerticalEdges = QVector<int>(sortedIds.begin(), sortedIds.end());
+    return info;
+}
+
+inline bool allocateChainSegments(const QVector<double>& lengths, int totalSegs,
+                                  const QVector<int>& fixedSegs, QVector<int>& outSegs)
+{
+    const int k = lengths.size();
+    if (k <= 0 || fixedSegs.size() != k || totalSegs < k) return false;
+    outSegs.assign(k, 0);
+    int fixedSum = 0;
+    std::vector<int> freeIndices;
+    std::vector<double> freeLengths;
+    for (int i = 0; i < k; ++i) {
+        if (fixedSegs[i] > 0) {
+            outSegs[i] = fixedSegs[i];
+            fixedSum += fixedSegs[i];
+        } else {
+            freeIndices.push_back(i);
+            freeLengths.push_back(std::max(1.0e-9, lengths[i]));
+        }
+    }
+    if (freeIndices.empty())
+        return fixedSum == totalSegs;
+    const int remTotal = totalSegs - fixedSum;
+    if (remTotal < int(freeIndices.size()))
+        return false;
+    double sumLen = 0.0;
+    for (double l : freeLengths) sumLen += l;
+    struct RemItem { double frac; int pos; };
+    std::vector<RemItem> remainders;
+    remainders.reserve(freeIndices.size());
+    int assigned = 0;
+    const int freeBudget = remTotal - int(freeIndices.size());
+    for (std::size_t j = 0; j < freeIndices.size(); ++j) {
+        const double exact = double(freeBudget) * (freeLengths[j] / std::max(1.0e-12, sumLen));
+        const int fl = int(std::floor(exact));
+        outSegs[freeIndices[j]] = 1 + fl;
+        assigned += fl;
+        remainders.push_back({exact - fl, freeIndices[j]});
+    }
+    std::sort(remainders.begin(), remainders.end(), [](const RemItem& a, const RemItem& b) {
+        return a.frac > b.frac;
+    });
+    for (int r = 0; r < freeBudget - assigned && r < int(remainders.size()); ++r)
+        ++outSegs[remainders[std::size_t(r)].pos];
+    return true;
+}
 
 inline double computeEdgeLength(const TopoDS_Shape& edgeShape)
 {
@@ -368,6 +618,16 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
     // Phase 2: Global MappedHex Union-Find + composite chain coordination.
     std::vector<double> globalEdgeLen(std::size_t(edges.Extent() + 1), 0.0);
     std::vector<int> globalEdgeMinCurvDiv(std::size_t(edges.Extent() + 1), 1);
+    constexpr double kPi = 3.14159265358979323846;
+    const int effFineness = (request.nativeFineness >= 0 && request.nativeFineness <= 4)
+        ? request.nativeFineness
+        : (request.nativeFineness == 5
+            ? 2
+            : std::clamp(int(std::lround(std::clamp(request.fineness, 0.0, 1.0) * 4.0)), 0, 4));
+    constexpr double kMaxArcAngle[5] = {kPi / 4.0, kPi / 4.0, kPi / 6.0, kPi / 8.0, kPi / 12.0};
+    constexpr int kSplineMinDiv[5] = {2, 3, 4, 6, 8};
+    const double maxArcAngle = request.surfaceCurvature ? kMaxArcAngle[effFineness] : (kPi / 4.0);
+    const int splineMinDiv = request.surfaceCurvature ? kSplineMinDiv[effFineness] : 2;
     for (int e = 1; e <= edges.Extent(); ++e) {
         const auto& edgeShape = edges(e);
         globalEdgeLen[std::size_t(e)] = detail::computeEdgeLength(edgeShape);
@@ -380,7 +640,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 const double angle = std::abs(curve.LastParameter() - curve.FirstParameter());
                 if (std::isfinite(angle) && angle > 0.35) {
                     const int arcSegs = std::clamp(
-                        int(std::ceil(angle / (3.14159265358979323846 / 4.0) - 1.0e-6)), 2, 16);
+                        int(std::ceil(angle / maxArcAngle - 1.0e-6)), 2, 32);
                     globalEdgeMinCurvDiv[std::size_t(e)] = std::max(globalEdgeMinCurvDiv[std::size_t(e)], arcSegs);
                 }
             } else if (ct == GeomAbs_BSplineCurve || ct == GeomAbs_BezierCurve) {
@@ -390,20 +650,20 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     const double chord = curve.Value(first).Distance(curve.Value(last));
                     const double arcLen = globalEdgeLen[std::size_t(e)];
                     if (chord > 1.0e-9 && arcLen > chord * 1.015)
-                        globalEdgeMinCurvDiv[std::size_t(e)] = std::max(globalEdgeMinCurvDiv[std::size_t(e)], 4);
+                        globalEdgeMinCurvDiv[std::size_t(e)] = std::max(globalEdgeMinCurvDiv[std::size_t(e)], splineMinDiv);
                 }
             }
         } catch (const Standard_Failure&) {
         }
     }
 
-    QSet<int> activeMapped;
+    QSet<int> initialActiveMapped;
     for (int id = 1; id <= nSolids; ++id)
         if (!states[id].blocked && states[id].mapped.valid)
-            activeMapped.insert(id);
+            initialActiveMapped.insert(id);
 
     // Reject MappedHex on solids adjacent to ManualSweep target caps or triangle-forced ManualSweep sources.
-    for (int id : QList<int>(activeMapped.begin(), activeMapped.end())) {
+    for (int id : QList<int>(initialActiveMapped.begin(), initialActiveMapped.end())) {
         const SolidState& st = states[id];
         bool incompatibleManual = false;
         for (int f = 1; f <= st.localFaces.Extent(); ++f) {
@@ -423,232 +683,504 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             if (incompatibleManual) break;
         }
         if (incompatibleManual)
-            activeMapped.remove(id);
+            initialActiveMapped.remove(id);
     }
 
-    QMap<int, int> solvedEdgeDivs;
-    QSet<int> mappedFaceSet;
-    for (int pass = 0; pass < 8 && !activeMapped.isEmpty(); ++pass) {
-        QList<int> sortedIds = activeMapped.values();
-        std::sort(sortedIds.begin(), sortedIds.end());
+    // Fixed edge constraints (explicit user edge segments & ManualSweep vertical layer edges).
+    QHash<int, int> hardEdgeDiv;
+    QSet<int> invalidBiasEdges;
+    for (auto it = input.edgeSegments.constBegin(); it != input.edgeSegments.constEnd(); ++it) {
+        if (it.value().first <= 0) continue;
+        if (std::abs(it.value().second - 1.0) > 1.0e-9)
+            invalidBiasEdges.insert(it.key());
+        else
+            hardEdgeDiv.insert(it.key(), it.value().first);
+    }
+    for (auto it = layersByEdge.constBegin(); it != layersByEdge.constEnd(); ++it) {
+        if (it.value() <= 0) continue;
+        if (hardEdgeDiv.contains(it.key()) && hardEdgeDiv.value(it.key()) != it.value())
+            invalidBiasEdges.insert(it.key());
+        else
+            hardEdgeDiv.insert(it.key(), it.value());
+    }
 
-        // Map each candidate's chains to global edge indices and unify component sizes.
-        std::vector<detail::MappedCandidate> candidates;
-        candidates.reserve(std::size_t(sortedIds.size()));
-        detail::UnionFind solidUf(nSolids);
-        for (int id : sortedIds) {
-            for (int nb : states[id].neighborSolids)
-                if (activeMapped.contains(nb)) solidUf.unite(id, nb);
-        }
-        QHash<int, double> compSize;
-        for (int id : sortedIds) {
-            const int root = solidUf.find(id);
-            compSize[root] = compSize.contains(root)
-                ? std::min(compSize.value(root), states[id].desiredSize)
-                : states[id].desiredSize;
-        }
+    const int nEdges = edges.Extent();
+    auto solveMapped = [&](const QSet<int>& seedMapped,
+                           const QVector<QVector<int>>& bridgeEdgeGroups,
+                           QSet<int>& outActiveMapped,
+                           QMap<int, int>& outSolvedEdgeDivs) {
+        outActiveMapped = seedMapped;
+        outSolvedEdgeDivs.clear();
+        for (int pass = 0; pass < 8 && !outActiveMapped.isEmpty(); ++pass) {
+            QList<int> sortedIds = outActiveMapped.values();
+            std::sort(sortedIds.begin(), sortedIds.end());
 
-        for (int id : sortedIds) {
-            const auto& st = states[id];
-            detail::MappedCandidate mc;
-            mc.solidId = id;
-            mc.composite = st.mapped.composite;
-            mc.desiredSize = compSize.value(solidUf.find(id), st.desiredSize);
-            for (int a = 0; a < 3; ++a) {
-                mc.axisMaxLen[a] = st.mapped.axisMaxLength[a];
-                for (const auto& ch : st.mapped.axisEdgeChains[a]) {
-                    detail::GlobalEdgeChain gc;
-                    gc.totalLength = ch.totalLength;
-                    for (int le : ch.localEdgeIndices) {
-                        const int ge = edges.FindIndex(st.localEdges(le));
-                        if (ge > 0) gc.globalEdges.push_back(ge);
-                    }
-                    if (!gc.globalEdges.empty())
-                        mc.axisChains[a].push_back(std::move(gc));
-                }
+            // Map each candidate's chains to global edge indices and unify component sizes.
+            std::vector<detail::MappedCandidate> candidates;
+            candidates.reserve(std::size_t(sortedIds.size()));
+            detail::UnionFind solidUf(nSolids);
+            for (int id : sortedIds) {
+                for (int nb : states[id].neighborSolids)
+                    if (outActiveMapped.contains(nb)) solidUf.unite(id, nb);
             }
-            candidates.push_back(std::move(mc));
-        }
-
-        // Edge equivalence classes among non-composite single-edge axes.
-        const int nEdges = edges.Extent();
-        detail::UnionFind edgeUf(nEdges);
-        for (const auto& mc : candidates) {
-            if (mc.composite) continue;
-            for (int a = 0; a < 3; ++a) {
-                int anchor = 0;
-                for (const auto& gc : mc.axisChains[a]) {
-                    if (gc.globalEdges.size() != 1) continue;
-                    const int ge = gc.globalEdges[0];
-                    if (anchor == 0) anchor = ge;
-                    else edgeUf.unite(anchor, ge);
-                }
+            QHash<int, double> compSize;
+            for (int id : sortedIds) {
+                const int root = solidUf.find(id);
+                compSize[root] = compSize.contains(root)
+                    ? std::min(compSize.value(root), states[id].desiredSize)
+                    : states[id].desiredSize;
             }
-        }
 
-        // Fixed edge constraints (explicit user edge segments & ManualSweep vertical layer edges).
-        QHash<int, int> hardEdgeDiv;
-        QSet<int> invalidBiasEdges;
-        for (auto it = input.edgeSegments.constBegin(); it != input.edgeSegments.constEnd(); ++it) {
-            if (it.value().first <= 0) continue;
-            if (std::abs(it.value().second - 1.0) > 1.0e-9)
-                invalidBiasEdges.insert(it.key());
-            else
-                hardEdgeDiv.insert(it.key(), it.value().first);
-        }
-        for (auto it = layersByEdge.constBegin(); it != layersByEdge.constEnd(); ++it) {
-            if (it.value() <= 0) continue;
-            if (hardEdgeDiv.contains(it.key()) && hardEdgeDiv.value(it.key()) != it.value())
-                invalidBiasEdges.insert(it.key());
-            else
-                hardEdgeDiv.insert(it.key(), it.value());
-        }
-
-        // Resolve UF edge component divisions.
-        QHash<int, int> rootDiv;
-        QHash<int, int> rootMinCurvDiv;
-        QHash<int, double> rootMaxLen;
-        QHash<int, double> rootMinSize;
-        QHash<int, bool> rootConflict;
-        QSet<int> usedEdges;
-        for (const auto& mc : candidates) {
-            for (int a = 0; a < 3; ++a) {
-                for (const auto& gc : mc.axisChains[a]) {
-                    for (int ge : gc.globalEdges) {
-                        usedEdges.insert(ge);
-                        const int r = edgeUf.find(ge);
-                        rootMaxLen[r] = std::max(rootMaxLen.value(r, 0.0), globalEdgeLen[std::size_t(ge)]);
-                        rootMinCurvDiv[r] = std::max(rootMinCurvDiv.value(r, 1), globalEdgeMinCurvDiv[std::size_t(ge)]);
-                        rootMinSize[r] = rootMinSize.contains(r)
-                            ? std::min(rootMinSize.value(r), mc.desiredSize)
-                            : mc.desiredSize;
-                        if (invalidBiasEdges.contains(ge))
-                            rootConflict[r] = true;
-                        if (hardEdgeDiv.contains(ge)) {
-                            const int fd = hardEdgeDiv.value(ge);
-                            if (rootDiv.contains(r) && rootDiv.value(r) != fd)
-                                rootConflict[r] = true;
-                            else
-                                rootDiv[r] = fd;
+            for (int id : sortedIds) {
+                const auto& st = states[id];
+                detail::MappedCandidate mc;
+                mc.solidId = id;
+                mc.composite = st.mapped.composite;
+                mc.desiredSize = compSize.value(solidUf.find(id), st.desiredSize);
+                for (int a = 0; a < 3; ++a) {
+                    mc.axisMaxLen[a] = st.mapped.axisMaxLength[a];
+                    for (const auto& ch : st.mapped.axisEdgeChains[a]) {
+                        detail::GlobalEdgeChain gc;
+                        gc.totalLength = ch.totalLength;
+                        for (int le : ch.localEdgeIndices) {
+                            const int ge = edges.FindIndex(st.localEdges(le));
+                            if (ge > 0) gc.globalEdges.push_back(ge);
                         }
+                        if (!gc.globalEdges.empty())
+                            mc.axisChains[a].push_back(std::move(gc));
+                    }
+                }
+                candidates.push_back(std::move(mc));
+            }
+
+            // Edge equivalence classes among non-composite single-edge axes.
+            detail::UnionFind edgeUf(nEdges);
+            for (const auto& mc : candidates) {
+                if (mc.composite) continue;
+                for (int a = 0; a < 3; ++a) {
+                    int anchor = 0;
+                    for (const auto& gc : mc.axisChains[a]) {
+                        if (gc.globalEdges.size() != 1) continue;
+                        const int ge = gc.globalEdges[0];
+                        if (anchor == 0) anchor = ge;
+                        else edgeUf.unite(anchor, ge);
                     }
                 }
             }
-        }
-        for (int ge : usedEdges) {
-            const int r = edgeUf.find(ge);
-            if (rootConflict.value(r, false)) continue;
-            if (!rootDiv.contains(r)) {
-                const double sz = std::max(1.0e-9, rootMinSize.value(r, request.lenMax));
-                const double len = rootMaxLen.value(r, sz);
-                const int div = std::max({1, rootMinCurvDiv.value(r, 1), int(std::ceil(len / sz - 1.0e-9))});
-                rootDiv[r] = std::min(div, maximumLayers);
-            }
-        }
 
-        // Relax composite chains against UF divisions (up to 4 iterations).
-        QSet<int> failingSolids;
-        QMap<int, int> edgeDiv;
-        for (int relax = 0; relax < 4; ++relax) {
-            edgeDiv.clear();
+            // Unite opposite edges of every 4-edge sub-face of every MappedHex candidate
+            // (ensures internal CompositeHexa_3D seam edges match opposite sub-face edges).
+            QVector<QVector<std::array<int, 4>>> candidateSubFaces(int(candidates.size()));
+            for (int ci = 0; ci < int(candidates.size()); ++ci) {
+                const auto& mc = candidates[std::size_t(ci)];
+                const auto& st = states[mc.solidId];
+                for (int f = 1; f <= st.localFaces.Extent(); ++f) {
+                    const TopoDS_Face face = TopoDS::Face(st.localFaces(f));
+                    TopTools_IndexedMapOfShape wires;
+                    TopExp::MapShapes(face, TopAbs_WIRE, wires);
+                    if (wires.Extent() != 1) continue;
+                    QVector<int> quadEdges;
+                    quadEdges.reserve(4);
+                    bool okLoop = true;
+                    for (BRepTools_WireExplorer wx(TopoDS::Wire(wires(1)), face); wx.More(); wx.Next()) {
+                        const TopoDS_Edge& we = wx.Current();
+                        if (BRep_Tool::Degenerated(we)) continue;
+                        const int ge = edges.FindIndex(we);
+                        if (ge <= 0 || quadEdges.contains(ge)) {
+                            okLoop = false;
+                            break;
+                        }
+                        quadEdges.push_back(ge);
+                    }
+                    if (!okLoop || quadEdges.size() != 4) continue;
+                    const std::array<int, 4> q{quadEdges[0], quadEdges[1], quadEdges[2], quadEdges[3]};
+                    edgeUf.unite(q[0], q[2]);
+                    edgeUf.unite(q[1], q[3]);
+                    candidateSubFaces[ci].push_back(q);
+                }
+            }
+
+            // Coordinate soft-bridged edge groups implied by connecting Sweep candidates.
+            QVector<int> activeBridgeHardEdges;
+            if (!bridgeEdgeGroups.isEmpty()) {
+                QHash<int, bool> ufInvalidBias;
+                QHash<int, int> ufHardDiv;
+                QSet<int> ufHardConflict;
+                for (auto it = invalidBiasEdges.constBegin(); it != invalidBiasEdges.constEnd(); ++it)
+                    ufInvalidBias[edgeUf.find(*it)] = true;
+                for (auto it = hardEdgeDiv.constBegin(); it != hardEdgeDiv.constEnd(); ++it) {
+                    const int r = edgeUf.find(it.key());
+                    if (ufHardDiv.contains(r) && ufHardDiv.value(r) != it.value())
+                        ufHardConflict.insert(r);
+                    else
+                        ufHardDiv[r] = it.value();
+                }
+                for (const auto& group : bridgeEdgeGroups) {
+                    QVector<int> validEdges;
+                    validEdges.reserve(group.size());
+                    bool safe = true;
+                    int groupHardDiv = 0;
+                    for (int ge : group) {
+                        if (ge <= 0 || ge > nEdges) continue;
+                        const int r = edgeUf.find(ge);
+                        if (ufInvalidBias.value(r, false) || ufHardConflict.contains(r)) {
+                            safe = false;
+                            break;
+                        }
+                        if (ufHardDiv.contains(r)) {
+                            const int fd = ufHardDiv.value(r);
+                            if (groupHardDiv > 0 && groupHardDiv != fd) {
+                                safe = false;
+                                break;
+                            }
+                            groupHardDiv = fd;
+                        }
+                        validEdges.push_back(ge);
+                    }
+                    if (!safe || validEdges.size() < 2) continue;
+                    const int anchor = validEdges.first();
+                    for (int i = 1; i < validEdges.size(); ++i)
+                        edgeUf.unite(anchor, validEdges[i]);
+                    const int newRoot = edgeUf.find(anchor);
+                    if (groupHardDiv > 0) {
+                        ufHardDiv[newRoot] = groupHardDiv;
+                        for (int ge : validEdges)
+                            if (hardEdgeDiv.contains(ge))
+                                activeBridgeHardEdges.push_back(ge);
+                    }
+                }
+            }
+
+            // Resolve UF edge component divisions.
+            QHash<int, int> rootDiv;
+            QHash<int, int> rootMinCurvDiv;
+            QHash<int, double> rootMaxLen;
+            QHash<int, double> rootMinSize;
+            QHash<int, bool> rootConflict;
+            QSet<int> usedEdges;
+            auto registerUsedEdge = [&](int ge, double desiredSize) {
+                usedEdges.insert(ge);
+                const int r = edgeUf.find(ge);
+                rootMaxLen[r] = std::max(rootMaxLen.value(r, 0.0), globalEdgeLen[std::size_t(ge)]);
+                rootMinCurvDiv[r] = std::max(rootMinCurvDiv.value(r, 1), globalEdgeMinCurvDiv[std::size_t(ge)]);
+                rootMinSize[r] = rootMinSize.contains(r)
+                    ? std::min(rootMinSize.value(r), desiredSize)
+                    : desiredSize;
+                if (invalidBiasEdges.contains(ge))
+                    rootConflict[r] = true;
+                if (hardEdgeDiv.contains(ge)) {
+                    const int fd = hardEdgeDiv.value(ge);
+                    if (rootDiv.contains(r) && rootDiv.value(r) != fd)
+                        rootConflict[r] = true;
+                    else
+                        rootDiv[r] = fd;
+                }
+            };
+            for (int ci = 0; ci < int(candidates.size()); ++ci) {
+                const auto& mc = candidates[std::size_t(ci)];
+                for (int a = 0; a < 3; ++a) {
+                    for (const auto& gc : mc.axisChains[a]) {
+                        for (int ge : gc.globalEdges)
+                            registerUsedEdge(ge, mc.desiredSize);
+                    }
+                }
+                for (const auto& q : candidateSubFaces[ci]) {
+                    for (int ge : q)
+                        registerUsedEdge(ge, mc.desiredSize);
+                }
+            }
+            for (int ge : activeBridgeHardEdges) {
+                const int r = edgeUf.find(ge);
+                const int fd = hardEdgeDiv.value(ge);
+                if (fd > 0) {
+                    if (rootDiv.contains(r) && rootDiv.value(r) != fd)
+                        rootConflict[r] = true;
+                    else
+                        rootDiv[r] = fd;
+                }
+            }
             for (int ge : usedEdges) {
                 const int r = edgeUf.find(ge);
                 if (rootConflict.value(r, false)) continue;
-                edgeDiv[ge] = rootDiv.value(r, 1);
+                if (!rootDiv.contains(r)) {
+                    const double sz = std::max(1.0e-9, rootMinSize.value(r, request.lenMax));
+                    const double len = rootMaxLen.value(r, sz);
+                    const int div = std::max({1, rootMinCurvDiv.value(r, 1), int(std::ceil(len / sz - 1.0e-9))});
+                    rootDiv[r] = std::min(div, maximumLayers);
+                }
             }
-            // Also record which roots are hard-fixed so we never overwrite a hard user/ManualSweep constraint.
-            QSet<int> hardRoots;
-            for (int ge : usedEdges)
-                if (hardEdgeDiv.contains(ge)) hardRoots.insert(edgeUf.find(ge));
 
-            bool changed = false;
-            failingSolids.clear();
-            for (const auto& mc : candidates) {
-                // Check non-composite UF conflicts or biased edges first.
-                for (int a = 0; a < 3; ++a) {
-                    for (const auto& gc : mc.axisChains[a]) {
-                        for (int ge : gc.globalEdges) {
-                            if (rootConflict.value(edgeUf.find(ge), false))
-                                failingSolids.insert(mc.solidId);
+            // Relax composite chains against UF divisions (monotonic deficit fill when flexible).
+            QSet<int> failingSolids;
+            QMap<int, int> edgeDiv;
+            auto rebuildEdgeDivs = [&]() {
+                edgeDiv.clear();
+                for (int ge : usedEdges) {
+                    const int r = edgeUf.find(ge);
+                    if (rootConflict.value(r, false)) continue;
+                    edgeDiv[ge] = rootDiv.value(r, 1);
+                }
+            };
+            for (int relax = 0; relax < 16; ++relax) {
+                rebuildEdgeDivs();
+                // Also record which roots are hard-fixed so we never overwrite a hard user/ManualSweep constraint.
+                QSet<int> hardRoots;
+                for (int ge : usedEdges)
+                    if (hardEdgeDiv.contains(ge)) hardRoots.insert(edgeUf.find(ge));
+                for (int ge : activeBridgeHardEdges)
+                    hardRoots.insert(edgeUf.find(ge));
+
+                bool changed = false;
+                for (const auto& mc : candidates) {
+                    if (!mc.composite) continue;
+                    for (int a = 0; a < 3; ++a) {
+                        if (mc.axisChains[a].empty()) continue;
+                        // Find target sum across chains on this axis.
+                        int fixedTargetSum = -1;
+                        int maxHardOrSharedSum = 0;
+                        bool axisFailed = false;
+                        for (const auto& gc : mc.axisChains[a]) {
+                            bool allHard = !gc.globalEdges.empty();
+                            int sum = 0;
+                            for (int ge : gc.globalEdges) {
+                                allHard &= hardEdgeDiv.contains(ge);
+                                sum += edgeDiv.value(ge, 1);
+                            }
+                            if (allHard) {
+                                if (fixedTargetSum > 0 && fixedTargetSum != sum) {
+                                    axisFailed = true;
+                                    break;
+                                }
+                                fixedTargetSum = sum;
+                            }
+                            maxHardOrSharedSum = std::max(maxHardOrSharedSum, sum);
+                        }
+                        if (axisFailed) continue;
+                        const int targetSum = fixedTargetSum > 0
+                            ? fixedTargetSum
+                            : std::max(1, maxHardOrSharedSum);
+                        if (targetSum > maximumLayers) continue;
+                        for (const auto& gc : mc.axisChains[a]) {
+                            int sum = 0;
+                            int hardSum = 0;
+                            std::vector<int> flexIdx;
+                            std::vector<double> flexLen;
+                            for (int k = 0; k < int(gc.globalEdges.size()); ++k) {
+                                const int ge = gc.globalEdges[std::size_t(k)];
+                                const int d = edgeDiv.value(ge, 1);
+                                sum += d;
+                                if (hardRoots.contains(edgeUf.find(ge)))
+                                    hardSum += d;
+                                else {
+                                    flexIdx.push_back(ge);
+                                    flexLen.push_back(globalEdgeLen[std::size_t(ge)]);
+                                }
+                            }
+                            if (sum == targetSum) continue;
+                            if (flexIdx.empty() || targetSum - hardSum < int(flexIdx.size()))
+                                continue;
+                            if (fixedTargetSum > 0) {
+                                const auto distributed = detail::distributeLargestRemainder(flexLen, targetSum - hardSum);
+                                for (std::size_t k = 0; k < flexIdx.size(); ++k) {
+                                    const int r = edgeUf.find(flexIdx[k]);
+                                    if (rootDiv.value(r) != distributed[k]) {
+                                        rootDiv[r] = distributed[k];
+                                        changed = true;
+                                    }
+                                }
+                            } else if (sum < targetSum) {
+                                int delta = targetSum - sum;
+                                QHash<int, int> rootCount;
+                                std::vector<int> curDiv(flexIdx.size(), 1);
+                                for (std::size_t k = 0; k < flexIdx.size(); ++k) {
+                                    const int r = edgeUf.find(flexIdx[k]);
+                                    rootCount[r] = rootCount.value(r, 0) + 1;
+                                    curDiv[k] = edgeDiv.value(flexIdx[k], 1);
+                                }
+                                while (delta > 0) {
+                                    int bestK = -1;
+                                    double bestRatio = -1.0;
+                                    for (int k = 0; k < int(flexIdx.size()); ++k) {
+                                        const int r = edgeUf.find(flexIdx[std::size_t(k)]);
+                                        if (rootCount.value(r) > delta) continue;
+                                        const double ratio = flexLen[std::size_t(k)] / double(std::max(1, curDiv[std::size_t(k)]));
+                                        if (bestK < 0 || ratio > bestRatio) {
+                                            bestRatio = ratio;
+                                            bestK = k;
+                                        }
+                                    }
+                                    if (bestK < 0) break;
+                                    const int chosenRoot = edgeUf.find(flexIdx[std::size_t(bestK)]);
+                                    const int nextDiv = curDiv[std::size_t(bestK)] + 1;
+                                    if (nextDiv > maximumLayers) break;
+                                    if (rootDiv.value(chosenRoot, 1) < nextDiv) {
+                                        rootDiv[chosenRoot] = nextDiv;
+                                        changed = true;
+                                    }
+                                    for (std::size_t m = 0; m < flexIdx.size(); ++m) {
+                                        if (edgeUf.find(flexIdx[m]) == chosenRoot)
+                                            ++curDiv[m];
+                                    }
+                                    delta -= rootCount.value(chosenRoot);
+                                }
+                            }
                         }
                     }
                 }
-                if (!mc.composite) continue;
-                for (int a = 0; a < 3; ++a) {
-                    if (mc.axisChains[a].empty()) continue;
-                    // Find target sum across chains on this axis.
-                    int fixedTargetSum = -1;
-                    int maxHardOrSharedSum = 0;
-                    bool axisFailed = false;
-                    for (const auto& gc : mc.axisChains[a]) {
-                        bool allHard = !gc.globalEdges.empty();
-                        int sum = 0;
-                        for (int ge : gc.globalEdges) {
-                            allHard &= hardEdgeDiv.contains(ge);
-                            sum += edgeDiv.value(ge, 1);
+                if (!changed) break;
+            }
+
+            // Rebuild final edgeDiv from converged rootDiv and strictly verify every candidate.
+            rebuildEdgeDivs();
+            failingSolids.clear();
+            for (int ci = 0; ci < int(candidates.size()); ++ci) {
+                const auto& mc = candidates[std::size_t(ci)];
+                bool failed = false;
+                for (const auto& q : candidateSubFaces[ci]) {
+                    for (int ge : q) {
+                        if (rootConflict.value(edgeUf.find(ge), false)) {
+                            failed = true;
+                            break;
                         }
-                        if (allHard) {
-                            if (fixedTargetSum > 0 && fixedTargetSum != sum) {
-                                axisFailed = true;
+                    }
+                    if (failed) break;
+                    const int d0 = edgeDiv.value(q[0], 0);
+                    const int d1 = edgeDiv.value(q[1], 0);
+                    const int d2 = edgeDiv.value(q[2], 0);
+                    const int d3 = edgeDiv.value(q[3], 0);
+                    if (d0 <= 0 || d1 <= 0 || d0 != d2 || d1 != d3) {
+                        failed = true;
+                        break;
+                    }
+                }
+                if (!failed) {
+                    for (int a = 0; a < 3 && !failed; ++a) {
+                        if (mc.axisChains[a].empty()) continue;
+                        int expectedSum = -1;
+                        for (const auto& gc : mc.axisChains[a]) {
+                            int sum = 0;
+                            for (int ge : gc.globalEdges) {
+                                if (rootConflict.value(edgeUf.find(ge), false)) {
+                                    failed = true;
+                                    break;
+                                }
+                                sum += edgeDiv.value(ge, 0);
+                            }
+                            if (failed || sum <= 0 || sum > maximumLayers) {
+                                failed = true;
                                 break;
                             }
-                            fixedTargetSum = sum;
-                        }
-                        maxHardOrSharedSum = std::max(maxHardOrSharedSum, sum);
-                    }
-                    if (axisFailed) {
-                        failingSolids.insert(mc.solidId);
-                        continue;
-                    }
-                    const int targetSum = fixedTargetSum > 0
-                        ? fixedTargetSum
-                        : std::max(1, maxHardOrSharedSum);
-                    if (targetSum > maximumLayers) {
-                        failingSolids.insert(mc.solidId);
-                        continue;
-                    }
-                    for (const auto& gc : mc.axisChains[a]) {
-                        int sum = 0;
-                        int hardSum = 0;
-                        std::vector<int> flexIdx;
-                        std::vector<double> flexLen;
-                        for (int k = 0; k < int(gc.globalEdges.size()); ++k) {
-                            const int ge = gc.globalEdges[std::size_t(k)];
-                            const int d = edgeDiv.value(ge, 1);
-                            sum += d;
-                            if (hardRoots.contains(edgeUf.find(ge)))
-                                hardSum += d;
-                            else {
-                                flexIdx.push_back(ge);
-                                flexLen.push_back(globalEdgeLen[std::size_t(ge)]);
-                            }
-                        }
-                        if (sum == targetSum) continue;
-                        if (flexIdx.empty() || targetSum - hardSum < int(flexIdx.size())) {
-                            failingSolids.insert(mc.solidId);
-                            continue;
-                        }
-                        const auto distributed = detail::distributeLargestRemainder(flexLen, targetSum - hardSum);
-                        for (std::size_t k = 0; k < flexIdx.size(); ++k) {
-                            const int r = edgeUf.find(flexIdx[k]);
-                            if (rootDiv.value(r) != distributed[k]) {
-                                rootDiv[r] = distributed[k];
-                                changed = true;
+                            if (expectedSum < 0) expectedSum = sum;
+                            else if (sum != expectedSum) {
+                                failed = true;
+                                break;
                             }
                         }
                     }
                 }
+                if (failed)
+                    failingSolids.insert(mc.solidId);
             }
-            if (!changed) break;
-        }
 
-        if (failingSolids.isEmpty()) {
-            solvedEdgeDivs = edgeDiv;
-            break;
+            if (failingSolids.isEmpty()) {
+                outSolvedEdgeDivs = edgeDiv;
+                break;
+            }
+            for (int fid : failingSolids)
+                outActiveMapped.remove(fid);
         }
-        for (int fid : failingSolids)
-            activeMapped.remove(fid);
+    };
+
+    const auto countNonDegeneratedEdges = [](const TopoDS_Shape& shape) -> int {
+        TopTools_IndexedMapOfShape emap;
+        TopExp::MapShapes(shape, TopAbs_EDGE, emap);
+        int count = 0;
+        for (int ei = 1; ei <= emap.Extent(); ++ei) {
+            if (!BRep_Tool::Degenerated(TopoDS::Edge(emap(ei))))
+                ++count;
+        }
+        return count;
+    };
+
+    QSet<int> activeMapped;
+    QMap<int, int> solvedEdgeDivs;
+    solveMapped(initialActiveMapped, {}, activeMapped, solvedEdgeDivs);
+
+    // Pre-scan Sweep candidates to discover soft MappedHex vertical-edge groups bridged by Sweep solids.
+    if (!activeMapped.isEmpty()) {
+        QVector<QVector<int>> bridgeEdgeGroups;
+        for (int id = 1; id <= nSolids && !cancelled(); ++id) {
+            SolidState& st = states[id];
+            if (st.blocked || activeMapped.contains(id)) continue;
+            const int required = input.requiredMethods.value(id, SmeshMeshOptions::Inherit);
+            if (required == SmeshMeshOptions::MappedHex ||
+                input.excludedSweepSolids.contains(id) ||
+                required == SmeshMeshOptions::RadialSweep)
+                continue;
+            QElapsedTimer solidTime;
+            solidTime.start();
+            st.sweepInfo = analyze(id, solids(id), key, report, [&] {
+                return cancelled() || solidTime.elapsed() >= solidBudgetMs || elapsed.elapsed() >= planBudgetMs;
+            });
+            st.hasSweepInfo = true;
+            const QVariantList candList = st.sweepInfo.value(QStringLiteral("candidates")).toList();
+            for (const auto& value : candList) {
+                const auto candidate = value.toMap();
+                const int localA = candidate.value(QStringLiteral("sourceLocalFaceIndex")).toInt();
+                const int localB = candidate.value(QStringLiteral("targetLocalFaceIndex")).toInt();
+                if (localA <= 0 || localA > st.localFaces.Extent() ||
+                    localB <= 0 || localB > st.localFaces.Extent())
+                    continue;
+                const int a = faces.FindIndex(st.localFaces(localA));
+                const int b = faces.FindIndex(st.localFaces(localB));
+                if (countNonDegeneratedEdges(faces(a)) != countNonDegeneratedEdges(faces(b)))
+                    continue;
+                const auto vertical = layerEdges(solids(id), faces(a), faces(b), edges);
+                QVector<int> group;
+                bool badBias = false;
+                QSet<int> distinctSolvedDivs;
+                QSet<int> distinctHardDivs;
+                for (int e : vertical) {
+                    const auto [count, bias] = input.edgeSegments.value(e, {0, 1.0});
+                    if (std::abs(bias - 1.0) > 1.0e-12) {
+                        badBias = true;
+                        break;
+                    }
+                    const int manualLay = layersByEdge.value(e, 0);
+                    if (count > 0 && manualLay > 0 && count != manualLay) {
+                        badBias = true;
+                        break;
+                    }
+                    const int hard = count > 0 ? count : manualLay;
+                    const bool inSolved = solvedEdgeDivs.contains(e);
+                    if (inSolved || hard > 0) {
+                        group.push_back(e);
+                        if (inSolved)
+                            distinctSolvedDivs.insert(solvedEdgeDivs.value(e));
+                        if (hard > 0) {
+                            distinctHardDivs.insert(hard);
+                            distinctSolvedDivs.insert(hard);
+                        }
+                    }
+                }
+                if (!badBias && group.size() >= 2 &&
+                    distinctSolvedDivs.size() >= 2 && distinctHardDivs.size() <= 1) {
+                    bridgeEdgeGroups.push_back(std::move(group));
+                }
+            }
+        }
+        if (!bridgeEdgeGroups.isEmpty()) {
+            QSet<int> bridgedActiveMapped;
+            QMap<int, int> bridgedSolvedEdgeDivs;
+            solveMapped(initialActiveMapped, bridgeEdgeGroups, bridgedActiveMapped, bridgedSolvedEdgeDivs);
+            if (bridgedActiveMapped.size() >= activeMapped.size()) {
+                activeMapped = std::move(bridgedActiveMapped);
+                solvedEdgeDivs = std::move(bridgedSolvedEdgeDivs);
+            }
+        }
     }
+
+    QSet<int> mappedFaceSet;
 
     for (int id : activeMapped) {
         SolidState& st = states[id];
@@ -697,12 +1229,14 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             st.reason = QStringLiteral("未识别到符合要求的嵌套壳径向扫掠体。");
             continue;
         }
-        QElapsedTimer solidTime;
-        solidTime.start();
-        st.sweepInfo = analyze(id, solids(id), key, report, [&] {
-            return cancelled() || solidTime.elapsed() >= solidBudgetMs || elapsed.elapsed() >= planBudgetMs;
-        });
-        st.hasSweepInfo = true;
+        if (!st.hasSweepInfo) {
+            QElapsedTimer solidTime;
+            solidTime.start();
+            st.sweepInfo = analyze(id, solids(id), key, report, [&] {
+                return cancelled() || solidTime.elapsed() >= solidBudgetMs || elapsed.elapsed() >= planBudgetMs;
+            });
+            st.hasSweepInfo = true;
+        }
         QString lastReason = st.sweepInfo.value(QStringLiteral("message")).toString();
         const QVariantList candList = st.sweepInfo.value(QStringLiteral("candidates")).toList();
         for (const auto& value : candList) {
@@ -714,16 +1248,6 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 continue;
             const int a = faces.FindIndex(st.localFaces(localA));
             const int b = faces.FindIndex(st.localFaces(localB));
-            const auto countNonDegeneratedEdges = [](const TopoDS_Shape& shape) -> int {
-                TopTools_IndexedMapOfShape emap;
-                TopExp::MapShapes(shape, TopAbs_EDGE, emap);
-                int count = 0;
-                for (int ei = 1; ei <= emap.Extent(); ++ei) {
-                    if (!BRep_Tool::Degenerated(TopoDS::Edge(emap(ei))))
-                        ++count;
-                }
-                return count;
-            };
             if (countNonDegeneratedEdges(faces(a)) != countNonDegeneratedEdges(faces(b))) {
                 lastReason = QStringLiteral("扫掠源面与目标面拓扑边数不一致，无法使用 Prism_3D。");
                 continue;
@@ -744,25 +1268,14 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     lastReason = QStringLiteral("目标端面与结构化/扫掠端面冲突，无法作为 Prism_3D 目标面。");
                     continue;
                 }
-                const auto vertical = layerEdges(solids(id), faces(src), faces(dst), edges);
+                const auto chainInfo = detail::extractVerticalChains(solids(id), faces(src), faces(dst), edges);
+                QVector<int> vertical;
                 int fixedLayers = 0;
+                int minChainLayers = 1;
                 int conflictingEdge = 0;
-                for (int edge : vertical) {
-                    const auto [count, bias] = input.edgeSegments.value(edge, {0, 1.0});
-                    const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
-                    const int prescribed = count > 0 ? count : planned;
-                    if (std::abs(bias - 1.0) > 1.0e-12 ||
-                        (count > 0 && planned > 0 && count != planned) ||
-                        (fixedLayers > 0 && prescribed > 0 && fixedLayers != prescribed)) {
-                        conflictingEdge = edge;
-                        break;
-                    }
-                    if (prescribed > 0) fixedLayers = prescribed;
-                }
-                if (conflictingEdge) {
-                    lastReason = QStringLiteral("共享边或已设置的边 %1 的分段数、偏置与扫掠层数冲突。").arg(conflictingEdge);
-                    continue;
-                }
+                QMap<int, int> splitEdgeDivs;
+                bool useSplitChains = false;
+
                 double srcSize = st.desiredSize;
                 // Inherit finer cap size from any adjacent ManualSweep on source/target cap.
                 for (int cid : {src, dst}) {
@@ -773,10 +1286,98 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                         srcSize = std::min(srcSize, choices.value(oid).sweep.sourceSize);
                     }
                 }
-                const double layers = fixedLayers > 0 ? double(fixedLayers) : std::ceil(distance / srcSize);
+
+                if (chainInfo.clean && chainInfo.hasSplitChain) {
+                    useSplitChains = true;
+                    vertical = chainInfo.allVerticalEdges;
+                    for (int edge : vertical) {
+                        const auto [count, bias] = input.edgeSegments.value(edge, {0, 1.0});
+                        const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
+                        if (std::abs(bias - 1.0) > 1.0e-12 || (count > 0 && planned > 0 && count != planned)) {
+                            conflictingEdge = edge;
+                            break;
+                        }
+                    }
+                    if (!conflictingEdge) {
+                        for (int ci = 0; ci < chainInfo.chains.size(); ++ci) {
+                            const auto& ch = chainInfo.chains[ci];
+                            minChainLayers = std::max(minChainLayers, int(ch.size()));
+                            int fixedSum = 0;
+                            int freeCount = 0;
+                            for (int edge : ch) {
+                                const int count = input.edgeSegments.value(edge, {0, 1.0}).first;
+                                const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
+                                const int prescribed = count > 0 ? count : planned;
+                                if (prescribed > 0) fixedSum += prescribed;
+                                else ++freeCount;
+                            }
+                            if (freeCount == 0) {
+                                if (fixedLayers > 0 && fixedLayers != fixedSum) {
+                                    conflictingEdge = ch.first();
+                                    break;
+                                }
+                                fixedLayers = fixedSum;
+                            } else {
+                                minChainLayers = std::max(minChainLayers, fixedSum + freeCount);
+                            }
+                        }
+                    }
+                    if (!conflictingEdge && fixedLayers > 0 && fixedLayers < minChainLayers)
+                        conflictingEdge = vertical.isEmpty() ? 1 : vertical.first();
+                } else {
+                    vertical = layerEdges(solids(id), faces(src), faces(dst), edges);
+                    for (int edge : vertical) {
+                        const auto [count, bias] = input.edgeSegments.value(edge, {0, 1.0});
+                        const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
+                        const int prescribed = count > 0 ? count : planned;
+                        if (std::abs(bias - 1.0) > 1.0e-12 ||
+                            (count > 0 && planned > 0 && count != planned) ||
+                            (fixedLayers > 0 && prescribed > 0 && fixedLayers != prescribed)) {
+                            conflictingEdge = edge;
+                            break;
+                        }
+                        if (prescribed > 0) fixedLayers = prescribed;
+                    }
+                }
+                if (conflictingEdge) {
+                    lastReason = QStringLiteral("共享边或已设置的边 %1 的分段数、偏置与扫掠层数冲突。").arg(conflictingEdge);
+                    continue;
+                }
+                const double layers = fixedLayers > 0
+                    ? double(fixedLayers)
+                    : double(std::max(minChainLayers, int(std::ceil(distance / srcSize))));
                 if (!std::isfinite(layers) || layers < 1.0 || layers > maximumLayers) {
                     lastReason = QStringLiteral("预计扫掠层数超过上限，请调整网格尺寸。");
                     continue;
+                }
+                if (useSplitChains) {
+                    const int targetTotal = int(layers);
+                    bool allocOk = true;
+                    for (int ci = 0; ci < chainInfo.chains.size() && allocOk; ++ci) {
+                        const auto& ch = chainInfo.chains[ci];
+                        QVector<int> fixedVec(ch.size(), 0);
+                        for (int k = 0; k < ch.size(); ++k) {
+                            const int count = input.edgeSegments.value(ch[k], {0, 1.0}).first;
+                            const int planned = mappedOrPlannedEdgeDivs.value(ch[k], 0);
+                            fixedVec[k] = count > 0 ? count : planned;
+                        }
+                        QVector<int> allocated;
+                        if (!detail::allocateChainSegments(chainInfo.chainLengths[ci], targetTotal, fixedVec, allocated)) {
+                            allocOk = false;
+                            break;
+                        }
+                        for (int k = 0; k < ch.size(); ++k) {
+                            if (splitEdgeDivs.contains(ch[k]) && splitEdgeDivs.value(ch[k]) != allocated[k]) {
+                                allocOk = false;
+                                break;
+                            }
+                            splitEdgeDivs.insert(ch[k], allocated[k]);
+                        }
+                    }
+                    if (!allocOk) {
+                        lastReason = QStringLiteral("分段垂直侧边链的分段分配与固定边界条件冲突。");
+                        continue;
+                    }
                 }
                 QVector3D dir = directionBetween(faces(src), faces(dst));
                 if (dir.lengthSquared() < 1.0e-12f)
@@ -829,6 +1430,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 opt.planarSource = candidate.value(QStringLiteral("sourcePlanar"), true).toBool();
                 opt.direction = dir;
                 opt.verticalEdges = vertical;
+                opt.verticalEdgeDivs = std::move(splitEdgeDivs);
+                opt.hasSplitVertical = useSplitChains;
                 st.sweepOptions.push_back(std::move(opt));
             }
         }
@@ -859,7 +1462,9 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
         // Check shared vertical layer edges.
         QSet<int> bVert(b.verticalEdges.begin(), b.verticalEdges.end());
         for (int e : a.verticalEdges) {
-            if (bVert.contains(e) && a.plannedLayers != b.plannedLayers)
+            const int divA = a.verticalEdgeDivs.value(e, a.plannedLayers);
+            const int divB = b.verticalEdgeDivs.value(e, b.plannedLayers);
+            if (bVert.contains(e) && divA != divB)
                 return false;
         }
         return true;
@@ -882,7 +1487,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             // Check shared vertical edges against already-committed sweeps (which need not be face neighbors).
             if (ok) {
                 for (int e : opts[k].verticalEdges) {
-                    if (layersByEdge.contains(e) && layersByEdge.value(e) != opts[k].plannedLayers) {
+                    const int divE = opts[k].verticalEdgeDivs.value(e, opts[k].plannedLayers);
+                    if (layersByEdge.contains(e) && layersByEdge.value(e) != divE) {
                         ok = false;
                         break;
                     }
@@ -947,7 +1553,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
         chosenSweepOpts.insert(pickId, chosen);
         states[pickId].committedSweep = true;
         for (int e : chosen.verticalEdges)
-            layersByEdge.insert(e, chosen.plannedLayers);
+            layersByEdge.insert(e, chosen.verticalEdgeDivs.value(e, chosen.plannedLayers));
     }
 
     // Unify sourceSize along connected Prism_3D sweep chains (cap-to-cap connections).
@@ -983,7 +1589,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                         break;
                     }
                 }
-                if (!hasHard) {
+                if (!hasHard && !opt.hasSplitVertical) {
                     const int newLayers = std::max(1, int(std::ceil(opt.distance / unifiedSize)));
                     if (newLayers <= maximumLayers)
                         opt.plannedLayers = newLayers;
@@ -1037,6 +1643,12 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             sweepReq.quadrangleSource = 1;
             sweepReq.tolerance = request.tolerance;
             sweeps.push_back(sweepReq);
+            if (plannedEdgeSegments && opt.hasSplitVertical) {
+                for (auto itDiv = opt.verticalEdgeDivs.constBegin(); itDiv != opt.verticalEdgeDivs.constEnd(); ++itDiv) {
+                    if (!plannedEdgeSegments->contains(itDiv.key()))
+                        plannedEdgeSegments->insert(itDiv.key(), {itDiv.value(), 1.0});
+                }
+            }
         } else if (st.isRadialPrism) {
             row.method = SmeshAutoMethod::RadialPrism;
             const double thick = st.radialThickness > 1.0e-9 ? st.radialThickness : st.desiredSize;
