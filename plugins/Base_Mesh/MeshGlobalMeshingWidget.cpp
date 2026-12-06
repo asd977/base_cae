@@ -989,6 +989,7 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
 
 
     bool incrementalMerge = false;
+    bool conformalIncremental = false;
     QSet<int> incrementalSolidIds;
     QString incrementalDomainName;
     if(auto* controller=dynamic_cast<MeshModuleController*>(ServiceRegistry::instance().getService<MeshModuleControllerService>())) {
@@ -1025,78 +1026,93 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
                 fail(tr("该体网格设置未选择任何几何体，请先勾选几何范围。"));
                 return;
             }
-            incrementalMerge = true;
             incrementalDomainName = targetSub.name;
-            p.allGeometry = false;
-            p.geometryScope.clear();
-            for (int sid : targetSub.entityIds) {
-                incrementalSolidIds.insert(sid);
-                p.geometryScope.push_back({3, sid, 0});
-            }
+            const int totalModelSolids = preService ? preService->listEntityIds(3).size() : 0;
+            conformalIncremental =
+                (p.autoPartition || p.automaticSweep || !p.workflow.sweeps.isEmpty()) &&
+                totalModelSolids > targetSub.entityIds.size();
             p.workflow.computeSubmeshUuid.clear();
 
-            // Keep only the target submesh and its descendant child submeshes.
-            QSet<QString> keptUuids{targetSub.uuid};
-            bool added = true;
-            while (added) {
-                added = false;
-                for (const auto& sub : p.workflow.submeshes) {
-                    if (!keptUuids.contains(sub.uuid) && keptUuids.contains(sub.parentUuid)) {
-                        keptUuids.insert(sub.uuid);
-                        added = true;
+            if (conformalIncremental) {
+                // Unify conformal incremental remeshing onto the full persistent native SMESH_Mesh
+                // session so modified/adjacent domains stay node-conformal and untouched domains
+                // are retained without destructive VTK replacement.
+                for (int sid : targetSub.entityIds)
+                    incrementalSolidIds.insert(sid);
+                appendLog(tr("开始原生共形增量更新：「%1」（%2 个几何体，复用持久化父网格并保持共享界面共节点）…")
+                              .arg(incrementalDomainName).arg(targetSub.entityIds.size()));
+            } else {
+                incrementalMerge = true;
+                p.allGeometry = false;
+                p.geometryScope.clear();
+                for (int sid : targetSub.entityIds) {
+                    incrementalSolidIds.insert(sid);
+                    p.geometryScope.push_back({3, sid, 0});
+                }
+
+                // Keep only the target submesh and its descendant child submeshes.
+                QSet<QString> keptUuids{targetSub.uuid};
+                bool added = true;
+                while (added) {
+                    added = false;
+                    for (const auto& sub : p.workflow.submeshes) {
+                        if (!keptUuids.contains(sub.uuid) && keptUuids.contains(sub.parentUuid)) {
+                            keptUuids.insert(sub.uuid);
+                            added = true;
+                        }
                     }
                 }
-            }
-            QVector<SmeshSubmeshSettings> filteredSubs;
-            for (auto sub : p.workflow.submeshes) {
-                if (!keptUuids.contains(sub.uuid)) continue;
-                if (sub.uuid == targetSub.uuid) sub.parentUuid = p.workflow.meshUuid;
-                filteredSubs.push_back(std::move(sub));
-            }
-            p.workflow.submeshes = std::move(filteredSubs);
-
-            QVector<SmeshRegionalMethodSettings> filteredMethods;
-            for (const auto& rm : p.workflow.regionalMethods)
-                if (incrementalSolidIds.contains(rm.volume.entityId)) filteredMethods.push_back(rm);
-            p.workflow.regionalMethods = std::move(filteredMethods);
-
-            QVector<SmeshSweepSettings> filteredSweeps;
-            for (const auto& sw : p.workflow.sweeps)
-                if (!sw.partitionRegion && incrementalSolidIds.contains(sw.volume.entityId))
-                    filteredSweeps.push_back(sw);
-            p.workflow.sweeps = std::move(filteredSweeps);
-
-            QVector<SmeshPartitionSettings> filteredParts;
-            for (const auto& pt : p.workflow.partitions)
-                if (pt.targetVolumeUiId <= 0 || incrementalSolidIds.contains(pt.targetVolumeUiId))
-                    filteredParts.push_back(pt);
-            p.workflow.partitions = std::move(filteredParts);
-
-            QVector<SmeshEntityReference> filteredExcl;
-            for (const auto& ex : p.autoDecomposeExcluded)
-                if (ex.dimension != 3 || incrementalSolidIds.contains(ex.entityId))
-                    filteredExcl.push_back(ex);
-            p.autoDecomposeExcluded = std::move(filteredExcl);
-
-            if (!p.localSizeControls.isEmpty()) {
-                QSet<int> ownedEdges, ownedFaces;
-                for (int sid : incrementalSolidIds) {
-                    for (const auto& s : preService->entitySubshapeIds(3, sid, 2))
-                        ownedFaces.insert(s.toInt());
-                    for (const auto& s : preService->entitySubshapeIds(3, sid, 1))
-                        ownedEdges.insert(s.toInt());
+                QVector<SmeshSubmeshSettings> filteredSubs;
+                for (auto sub : p.workflow.submeshes) {
+                    if (!keptUuids.contains(sub.uuid)) continue;
+                    if (sub.uuid == targetSub.uuid) sub.parentUuid = p.workflow.meshUuid;
+                    filteredSubs.push_back(std::move(sub));
                 }
-                QVector<SmeshLocalSizeControl> filteredCtrls;
-                for (const auto& c : p.localSizeControls) {
-                    if ((c.dimension == 3 && incrementalSolidIds.contains(c.entityId)) ||
-                        (c.dimension == 2 && ownedFaces.contains(c.entityId)) ||
-                        (c.dimension == 1 && ownedEdges.contains(c.entityId)))
-                        filteredCtrls.push_back(c);
+                p.workflow.submeshes = std::move(filteredSubs);
+
+                QVector<SmeshRegionalMethodSettings> filteredMethods;
+                for (const auto& rm : p.workflow.regionalMethods)
+                    if (incrementalSolidIds.contains(rm.volume.entityId)) filteredMethods.push_back(rm);
+                p.workflow.regionalMethods = std::move(filteredMethods);
+
+                QVector<SmeshSweepSettings> filteredSweeps;
+                for (const auto& sw : p.workflow.sweeps)
+                    if (!sw.partitionRegion && incrementalSolidIds.contains(sw.volume.entityId))
+                        filteredSweeps.push_back(sw);
+                p.workflow.sweeps = std::move(filteredSweeps);
+
+                QVector<SmeshPartitionSettings> filteredParts;
+                for (const auto& pt : p.workflow.partitions)
+                    if (pt.targetVolumeUiId <= 0 || incrementalSolidIds.contains(pt.targetVolumeUiId))
+                        filteredParts.push_back(pt);
+                p.workflow.partitions = std::move(filteredParts);
+
+                QVector<SmeshEntityReference> filteredExcl;
+                for (const auto& ex : p.autoDecomposeExcluded)
+                    if (ex.dimension != 3 || incrementalSolidIds.contains(ex.entityId))
+                        filteredExcl.push_back(ex);
+                p.autoDecomposeExcluded = std::move(filteredExcl);
+
+                if (!p.localSizeControls.isEmpty()) {
+                    QSet<int> ownedEdges, ownedFaces;
+                    for (int sid : incrementalSolidIds) {
+                        for (const auto& s : preService->entitySubshapeIds(3, sid, 2))
+                            ownedFaces.insert(s.toInt());
+                        for (const auto& s : preService->entitySubshapeIds(3, sid, 1))
+                            ownedEdges.insert(s.toInt());
+                    }
+                    QVector<SmeshLocalSizeControl> filteredCtrls;
+                    for (const auto& c : p.localSizeControls) {
+                        if ((c.dimension == 3 && incrementalSolidIds.contains(c.entityId)) ||
+                            (c.dimension == 2 && ownedFaces.contains(c.entityId)) ||
+                            (c.dimension == 1 && ownedEdges.contains(c.entityId)))
+                            filteredCtrls.push_back(c);
+                    }
+                    p.localSizeControls = std::move(filteredCtrls);
                 }
-                p.localSizeControls = std::move(filteredCtrls);
+                appendLog(tr("开始单域增量划分：「%1」（%2 个几何体）…")
+                              .arg(incrementalDomainName).arg(incrementalSolidIds.size()));
             }
-            appendLog(tr("开始单域增量划分：「%1」（%2 个几何体）…")
-                          .arg(incrementalDomainName).arg(incrementalSolidIds.size()));
         } else if (!m_computeSubmeshUuid.isEmpty() && (p.automaticSweep || !p.workflow.sweeps.isEmpty()))
             appendLog(tr("已应用区域网格设置，将重新生成整体网格以保持共享界面连接。"));
         else p.workflow.computeSubmeshUuid = m_computeSubmeshUuid;
@@ -1239,7 +1255,7 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
     auto workerTimer = std::make_shared<QElapsedTimer>();
     connect(worker, &MeshGlobalWorker::finishedOK, this,
             [this, cancelled, output, taskPanel, automatic = p.automaticSweep, geometryPath, sourceModified, sourceBytes,
-             incrementalMerge, incrementalSolidIds, incrementalDomainName, geometryStamp, totalTimer, workerTimer]
+             incrementalMerge, conformalIncremental, incrementalSolidIds, incrementalDomainName, geometryStamp, totalTimer, workerTimer]
             (const QString& vtk, const QString& nas, vtkSmartPointer<vtkUnstructuredGrid> grid)
             {
                 if (cancelled->load())
@@ -1259,7 +1275,9 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
                 }
                 appendLog(incrementalMerge
                     ? tr("域「%1」增量划分完成，正在合并显示。").arg(incrementalDomainName)
-                    : QStringLiteral("网格生成完成。"));
+                    : conformalIncremental
+                        ? tr("域「%1」共形增量更新完成，正在刷新显示。").arg(incrementalDomainName)
+                        : QStringLiteral("网格生成完成。"));
                 if (taskPanel) taskPanel->setMessage(tr("网格生成完成，正在更新显示。"));
 
                 auto* service =
@@ -1270,11 +1288,18 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
                     importTimer.start();
                     QString err;
                     auto* controller = dynamic_cast<MeshModuleController*>(service);
-                    const bool imported = (controller && incrementalMerge)
-                        ? controller->mergeGeneratedSmeshGrid(std::move(grid), vtk, incrementalSolidIds, geometryStamp, &err)
-                        : controller
-                            ? controller->importGeneratedSmeshGrid(std::move(grid), vtk, &err, geometryStamp)
-                            : service->importGeneratedSmeshMesh(vtk, &err);
+                    bool imported = false;
+                    if (conformalIncremental && controller && controller->hasMeshGrid() &&
+                        (geometryStamp.isEmpty() || controller->meshGeometryStamp() != geometryStamp)) {
+                        err = tr("无法确认现有网格与当前几何的域对应关系，原网格已保留。请先重新生成整体网格。");
+                        imported = false;
+                    } else {
+                        imported = (controller && incrementalMerge)
+                            ? controller->mergeGeneratedSmeshGrid(std::move(grid), vtk, incrementalSolidIds, geometryStamp, &err)
+                            : controller
+                                ? controller->importGeneratedSmeshGrid(std::move(grid), vtk, &err, geometryStamp)
+                                : service->importGeneratedSmeshMesh(vtk, &err);
+                    }
                     const qint64 importMs = importTimer.elapsed();
                     if (!imported)
                     {
@@ -1290,8 +1315,8 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
                                       .arg(importMs)
                                       .arg(totalTimer->elapsed()));
                         if (taskPanel)
-                            taskPanel->setMessage(incrementalMerge
-                                ? tr("域「%1」已增量合并到当前网格，可切换到网格视图查看。").arg(incrementalDomainName)
+                            taskPanel->setMessage((incrementalMerge || conformalIncremental)
+                                ? tr("域「%1」已增量更新到当前网格，可切换到网格视图查看。").arg(incrementalDomainName)
                                 : tr("网格已生成并导入，可切换到网格视图查看。"));
                     }
                 }

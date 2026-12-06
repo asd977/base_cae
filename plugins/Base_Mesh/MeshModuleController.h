@@ -63,6 +63,8 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     bool mergeGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> subGrid, const QString& vtkPath,
                                  const QSet<int>& replacedSolidIds, const QString& geometryStamp,
                                  QString* errMsg = nullptr);
+    bool hasMeshGrid() const;
+    const QString& meshGeometryStamp() const { return m_meshGeometryStamp; }
 
     MshPickMap mshPickMapSolid();
     QString matypePhysicalName(int matype, int dim = 3) const override;

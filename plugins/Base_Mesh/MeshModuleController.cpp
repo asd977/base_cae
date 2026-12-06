@@ -4939,6 +4939,11 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
     return true;
 }
 
+bool MeshModuleController::hasMeshGrid() const
+{
+    return m_hasGrid && m_importedGrid && m_importedGrid->GetNumberOfCells() > 0;
+}
+
 bool MeshModuleController::mergeGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructuredGrid> subGrid,
                                                    const QString& vtkPath,
                                                    const QSet<int>& replacedSolidIds,

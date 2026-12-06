@@ -67,7 +67,8 @@ function(cae_add_base_plugin plugin_dir)
     # QLibrary; compiling SMESHBridge.cpp into Base_Mesh as well would require
     # the native SMESH SDK in the UI plugin and duplicate the bridge exports.
     if(plugin_dir STREQUAL "Base_Mesh")
-        list(FILTER _sources EXCLUDE REGEX "/tools/SMESHBridge\\.cpp$")
+        list(FILTER _headers EXCLUDE REGEX "/tools/smesh_bridge/")
+        list(FILTER _sources EXCLUDE REGEX "/tools/(SMESHBridge\\.cpp|smesh_bridge/)")
     endif()
 
     if(plugin_dir STREQUAL "Base_ProjectManager")

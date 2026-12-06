@@ -12,6 +12,7 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepOffsetAPI_MakePipe.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -2932,6 +2933,182 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
                       << " ms, pass2=" << t2Ms << " ms, kept=2/4, bad=0, hex="
                       << res1.elements.hexahedra << "==" << res2.elements.hexahedra
                       << ", tet=" << res1.elements.tetrahedra << "->" << res2.elements.tetrahedra << std::endl;
+
+            // Cross-Temp-Dir UI cache hit + sweep invalidation + cancel recovery checks
+            const QString jobADir = work.filePath(QStringLiteral("job-temp-A"));
+            const QString jobBDir = work.filePath(QStringLiteral("job-temp-B"));
+            check(QDir().mkpath(jobADir) && QDir().mkpath(jobBDir), "Create jobA/jobB temp dirs");
+            const QString brepA = jobADir + QStringLiteral("/input_conformal.brep");
+            const QString brepB = jobBDir + QStringLiteral("/input_conformal.brep");
+            const QString vtkA = jobADir + QStringLiteral("/mesh.vtk");
+            const QString vtkB = jobBDir + QStringLiteral("/mesh.vtk");
+            check(QFile::copy(brepPath, brepA) && QFile::copy(brepPath, brepB),
+                  "Copy identical BREP into jobA and jobB");
+
+            auto runDirPass = [&](const QString& bPath, const QString& vPath, double sizeBox4,
+                                  int sweepFineness, CaeSMESHMixedResult& outRes,
+                                  std::vector<std::string>& outLogs) -> int {
+                const QByteArray bUtf8 = bPath.toUtf8();
+                const QByteArray vUtf8 = vPath.toUtf8();
+                CaeSMESHSweepRequest swCopy = sw;
+                swCopy.brepPathUtf8 = bUtf8.constData();
+                swCopy.vtkPathUtf8 = vUtf8.constData();
+                const CaeSMESHLocalSizeControl localCtrls[3] = {
+                    {3, 3.0, 2}, {3, 3.5, 3}, {3, sizeBox4, 4}
+                };
+                CaeSMESHScopedNetgenControl sweepCtrl{};
+                sweepCtrl.solidShapeIndex = 1;
+                sweepCtrl.fineness = sweepFineness;
+                sweepCtrl.surfaceCurvature = -1;
+                sweepCtrl.optimize = -1;
+                sweepCtrl.automaticMinSize = -1;
+
+                CaeSMESHScopedMixedRequest req{};
+                req.preferHex = 1;
+                req.parameters.brepPathUtf8 = bUtf8.constData();
+                req.parameters.vtkPathUtf8 = vUtf8.constData();
+                req.parameters.sweeps = &swCopy;
+                req.parameters.volumeUiIds = &uiId1;
+                req.parameters.sweepCount = 1;
+                req.parameters.meshSize = 4.0;
+                req.parameters.tolerance = 1.0e-6;
+                req.parameters.localSizes = localCtrls;
+                req.parameters.localSizeCount = 3;
+                req.parameters.netgenMinSize = 0.2;
+                req.parameters.netgenFineness = 2;
+                req.parameters.netgenSurfaceCurvature = 1;
+                req.parameters.netgenOptimize = 1;
+                req.parameters.netgenGrowthRate = 0.3;
+                req.parameters.netgenNbSegPerEdge = 1.0;
+                req.parameters.netgenNbSegPerRadius = 2.0;
+                if (sweepFineness >= 0) {
+                    req.scopedNetgenControls = &sweepCtrl;
+                    req.scopedNetgenCount = 1;
+                }
+                outLogs.clear();
+                req.parameters.progressContext = &outLogs;
+                req.parameters.progress = [](void* ctx, const char* msg) {
+                    if (ctx && msg) static_cast<std::vector<std::string>*>(ctx)->emplace_back(msg);
+                };
+                using MixedWithScopedFn = decltype(&cae_smesh_mixed_with_scoped);
+                auto mixedWithScoped = reinterpret_cast<MixedWithScopedFn>(lib.resolve("cae_smesh_mixed_with_scoped"));
+                check(mixedWithScoped != nullptr, "Resolve cae_smesh_mixed_with_scoped");
+                char errBuf[2048] = {};
+                return mixedWithScoped(&req, &outRes, errBuf, sizeof(errBuf));
+            };
+
+            CaeSMESHMixedResult resA{}, resB{}, resSw{}, resRec{};
+            std::vector<std::string> logsA, logsB, logsSw, logsCancel, logsRec;
+            check(runDirPass(brepA, vtkA, 4.0, -1, resA, logsA) == 0, "Cross-dir pass A failed");
+            check(runDirPass(brepB, vtkB, 1.8, -1, resB, logsB) == 0, "Cross-dir pass B failed");
+            bool crossDirHit = false, sawSolidStats = false;
+            for (const auto& l : logsB) {
+                if (l.find("[SMESH ConformalSession] 复用持久化父 Mesh") != std::string::npos &&
+                    l.find("仅增量重算 2 个受影响 Tet 域") != std::string::npos)
+                    crossDirHit = true;
+                if (l.find("[SMESH SolidStats]") != std::string::npos)
+                    sawSolidStats = true;
+            }
+            check(crossDirHit, "Different temp-dir paths with identical BREP failed to reuse ConformalSession");
+            check(sawSolidStats, "Expected [SMESH SolidStats] per-solid telemetry");
+            check(resB.badInterfaceElements == 0 && resB.elements.hexahedra == resA.elements.hexahedra,
+                  "Cross-dir incremental update failed conformity or altered Sweep hexes");
+
+            // Sweep source fineness change must invalidate topologyKey (no stale sweep reuse)
+            check(runDirPass(brepB, vtkB, 1.8, 4, resSw, logsSw) == 0, "Sweep fineness change rebuild failed");
+            bool sweepFalselyReused = false;
+            for (const auto& l : logsSw) {
+                if (l.find("[SMESH ConformalSession] 复用持久化父 Mesh") != std::string::npos)
+                    sweepFalselyReused = true;
+            }
+            check(!sweepFalselyReused, "Changing sweep scopedNetgen fineness falsely reused ConformalSession");
+            check(resSw.badInterfaceElements == 0, "Sweep rebuild failed conformity");
+
+            // Cancel before compute AND mid-incremental session then reset and verify clean recovery
+            using ResetCancelFn = decltype(&cae_smesh_reset_cancel);
+            using RequestCancelFn = decltype(&cae_smesh_request_cancel);
+            auto resetCancelFn = reinterpret_cast<ResetCancelFn>(lib.resolve("cae_smesh_reset_cancel"));
+            auto reqCancelFn = reinterpret_cast<RequestCancelFn>(lib.resolve("cae_smesh_request_cancel"));
+            check(resetCancelFn && reqCancelFn, "Resolve cancel API");
+            reqCancelFn();
+            const int preCancelStatus = runDirPass(brepB, vtkB, 1.5, 4, resRec, logsCancel);
+            resetCancelFn();
+            check(preCancelStatus != 0, "Pre-cancelled ConformalSession incremental call must fail");
+
+            // Now ensure a session is active, then cancel MID-INCREMENTAL right after dirty submeshes are cleaned
+            check(runDirPass(brepB, vtkB, 1.8, 4, resSw, logsSw) == 0, "Warmup session before mid-incremental cancel");
+            {
+                const QByteArray bUtf8 = brepB.toUtf8();
+                const QByteArray vUtf8 = vtkB.toUtf8();
+                CaeSMESHSweepRequest swCopy = sw;
+                swCopy.brepPathUtf8 = bUtf8.constData();
+                swCopy.vtkPathUtf8 = vUtf8.constData();
+                const CaeSMESHLocalSizeControl localCtrls[3] = {
+                    {3, 3.0, 2}, {3, 3.5, 3}, {3, 1.4, 4}
+                };
+                CaeSMESHScopedNetgenControl sweepCtrl{};
+                sweepCtrl.solidShapeIndex = 1;
+                sweepCtrl.fineness = 4;
+                sweepCtrl.surfaceCurvature = -1;
+                sweepCtrl.optimize = -1;
+                sweepCtrl.automaticMinSize = -1;
+                struct MidCancelCtx {
+                    std::vector<std::string>* logs;
+                    RequestCancelFn reqCancel;
+                    bool triggered = false;
+                } midCtx{&logsCancel, reqCancelFn, false};
+                logsCancel.clear();
+                CaeSMESHScopedMixedRequest midReq{};
+                midReq.preferHex = 1;
+                midReq.parameters.brepPathUtf8 = bUtf8.constData();
+                midReq.parameters.vtkPathUtf8 = vUtf8.constData();
+                midReq.parameters.sweeps = &swCopy;
+                midReq.parameters.volumeUiIds = &uiId1;
+                midReq.parameters.sweepCount = 1;
+                midReq.parameters.meshSize = 4.0;
+                midReq.parameters.tolerance = 1.0e-6;
+                midReq.parameters.localSizes = localCtrls;
+                midReq.parameters.localSizeCount = 3;
+                midReq.parameters.netgenMinSize = 0.2;
+                midReq.parameters.netgenFineness = 2;
+                midReq.parameters.netgenSurfaceCurvature = 1;
+                midReq.parameters.netgenOptimize = 1;
+                midReq.parameters.netgenGrowthRate = 0.3;
+                midReq.parameters.netgenNbSegPerEdge = 1.0;
+                midReq.parameters.netgenNbSegPerRadius = 2.0;
+                midReq.scopedNetgenControls = &sweepCtrl;
+                midReq.scopedNetgenCount = 1;
+                midReq.parameters.progressContext = &midCtx;
+                midReq.parameters.progress = [](void* ctx, const char* msg) {
+                    if (!ctx || !msg) return;
+                    auto* mc = static_cast<MidCancelCtx*>(ctx);
+                    mc->logs->emplace_back(msg);
+                    if (!mc->triggered &&
+                        (std::string(msg).find("[SMESH SizeField]") != std::string::npos ||
+                         std::string(msg).find("[SMESH SubMesh]") != std::string::npos)) {
+                        mc->triggered = true;
+                        mc->reqCancel();
+                    }
+                };
+                using MixedWithScopedFn = decltype(&cae_smesh_mixed_with_scoped);
+                auto mixedWithScoped = reinterpret_cast<MixedWithScopedFn>(lib.resolve("cae_smesh_mixed_with_scoped"));
+                char errBuf[2048] = {};
+                const int midCancelStatus = mixedWithScoped(&midReq, &resRec, errBuf, sizeof(errBuf));
+                resetCancelFn();
+                if (!midCtx.triggered || midCancelStatus == 0) {
+                    std::cerr << "DEBUG mid-incremental cancel: triggered=" << midCtx.triggered
+                              << " status=" << midCancelStatus << " err=" << errBuf
+                              << " logs=" << logsCancel.size() << "\n";
+                    for (const auto& dl : logsCancel) std::cerr << "  " << dl << "\n";
+                }
+                check(midCtx.triggered && midCancelStatus != 0,
+                      "Mid-incremental ConformalSession cancel must abort cleanly");
+            }
+            check(runDirPass(brepB, vtkB, 1.5, 4, resRec, logsRec) == 0,
+                  "Post-cancel ConformalSession recovery failed");
+            check(resRec.badInterfaceElements == 0 && resRec.elements.hexahedra > 0 && resRec.elements.tetrahedra > 0,
+                  "Post-cancel ConformalSession recovery invalid mesh");
+            std::cout << "PASS [SmallCase 10b+]: cross-temp-dir cache hit, sweep invalidation, SolidStats & mid-incremental cancel recovery verified" << std::endl;
         }
     }
 
@@ -3150,6 +3327,106 @@ static void checkImmediateNativeCancellation(const QTemporaryDir& work)
     }
 }
 
+static void checkAagFeatureClassification()
+{
+    // 1. 90-degree filleted box -> true G1 fillet edges must be recognized cleanly without false holes
+    TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 100.0, 100.0, 40.0).Shape();
+    BRepFilletAPI_MakeFillet fillet(box);
+    TopTools_IndexedMapOfShape boxEdges;
+    TopExp::MapShapes(box, TopAbs_EDGE, boxEdges);
+    for (int i = 1; i <= boxEdges.Extent(); ++i)
+        fillet.Add(2.0, TopoDS::Edge(boxEdges(i)));
+    fillet.Build();
+    check(fillet.IsDone(), "Build filleted box for AAG test");
+    const auto filletStats = MeshDomainClassifier::analyzeSolid(fillet.Shape(), 1);
+    if (!(filletStats.filletFaceCount >= 1 && filletStats.holeCylCount == 0)) {
+        std::cerr << "DEBUG filletStats: cyl=" << filletStats.cylindricalFaceCount
+                  << " freeform=" << filletStats.freeformFaceCount
+                  << " fillet=" << filletStats.filletFaceCount
+                  << " holeCyl=" << filletStats.holeCylCount
+                  << " extent=" << filletStats.extent << "\n";
+    }
+    check(filletStats.filletFaceCount >= 1 && filletStats.holeCylCount == 0,
+          "90-deg G1 fillet must increment filletFaceCount and not count as holeCylCount");
+
+    // 2. Convex cylindrical boss fused onto box -> must NOT count as concave hole
+    TopoDS_Shape bossed = BRepAlgoAPI_Fuse(
+        BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 60.0, 60.0, 20.0).Shape(),
+        BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(30.0, 30.0, 20.0), gp_Dir(0, 0, 1)), 6.0, 15.0).Shape()).Shape();
+    TopTools_IndexedMapOfShape bossSolids;
+    TopExp::MapShapes(bossed, TopAbs_SOLID, bossSolids);
+    check(bossSolids.Extent() == 1, "Bossed block expected 1 solid");
+    const auto bossStats = MeshDomainClassifier::analyzeSolid(bossSolids(1), 1);
+    check(bossStats.holeCylCount == 0, "Convex cylindrical boss must not be counted as concave hole");
+
+    // 3. Through-hole cut in plate -> must count concave hole and exact radius
+    TopoDS_Shape holed = BRepAlgoAPI_Cut(
+        BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 60.0, 60.0, 12.0).Shape(),
+        BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(30.0, 30.0, -2.0), gp_Dir(0, 0, 1)), 4.0, 16.0).Shape()).Shape();
+    TopTools_IndexedMapOfShape holedSolids;
+    TopExp::MapShapes(holed, TopAbs_SOLID, holedSolids);
+    check(holedSolids.Extent() == 1, "Holed plate expected 1 solid");
+    const auto holeStats = MeshDomainClassifier::analyzeSolid(holedSolids(1), 1);
+    check(holeStats.holeCylCount >= 1 && std::abs(holeStats.minHoleRadius - 4.0) < 1.0e-3,
+          "Through-hole must be detected as concave hole with exact radius");
+
+    // 4. Slotted U-block (narrow empty slot width=2.0, solid walls thickness=19.0)
+    // Must NOT misread the 2.0 empty slot width as wall thickness!
+    TopoDS_Shape uBlock = BRepAlgoAPI_Cut(
+        BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 40.0, 40.0, 40.0).Shape(),
+        BRepPrimAPI_MakeBox(gp_Pnt(19.0, -2.0, 15.0), 2.0, 44.0, 27.0).Shape()).Shape();
+    TopTools_IndexedMapOfShape uSolids;
+    TopExp::MapShapes(uBlock, TopAbs_SOLID, uSolids);
+    check(uSolids.Extent() == 1, "Slotted U-block expected 1 solid");
+    const auto uStats = MeshDomainClassifier::analyzeSolid(uSolids(1), 1);
+    check(uStats.oppositeWallThickness > 10.0,
+          "Empty slot cavity width must not be misclassified as oppositeWallThickness");
+
+    // 5. Thin solid plate (100x100x2) with centered hole -> 5-pt solid check finds true wall thickness 2.0
+    TopoDS_Shape thinPlate = BRepAlgoAPI_Cut(
+        BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 100.0, 100.0, 2.0).Shape(),
+        BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(50.0, 50.0, -1.0), gp_Dir(0, 0, 1)), 5.0, 4.0).Shape()).Shape();
+    TopTools_IndexedMapOfShape thinSolids;
+    TopExp::MapShapes(thinPlate, TopAbs_SOLID, thinSolids);
+    check(thinSolids.Extent() == 1, "Thin holed plate expected 1 solid");
+    const auto thinStats = MeshDomainClassifier::analyzeSolid(thinSolids(1), 1);
+    check(std::abs(thinStats.oppositeWallThickness - 2.0) < 1.0e-3 && thinStats.hasThinWall,
+          "Thin solid plate with centered hole failed oppositeWallThickness/hasThinWall detection");
+
+    // 6. Classification: 12 convex bosses != PerforatedPlate, 8 concave holes == PerforatedPlate
+    TopoDS_Shape bossPlate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 100.0, 80.0, 6.0).Shape();
+    for (int ix = 0; ix < 4; ++ix)
+        for (int iy = 0; iy < 3; ++iy)
+            bossPlate = BRepAlgoAPI_Fuse(
+                bossPlate,
+                BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15.0 + ix * 22.0, 15.0 + iy * 25.0, 6.0),
+                                                gp_Dir(0, 0, 1)), 3.0, 8.0).Shape()).Shape();
+    TopTools_IndexedMapOfShape bpSolids;
+    TopExp::MapShapes(bossPlate, TopAbs_SOLID, bpSolids);
+    const auto bpStats = MeshDomainClassifier::analyzeSolid(bpSolids(1), 1);
+    check(bpStats.domainClass != MeshDomainClass::PerforatedPlate && bpStats.holeCylCount == 0,
+          "Plate with 12 convex bosses must not be misclassified as PerforatedPlate");
+
+    TopoDS_Shape perfPlate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 100.0, 60.0, 6.0).Shape();
+    for (int ix = 0; ix < 4; ++ix)
+        for (int iy = 0; iy < 2; ++iy)
+            perfPlate = BRepAlgoAPI_Cut(
+                perfPlate,
+                BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(15.0 + ix * 22.0, 18.0 + iy * 24.0, -1.0),
+                                                gp_Dir(0, 0, 1)), 3.0, 8.0).Shape()).Shape();
+    TopTools_IndexedMapOfShape ppSolids;
+    TopExp::MapShapes(perfPlate, TopAbs_SOLID, ppSolids);
+    const auto ppStats = MeshDomainClassifier::analyzeSolid(ppSolids(1), 1);
+    check(ppStats.domainClass == MeshDomainClass::PerforatedPlate && ppStats.holeCylCount >= 8,
+          "Plate with 8 concave through-holes must classify as PerforatedPlate");
+
+    std::cout << "PASS: AAG feature classification (fillets=" << filletStats.filletFaceCount
+              << ", holeR=" << holeStats.minHoleRadius
+              << ", uWall=" << uStats.oppositeWallThickness
+              << ", thinWall=" << thinStats.oppositeWallThickness
+              << ", perfHoles=" << ppStats.holeCylCount << ")\n";
+}
+
 int main(int argc,char** argv)
 {
     QCoreApplication app(argc,argv);
@@ -3275,6 +3552,7 @@ int main(int argc,char** argv)
         checkLargePerforatedSteppedParts(work);
         checkDomainClassifierAndIncrementalScheduling(work);
         checkConformalMultiDomainSmallCases(work);
+        checkAagFeatureClassification();
         checkImmediateNativeCancellation(work);
         return 0;
     }catch(const std::exception& ex){std::cerr<<"FAIL: "<<ex.what()<<std::endl;return 1;}

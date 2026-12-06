@@ -8,12 +8,17 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLProp_SLProps.hxx>
+#include <BRepTools.hxx>
+#include <BRep_Tool.hxx>
 #include <GProp_GProps.hxx>
+#include <Geom2d_Curve.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_SurfaceType.hxx>
 #include <TopAbs_ShapeEnum.hxx>
+#include <TopAbs_State.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
@@ -23,9 +28,12 @@
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Dir.hxx>
+#include <gp_Pnt2d.hxx>
 #include <gp_Torus.hxx>
 
 #include <QMap>
@@ -178,13 +186,7 @@ public:
         for (int f = 1; f <= nf; ++f)
         {
             const TopoDS_Face face = TopoDS::Face(faces(f));
-            int wireCount = 0;
-            for (TopExp_Explorer wEx(face, TopAbs_WIRE); wEx.More(); wEx.Next())
-                ++wireCount;
-            if (wireCount > 1)
-                stats.innerHoleCount += (wireCount - 1);
-
-            const BRepAdaptor_Surface surf(face, false);
+            const BRepAdaptor_Surface surf(face, true);
             const GeomAbs_SurfaceType st = surf.GetType();
             faceTypes[std::size_t(f)] = st;
             try
@@ -250,7 +252,116 @@ public:
             }
         }
 
-        // Lightweight AAG classification: distinguish G1-smooth fillet/blend strips from functional holes.
+        // Count only inner wires whose adjacent wall enters the solid (-nLocal) rather than
+        // protruding outward as a convex boss (+nLocal).
+        for (int f = 1; f <= nf; ++f)
+        {
+            const TopoDS_Face face = TopoDS::Face(faces(f));
+            const TopoDS_Wire outerWire = BRepTools::OuterWire(face);
+            const BRepAdaptor_Surface surfLocal(face, true);
+            for (TopExp_Explorer wEx(face, TopAbs_WIRE); wEx.More(); wEx.Next())
+            {
+                const TopoDS_Wire wire = TopoDS::Wire(wEx.Current());
+                if (wire.IsSame(outerWire))
+                    continue;
+                bool protrudesOutward = false;
+                for (TopExp_Explorer eEx(wire, TopAbs_EDGE); eEx.More() && !protrudesOutward; eEx.Next())
+                {
+                    const TopoDS_Edge edge = TopoDS::Edge(eEx.Current());
+                    if (BRep_Tool::Degenerated(edge) || !edgeFaces.Contains(edge))
+                        continue;
+                    gp_Pnt pEdgeMid;
+                    bool hasEdgeMid = false;
+                    try
+                    {
+                        const BRepAdaptor_Curve c(edge);
+                        const double t0 = c.FirstParameter(), t1 = c.LastParameter();
+                        if (std::isfinite(t0) && std::isfinite(t1))
+                        {
+                            pEdgeMid = c.Value(0.5 * (t0 + t1));
+                            hasEdgeMid = true;
+                        }
+                    }
+                    catch (...) {}
+                    if (!hasEdgeMid)
+                        continue;
+
+                    gp_Dir nLocal = faceNormals[std::size_t(f)];
+                    bool hasLocalNormal = faceNormalValid[std::size_t(f)];
+                    try
+                    {
+                        double pf = 0.0, pl = 0.0;
+                        const Handle(Geom2d_Curve) pc = BRep_Tool::CurveOnSurface(edge, face, pf, pl);
+                        if (!pc.IsNull() && std::isfinite(pf) && std::isfinite(pl))
+                        {
+                            const gp_Pnt2d uv = pc->Value(0.5 * (pf + pl));
+                            BRepLProp_SLProps lp(surfLocal, uv.X(), uv.Y(), 1, 1.0e-7);
+                            if (lp.IsNormalDefined())
+                            {
+                                nLocal = lp.Normal();
+                                if (face.Orientation() == TopAbs_REVERSED) nLocal.Reverse();
+                                hasLocalNormal = true;
+                            }
+                        }
+                    }
+                    catch (...) {}
+                    if (!hasLocalNormal)
+                        continue;
+
+                    const TopTools_ListOfShape& adj = edgeFaces.FindFromKey(edge);
+                    for (TopTools_ListIteratorOfListOfShape it(adj); it.More(); it.Next())
+                    {
+                        const int nb = faces.FindIndex(it.Value());
+                        if (nb <= 0 || nb == f || !faceNormalValid[std::size_t(nb)])
+                            continue;
+                        const gp_Vec toAdj(pEdgeMid, faceCenters[std::size_t(nb)]);
+                        if (toAdj.Dot(gp_Vec(nLocal)) > stats.extent * 1.0e-5)
+                        {
+                            protrudesOutward = true;
+                            break;
+                        }
+                    }
+                }
+                if (!protrudesOutward)
+                    ++stats.innerHoleCount;
+            }
+        }
+
+        // Lightweight AAG classification: evaluate shared-edge G1 continuity for fillets,
+        // inward-normal concavity for genuine holes, and solid-interior containment for thin walls.
+        auto edgeBoundaryG1Aligned = [&](int fA, int fB, const TopoDS_Edge& edge, double cosLimit) -> bool {
+            try
+            {
+                const TopoDS_Face faceA = TopoDS::Face(faces(fA));
+                const TopoDS_Face faceB = TopoDS::Face(faces(fB));
+                Standard_Real uA0 = 0.0, uA1 = 0.0, uB0 = 0.0, uB1 = 0.0;
+                const Handle(Geom2d_Curve) pcA = BRep_Tool::CurveOnSurface(edge, faceA, uA0, uA1);
+                const Handle(Geom2d_Curve) pcB = BRep_Tool::CurveOnSurface(edge, faceB, uB0, uB1);
+                if (!pcA.IsNull() && !pcB.IsNull() &&
+                    std::isfinite(uA0) && std::isfinite(uA1) && std::abs(uA1 - uA0) > 1.0e-12 &&
+                    std::isfinite(uB0) && std::isfinite(uB1) && std::abs(uB1 - uB0) > 1.0e-12)
+                {
+                    const gp_Pnt2d uvA = pcA->Value(0.5 * (uA0 + uA1));
+                    const gp_Pnt2d uvB = pcB->Value(0.5 * (uB0 + uB1));
+                    const BRepAdaptor_Surface surfA(faceA, true);
+                    const BRepAdaptor_Surface surfB(faceB, true);
+                    BRepLProp_SLProps propA(surfA, uvA.X(), uvA.Y(), 1, 1.0e-7);
+                    BRepLProp_SLProps propB(surfB, uvB.X(), uvB.Y(), 1, 1.0e-7);
+                    if (propA.IsNormalDefined() && propB.IsNormalDefined())
+                    {
+                        gp_Dir nA = propA.Normal();
+                        gp_Dir nB = propB.Normal();
+                        if (faceA.Orientation() == TopAbs_REVERSED) nA.Reverse();
+                        if (faceB.Orientation() == TopAbs_REVERSED) nB.Reverse();
+                        return nA.Dot(nB) > cosLimit;
+                    }
+                }
+            }
+            catch (...) {}
+            return faceNormalValid[std::size_t(fA)] && faceNormalValid[std::size_t(fB)] &&
+                   faceNormals[std::size_t(fA)].Dot(faceNormals[std::size_t(fB)]) > cosLimit;
+        };
+
         for (int f = 1; f <= nf; ++f)
         {
             const GeomAbs_SurfaceType st = faceTypes[std::size_t(f)];
@@ -266,7 +377,7 @@ public:
             TopExp::MapShapes(faces(f), TopAbs_EDGE, fEdges);
             if (st == GeomAbs_Cylinder && faceNormalValid[std::size_t(f)])
             {
-                const BRepAdaptor_Surface surf(TopoDS::Face(faces(f)), false);
+                const BRepAdaptor_Surface surf(TopoDS::Face(faces(f)), true);
                 if (std::abs(surf.LastUParameter() - surf.FirstUParameter()) > 6.2)
                     isFullLoop = true;
             }
@@ -274,14 +385,16 @@ public:
             {
                 for (int ei = 1; ei <= fEdges.Extent(); ++ei)
                 {
-                    const int ancIdx = edgeFaces.FindIndex(fEdges(ei));
+                    const TopoDS_Edge edge = TopoDS::Edge(fEdges(ei));
+                    if (BRep_Tool::Degenerated(edge)) continue;
+                    const int ancIdx = edgeFaces.FindIndex(edge);
                     if (ancIdx <= 0) continue;
                     const TopTools_ListOfShape& adj = edgeFaces.FindFromIndex(ancIdx);
                     for (TopTools_ListIteratorOfListOfShape it(adj); it.More(); it.Next())
                     {
                         const int nb = faces.FindIndex(it.Value());
                         if (nb <= 0 || nb == f || !faceNormalValid[std::size_t(nb)]) continue;
-                        if (faceNormals[std::size_t(f)].Dot(faceNormals[std::size_t(nb)]) > 0.985)
+                        if (edgeBoundaryG1Aligned(f, nb, edge, 0.985))
                         {
                             ++smoothEdgeCount;
                             break;
@@ -293,17 +406,36 @@ public:
             {
                 ++stats.filletFaceCount;
             }
-            else if (st == GeomAbs_Cylinder)
+            else if (st == GeomAbs_Cylinder && faceNormalValid[std::size_t(f)])
             {
-                ++stats.holeCylCount;
-                stats.minHoleRadius = (stats.minHoleRadius <= 0.0)
-                    ? r : std::min(stats.minHoleRadius, r);
+                bool isConcaveHole = false;
+                try
+                {
+                    const BRepAdaptor_Surface csurf(TopoDS::Face(faces(f)), true);
+                    const gp_Ax1 axis = csurf.Cylinder().Axis();
+                    const gp_Vec axisDir(axis.Direction());
+                    const gp_Vec fromAxis(axis.Location(), faceCenters[std::size_t(f)]);
+                    const gp_Vec radial = fromAxis - axisDir * fromAxis.Dot(axisDir);
+                    isConcaveHole = (radial.Magnitude() > 1.0e-12 &&
+                                     gp_Vec(faceNormals[std::size_t(f)]).Dot(radial) < 0.0);
+                }
+                catch (...) {}
+                if (isConcaveHole)
+                {
+                    ++stats.holeCylCount;
+                    stats.minHoleRadius = (stats.minHoleRadius <= 0.0)
+                        ? r : std::min(stats.minHoleRadius, r);
+                }
             }
         }
 
-        // True opposite-wall thickness between non-adjacent opposing planar faces (AAG check avoids 0-distance edge neighbors).
+        // True opposite-wall thickness between non-adjacent opposing planar faces:
+        // require outward normals pointing away across solid material (signedDist < 0)
+        // and verify the midpoint lies inside the solid (not across an empty slot/cavity).
         if (nf <= 64)
         {
+            const bool canClassifySolid = (shape.ShapeType() == TopAbs_SOLID);
+            const double classTol = std::max(1.0e-6, stats.extent * 1.0e-6);
             double bestThick = 0.0;
             for (int i = 1; i <= nf; ++i)
             {
@@ -334,25 +466,99 @@ public:
                         continue;
                     if (faceNormals[std::size_t(i)].Dot(faceNormals[std::size_t(j)]) > -0.95)
                         continue;
+                    const gp_Dir& n = faceNormals[std::size_t(i)];
+                    const gp_Vec diff(faceCenters[std::size_t(i)], faceCenters[std::size_t(j)]);
+                    const double signedDist = diff.Dot(gp_Vec(n));
+                    if (!(signedDist < -stats.extent * 1.0e-5))
+                        continue;
+                    const double d = -signedDist;
+
+                    std::vector<gp_Pnt> samplesOnI;
                     if (!faceBoxes[std::size_t(i)].IsVoid() && !faceBoxes[std::size_t(j)].IsVoid())
                     {
                         double xj0 = 0, yj0 = 0, zj0 = 0, xj1 = 0, yj1 = 0, zj1 = 0;
                         faceBoxes[std::size_t(j)].Get(xj0, yj0, zj0, xj1, yj1, zj1);
-                        const gp_Dir& n = faceNormals[std::size_t(i)];
                         const double ax = std::abs(n.X()), ay = std::abs(n.Y()), az = std::abs(n.Z());
+                        constexpr double kFracs[5][2] = {{0.5, 0.5}, {0.25, 0.25}, {0.75, 0.75}, {0.25, 0.75}, {0.75, 0.25}};
                         bool overlap2d = true;
                         if (ax >= ay && ax >= az)
-                            overlap2d = (std::min(yi1, yj1) > std::max(yi0, yj0)) && (std::min(zi1, zj1) > std::max(zi0, zj0));
+                        {
+                            const double yLo = std::max(yi0, yj0), yHi = std::min(yi1, yj1);
+                            const double zLo = std::max(zi0, zj0), zHi = std::min(zi1, zj1);
+                            overlap2d = (yHi > yLo) && (zHi > zLo);
+                            if (overlap2d)
+                            {
+                                for (const auto& fr : kFracs)
+                                {
+                                    const double ym = yLo + fr[0] * (yHi - yLo);
+                                    const double zm = zLo + fr[1] * (zHi - zLo);
+                                    const double xm = faceCenters[std::size_t(i)].X() -
+                                        ((ym - faceCenters[std::size_t(i)].Y()) * n.Y() +
+                                         (zm - faceCenters[std::size_t(i)].Z()) * n.Z()) / n.X();
+                                    samplesOnI.emplace_back(xm, ym, zm);
+                                }
+                            }
+                        }
                         else if (ay >= ax && ay >= az)
-                            overlap2d = (std::min(xi1, xj1) > std::max(xi0, xj0)) && (std::min(zi1, zj1) > std::max(zi0, zj0));
+                        {
+                            const double xLo = std::max(xi0, xj0), xHi = std::min(xi1, xj1);
+                            const double zLo = std::max(zi0, zj0), zHi = std::min(zi1, zj1);
+                            overlap2d = (xHi > xLo) && (zHi > zLo);
+                            if (overlap2d)
+                            {
+                                for (const auto& fr : kFracs)
+                                {
+                                    const double xm = xLo + fr[0] * (xHi - xLo);
+                                    const double zm = zLo + fr[1] * (zHi - zLo);
+                                    const double ym = faceCenters[std::size_t(i)].Y() -
+                                        ((xm - faceCenters[std::size_t(i)].X()) * n.X() +
+                                         (zm - faceCenters[std::size_t(i)].Z()) * n.Z()) / n.Y();
+                                    samplesOnI.emplace_back(xm, ym, zm);
+                                }
+                            }
+                        }
                         else
-                            overlap2d = (std::min(xi1, xj1) > std::max(xi0, xj0)) && (std::min(yi1, yj1) > std::max(yi0, yj0));
+                        {
+                            const double xLo = std::max(xi0, xj0), xHi = std::min(xi1, xj1);
+                            const double yLo = std::max(yi0, yj0), yHi = std::min(yi1, yj1);
+                            overlap2d = (xHi > xLo) && (yHi > yLo);
+                            if (overlap2d)
+                            {
+                                for (const auto& fr : kFracs)
+                                {
+                                    const double xm = xLo + fr[0] * (xHi - xLo);
+                                    const double ym = yLo + fr[1] * (yHi - yLo);
+                                    const double zm = faceCenters[std::size_t(i)].Z() -
+                                        ((xm - faceCenters[std::size_t(i)].X()) * n.X() +
+                                         (ym - faceCenters[std::size_t(i)].Y()) * n.Y()) / n.Z();
+                                    samplesOnI.emplace_back(xm, ym, zm);
+                                }
+                            }
+                        }
                         if (!overlap2d)
                             continue;
                     }
-                    const gp_Vec diff(faceCenters[std::size_t(i)], faceCenters[std::size_t(j)]);
-                    const double d = std::abs(diff.Dot(gp_Vec(faceNormals[std::size_t(i)])));
-                    if (std::isfinite(d) && d > stats.extent * 1.0e-5)
+                    else
+                    {
+                        samplesOnI.push_back(faceCenters[std::size_t(i)]);
+                    }
+                    if (canClassifySolid)
+                    {
+                        bool insideMaterial = false;
+                        for (const gp_Pnt& ptOnI : samplesOnI)
+                        {
+                            const gp_Pnt mid = ptOnI.Translated(gp_Vec(n) * (0.5 * signedDist));
+                            BRepClass3d_SolidClassifier classifier(shape, mid, classTol);
+                            if (classifier.State() == TopAbs_IN)
+                            {
+                                insideMaterial = true;
+                                break;
+                            }
+                        }
+                        if (!insideMaterial)
+                            continue;
+                    }
+                    if (std::isfinite(d))
                         bestThick = (bestThick <= 0.0) ? d : std::min(bestThick, d);
                 }
             }
@@ -412,7 +618,9 @@ public:
 
         if (stats.faceCount == 6 && stats.freeformFaceCount == 0)
             stats.domainClass = MeshDomainClass::MappedHex;
-        else if (stats.cylindricalFaceCount >= 12 && stats.planarFaceCount >= 2 && stats.freeformFaceCount <= 2)
+        else if (((stats.holeCylCount >= 6 || stats.innerHoleCount >= 6) ||
+                  (stats.cylindricalFaceCount >= 12 && stats.holeCylCount >= 4)) &&
+                 stats.planarFaceCount >= 2 && stats.freeformFaceCount <= 2)
             stats.domainClass = MeshDomainClass::PerforatedPlate;
         else if (stats.faceCount <= 48 && stats.freeformFaceCount == 0 &&
                  (stats.planarFaceCount >= 2 || stats.cylindricalFaceCount >= 1))
