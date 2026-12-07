@@ -58,7 +58,8 @@ int main(int argc,char** argv)
         request.geometryScope={ref(solids,3,2),ref(solids,3,1)};
         auto together=generate(request);
         check(together.regionCount==2&&together.conformalized&&together.sharedInterfaceCount>0,"Partition was not executed");
-        check(log.join('\n').contains(QStringLiteral("执行 OCC Partition")),"Partition missing from logs");
+        const auto partitionCompleted = QStringLiteral("共享界面整理完成");
+        check(log.join('\n').contains(partitionCompleted),"Shared-interface completion missing from logs");
         std::map<vtkIdType,std::set<int>> owners;
         auto* regions=together.grid->GetCellData()->GetArray("src_part");
         for(vtkIdType i=0;i<together.grid->GetNumberOfCells();++i) {
@@ -76,8 +77,10 @@ int main(int argc,char** argv)
         for(vtkIdType i=0;i<ids->GetNumberOfTuples();++i)check(ids->GetTuple1(i)==2,"Manual partition lost original owner");
         request.workflow={};log.clear();
         request.conformalizeRegions=false;
-        auto separate=generate(request);check(!separate.conformalized,"Disabled Partition still ran");
-        check(!log.join('\n').contains(QStringLiteral("执行 OCC Partition")),"Disabled Partition was logged as executed");
+        request.geometryScope={ref(solids,3,2),ref(solids,3,1)};
+        auto separate=generate(request);
+        check(separate.regionCount==2&&!separate.conformalized,"Disabled Partition changed the selected solids");
+        check(!log.join('\n').contains(partitionCompleted),"Disabled Partition was logged as completed");
         request.geometryScope={ref(solids,3,2)};
         SmeshSubmeshSettings outside;outside.uuid="outside";outside.dimension=3;outside.name="Outside";
         outside.maxSize=2.;outside.entities={ref(solids,3,1)};request.workflow.submeshes={outside};
