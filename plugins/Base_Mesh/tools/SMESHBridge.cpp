@@ -95,6 +95,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <tuple>
 #include <type_traits>
 #include <thread>
@@ -606,8 +607,12 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
     {
         ComputeLock lock;
         const auto bridgeStarted = std::chrono::steady_clock::now();
+        std::mutex notifyMtx;
         const auto notify = [&](const std::string& message) {
-            if (progress) { try { progress(progressContext, message.c_str()); } catch (...) {} }
+            if (progress) {
+                std::lock_guard<std::mutex> lk(notifyMtx);
+                try { progress(progressContext, message.c_str()); } catch (...) {}
+            }
         };
         if (!request || !result) throw std::invalid_argument("Null NETGEN request/result");
         if (surfaceElementLimit < 0) throw std::invalid_argument("Invalid surface element limit");
@@ -1434,12 +1439,40 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             !request->boundaryLayerEnabled && parentSessionCompatible;
         if (parentVolumeDefaults)
             notify(u8"[SMESH父级标准化] 默认 3D 假设绑定父 Mesh；只有实际不同的实体参数才建立 3D SubMesh。");
+        std::vector<SolidExtentDims> solidDims(static_cast<std::size_t>(solids.Extent() + 1));
+        double medianAssemblyMinDim = 0.0;
+        double medianAssemblyMaxDim = 0.0;
+        {
+            std::vector<double> minDs, maxDs;
+            minDs.reserve(static_cast<std::size_t>(solids.Extent()));
+            maxDs.reserve(static_cast<std::size_t>(solids.Extent()));
+            for (int i = 1; i <= solids.Extent(); ++i) {
+                if (!mainSolids.empty() && !mainSolids.count(i)) continue;
+                const SolidExtentDims d = solidBoundingExtents(solids(i));
+                solidDims[static_cast<std::size_t>(i)] = d;
+                if (d.minDim > 0.0) minDs.push_back(d.minDim);
+                if (d.maxDim > 0.0) maxDs.push_back(d.maxDim);
+            }
+            if (!minDs.empty()) {
+                std::sort(minDs.begin(), minDs.end());
+                medianAssemblyMinDim = minDs[minDs.size() / 2];
+            }
+            if (!maxDs.empty()) {
+                std::sort(maxDs.begin(), maxDs.end());
+                medianAssemblyMaxDim = maxDs[maxDs.size() / 2];
+            }
+        }
+        const bool parentAutoMin = automaticMinSize || request->minSize == 0.0;
+        const double effectiveParentMin = parentAutoMin
+            ? computeAutoMinSizeFloor(request->maxSize, request->fineness, request->growthRate,
+                                      medianAssemblyMinDim, medianAssemblyMaxDim)
+            : std::min(request->minSize, request->maxSize);
         NETGENPlugin_Hypothesis_2D* parentSurfaceHyp = nullptr;
         if (splitSurfaceAndVolume && !session->surfaceAlgorithmInstalled) {
             auto* surface = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
             auto* surfaceHyp = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
             surfaceHyp->SetMaxSize(request->maxSize);
-            surfaceHyp->SetMinSize(std::min(request->minSize, request->maxSize));
+            surfaceHyp->SetMinSize(effectiveParentMin);
             applyNetgenFineness(surfaceHyp, request->fineness);
             surfaceHyp->SetOptimize(request->optimize != 0);
             surfaceHyp->SetSurfaceCurvature(request->surfaceCurvature != 0);
@@ -1705,8 +1738,15 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             const int index=solids.FindIndex(target.second.shape);
             if(index>0)priorityMaximum[index]=target.second.target;
         }
-        struct DomainDefault { int index;TopoDS_Shape solid;NETGENPlugin_Hypothesis_2D* hypothesis; };
+        struct DomainDefault {
+            int index;
+            TopoDS_Shape solid;
+            NETGENPlugin_Hypothesis_2D* hypothesis;
+            bool useAutoMinimum = false;
+            double effGrowth = 0.0;
+        };
         std::map<std::string,std::vector<DomainDefault>> domainBatches;
+        std::map<int, double> resolvedSolidAutoMin;
         for(int i:surfaceSolids) {
             // The parent 2D hypothesis already represents this entire uniform
             // surface scope. Adding an equal Solid/group 2D hypothesis would
@@ -1722,12 +1762,11 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             const int fineness=settings && settings->fineness>=0?settings->fineness:request->fineness;
             const bool optimize=settings && settings->optimize>=0?settings->optimize!=0:request->optimize!=0;
             const bool curvature=settings && settings->surfaceCurvature>=0?settings->surfaceCurvature!=0:request->surfaceCurvature!=0;
-            // A Solid-scoped 2D hypothesis must follow the *effective* Solid
-            // minimum, rather than silently using 0 (native automatic). Users
-            // opt into automatic minimum explicitly via the domain/parent
-            // setting, or override it on a particular Face SubMesh.
+            // A Solid-scoped 2D hypothesis follows a COMSOL-aligned COM-bounded
+            // minimum floor when automatic minimum is active, avoiding NETGEN
+            // scanning display triangulation slivers on partitioned interfaces.
             const bool useAutoMinimum = settings && settings->automaticMinSize >= 0
-                ? settings->automaticMinSize != 0 : automaticMinSize;
+                ? settings->automaticMinSize != 0 : parentAutoMin;
             const double minimum = useAutoMinimum ? 0.0
                 : (settings && settings->automaticMinSize >= 0
                     ? settings->manualMinSize : request->minSize);
@@ -1742,29 +1781,72 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             hyp->SetChordalErrorEnabled(precision.chordalErrorEnabled != 0);
             if(precision.chordalErrorEnabled)hyp->SetChordalError(precision.chordalError);
             hyp->SetQuadAllowed(false);
-            std::ostringstream config;config<<std::setprecision(17)<<hyp->GetMaxSize()<<':'<<hyp->GetMinSize()
+            const double effGrowth = (settings && settings->growthRate > 0.0)
+                ? settings->growthRate : hyp->GetGrowthRate();
+            std::ostringstream config;config<<std::setprecision(17)<<hyp->GetMaxSize()<<':'
+                <<(useAutoMinimum?-1.0:hyp->GetMinSize())
                 <<':'<<hyp->GetFineness()<<':'<<hyp->GetGrowthRate()<<':'<<hyp->GetNbSegPerEdge()
                 <<':'<<hyp->GetNbSegPerRadius()<<':'<<hyp->GetOptimize()<<':'<<hyp->GetSurfaceCurvature()
                 <<':'<<hyp->GetChordalErrorEnabled()<<':'<<(hyp->GetChordalErrorEnabled()?hyp->GetChordalError():0.0)
                 <<":comp:"<<solidComponentId[i];
-            domainBatches[config.str()].push_back({i,solid,hyp});
-            notify(std::string(u8"[SMESH整域尺寸] 实体 ")+std::to_string(i)+
-                " SurfaceMax="+std::to_string(hyp->GetMaxSize())+
-                " SurfaceMin="+std::to_string(hyp->GetMinSize())+
-                " Growth="+std::to_string(hyp->GetGrowthRate())+
-                " SegRadius="+std::to_string(hyp->GetNbSegPerRadius())+
-                " Chordal="+(hyp->GetChordalErrorEnabled()?std::to_string(hyp->GetChordalError()):std::string("OFF"))+
-                u8"；表面与体内部使用本域参数，显式面/边规则优先，共享面由原生 Mesh Order 解析。");
+            domainBatches[config.str()].push_back({i,solid,hyp,useAutoMinimum,effGrowth});
         }
         for(const auto& batch:domainBatches) {
             const auto& defaults=batch.second;
+            auto* batchHyp = defaults.front().hypothesis;
+            TopTools_IndexedMapOfShape skin;
+            for(const auto& entry:defaults)TopExp::MapShapes(entry.solid,TopAbs_FACE,skin);
+            if (defaults.front().useAutoMinimum) {
+                std::vector<double> bMinDs, bMaxDs;
+                bMinDs.reserve(defaults.size());
+                bMaxDs.reserve(defaults.size());
+                for (const auto& entry : defaults) {
+                    if (entry.index > 0 && entry.index < int(solidDims.size())) {
+                        const auto& sd = solidDims[static_cast<std::size_t>(entry.index)];
+                        if (sd.minDim > 0.0) bMinDs.push_back(sd.minDim);
+                        if (sd.maxDim > 0.0) bMaxDs.push_back(sd.maxDim);
+                    }
+                }
+                double batchMedianMinDim = medianAssemblyMinDim;
+                double batchMedianMaxDim = medianAssemblyMaxDim;
+                if (!bMinDs.empty()) {
+                    std::sort(bMinDs.begin(), bMinDs.end());
+                    batchMedianMinDim = bMinDs[bMinDs.size() / 2];
+                }
+                if (!bMaxDs.empty()) {
+                    std::sort(bMaxDs.begin(), bMaxDs.end());
+                    batchMedianMaxDim = bMaxDs[bMaxDs.size() / 2];
+                }
+                const double batchMin = computeAutoMinSizeFloor(
+                    batchHyp->GetMaxSize(), static_cast<int>(batchHyp->GetFineness()),
+                    defaults.front().effGrowth, batchMedianMinDim, batchMedianMaxDim);
+                batchHyp->SetMinSize(batchMin);
+                const bool isSlenderBatch = (batchMedianMinDim > 0.0 && batchMedianMaxDim > 0.0 &&
+                    (batchMedianMaxDim / batchMedianMinDim) >= 6.0);
+                if (isSlenderBatch && batchHyp->GetSurfaceCurvature() &&
+                    static_cast<int>(batchHyp->GetFineness()) <= static_cast<int>(NETGENPlugin_Hypothesis::Coarse)) {
+                    bool allPlanar = !skin.IsEmpty();
+                    for (int f = 1; f <= skin.Extent() && allPlanar; ++f) {
+                        const BRepAdaptor_Surface surf(TopoDS::Face(skin(f)), false);
+                        if (surf.GetType() != GeomAbs_Plane)
+                            allPlanar = false;
+                    }
+                    if (allPlanar)
+                        batchHyp->SetSurfaceCurvature(false);
+                }
+                for (const auto& entry : defaults)
+                    resolvedSolidAutoMin[entry.index] = batchMin;
+            }
+            if (!batchHyp->GetOptimize() && solids.Extent() > 1 && skin.Extent() >= 24 &&
+                static_cast<int>(batchHyp->GetFineness()) <= static_cast<int>(NETGENPlugin_Hypothesis::Coarse)) {
+                batchHyp->SetOptimize(true);
+                batchHyp->SetNbSurfOptSteps(std::max(1, batchHyp->GetNbSurfOptSteps()));
+            }
             // This is a 2D algorithm: register its scope as a native FACE group,
             // not as a compound of SOLIDs. In dimension-limited previews the
             // native scheduler sorts Face submeshes; Mesh Order on a Solid
             // compound expands only to Solids and cannot order those Faces.
             // Domain selection remains unchanged; this only binds its skin.
-            TopTools_IndexedMapOfShape skin;
-            for(const auto& entry:defaults)TopExp::MapShapes(entry.solid,TopAbs_FACE,skin);
             TopoDS_Compound group;BRep_Builder builder;builder.MakeCompound(group);
             for(int f=1;f<=skin.Extent();++f)builder.Add(group,skin(f));
             const TopoDS_Shape scope=group;
@@ -1778,9 +1860,16 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             // even when a shared Face inherits finer local parameters.
             auto* algorithm=make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(),gen));
             requireHypothesis(*mesh,scope,*algorithm,"NETGEN domain/group 1D-2D algorithm");
-            requireHypothesis(*mesh,scope,*defaults.front().hypothesis,"NETGEN domain/group surface parameters");
+            requireHypothesis(*mesh,scope,*batchHyp,"NETGEN domain/group surface parameters");
             for(const auto& entry:defaults) {
                 session->surfaceScopes[entry.index]=scope;
+                notify(std::string(u8"[SMESH整域尺寸] 实体 ")+std::to_string(entry.index)+
+                    " SurfaceMax="+std::to_string(batchHyp->GetMaxSize())+
+                    " SurfaceMin="+std::to_string(batchHyp->GetMinSize())+
+                    " Growth="+std::to_string(batchHyp->GetGrowthRate())+
+                    " SegRadius="+std::to_string(batchHyp->GetNbSegPerRadius())+
+                    " Chordal="+(batchHyp->GetChordalErrorEnabled()?std::to_string(batchHyp->GetChordalError()):std::string("OFF"))+
+                    u8"；表面与体内部使用本域参数，显式面/边规则优先，共享面由原生 Mesh Order 解析。");
             }
         }
         std::map<int, NETGENPlugin_Hypothesis_2D*> solidSurfaceHyps;
@@ -1814,7 +1903,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 auto* algorithm = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
                 auto* hyp = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
                 hyp->SetMaxSize(request->maxSize);
-                hyp->SetMinSize(std::min(request->minSize, request->maxSize));
+                hyp->SetMinSize(effectiveParentMin);
                 applyNetgenFineness(hyp, request->fineness);
                 hyp->SetOptimize(request->optimize != 0);
                 hyp->SetSurfaceCurvature(request->surfaceCurvature != 0);
@@ -2070,7 +2159,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             auto* algorithm = make(new NETGENPlugin_NETGEN_3D(gen->GetANewId(), gen));
             auto* parameters = make(new NETGENPlugin_Hypothesis(gen->GetANewId(), gen));
             parameters->SetMaxSize(request->maxSize);
-            parameters->SetMinSize(std::min(request->minSize, request->maxSize));
+            parameters->SetMinSize(effectiveParentMin);
             applyNetgenFineness(parameters, request->fineness);
             parameters->SetOptimize(request->optimize != 0);
             parameters->SetSurfaceCurvature(request->surfaceCurvature != 0);
@@ -2122,21 +2211,33 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             const bool solidOptimize = settings && settings->optimize >= 0
                 ? settings->optimize != 0 : request->optimize != 0;
             const bool solidAutoMinimum = settings && settings->automaticMinSize >= 0
-                ? settings->automaticMinSize != 0 : automaticMinSize;
-            double solidMin = request->minSize;
-            if (settings && settings->automaticMinSize >= 0)
-                solidMin = solidAutoMinimum ? 0.0 : settings->manualMinSize;
-            if (solidMin < 0.0 || solidMin > solidMax)
-                throw std::invalid_argument("Per-solid minimum size must not exceed target size");
+                ? settings->automaticMinSize != 0 : parentAutoMin;
             const auto effectiveGrowth = settings && settings->growthRate > 0.0
                 ? settings->growthRate : request->growthRate;
+            double solidMin = effectiveParentMin;
+            if (settings && settings->automaticMinSize >= 0) {
+                if (solidAutoMinimum) {
+                    const auto rIt = resolvedSolidAutoMin.find(i);
+                    const SolidExtentDims sd = (i > 0 && i < int(solidDims.size()))
+                        ? solidDims[static_cast<std::size_t>(i)]
+                        : SolidExtentDims{medianAssemblyMinDim, medianAssemblyMaxDim};
+                    solidMin = (rIt != resolvedSolidAutoMin.end())
+                        ? rIt->second
+                        : computeAutoMinSizeFloor(solidMax, solidFineness, effectiveGrowth, sd.minDim, sd.maxDim);
+                } else {
+                    solidMin = settings->manualMinSize;
+                }
+            }
+            solidMin = std::min(solidMin, solidMax);
+            if (solidMin < 0.0 || solidMin > solidMax)
+                throw std::invalid_argument("Per-solid minimum size must not exceed target size");
             const auto effectiveEdgeDensity = settings && settings->nbSegPerEdge > 0.0
                 ? settings->nbSegPerEdge : request->nbSegPerEdge;
             const auto effectiveRadiusDensity = settings && settings->nbSegPerRadius > 0.0
                 ? settings->nbSegPerRadius : request->nbSegPerRadius;
             const bool usesCustomFineness = solidFineness == NETGENPlugin_Hypothesis::UserDefined;
             const MeshNativeDomainPolicy parentPolicy {
-                request->maxSize, request->minSize, request->fineness,
+                request->maxSize, effectiveParentMin, request->fineness,
                 request->surfaceCurvature != 0, request->optimize != 0,
                 request->growthRate, request->nbSegPerEdge, request->nbSegPerRadius
             };
@@ -2204,7 +2305,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 // of what NETGEN receives, particularly on older standalone DLLs.
                 std::ostringstream effective;
                 effective << "[SMESH实际参数][实体 " << i << "][体网格] Max=" << netgenHyp->GetMaxSize()
-                          << " Min=" << (solidAutoMinimum ? "auto(native=0)" : std::to_string(netgenHyp->GetMinSize()))
+                          << " Min=" << (solidAutoMinimum ? (std::string("auto(") + std::to_string(netgenHyp->GetMinSize()) + ")") : std::to_string(netgenHyp->GetMinSize()))
                           << " Fineness=" << static_cast<int>(netgenHyp->GetFineness())
                           << " Growth=" << netgenHyp->GetGrowthRate()
                           << " SegEdge=" << netgenHyp->GetNbSegPerEdge()
@@ -2501,6 +2602,8 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
 
             struct ParentProgressState {
                 std::mutex mtx;
+                std::condition_variable cv;
+                bool stopHeartbeat = false;
                 int totalFaces = 0;
                 int doneFaces = 0;
                 int lastFaceCount = 0;
@@ -2510,13 +2613,26 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 int doneSolids = 0;
                 int lastSolidCount = 0;
                 std::chrono::steady_clock::time_point lastSolidTime = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::time_point lastActivityTime = std::chrono::steady_clock::now();
             };
             struct ParentProgressGuard {
                 std::vector<NativeDomainProgress*> listeners;
+                std::shared_ptr<ParentProgressState> state;
+                std::thread heartbeat;
                 void releaseAll() {
                     for (auto* l : listeners)
                         if (l) l->deactivate();
                     listeners.clear();
+                    if (state) {
+                        {
+                            std::lock_guard<std::mutex> lk(state->mtx);
+                            state->stopHeartbeat = true;
+                        }
+                        state->cv.notify_all();
+                    }
+                    if (heartbeat.joinable())
+                        heartbeat.join();
+                    state.reset();
                 }
                 ~ParentProgressGuard() { releaseAll(); }
             };
@@ -2525,8 +2641,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 if (surfaceOnly || !progress)
                     return;
                 auto state = std::make_shared<ParentProgressState>();
+                guard.state = state;
                 state->lastFaceTime = std::chrono::steady_clock::now();
                 state->lastSolidTime = state->lastFaceTime;
+                state->lastActivityTime = state->lastFaceTime;
                 TopTools_IndexedMapOfShape uniqueFaces;
                 std::vector<int> pendingSolids;
                 for (int i = 1; i <= solids.Extent(); ++i) {
@@ -2557,6 +2675,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                             std::lock_guard<std::mutex> lk(state->mtx);
                             ++state->doneFaces;
                             const auto now = std::chrono::steady_clock::now();
+                            state->lastActivityTime = now;
                             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 now - state->lastFaceTime).count();
                             const int step = std::max(1, state->totalFaces / 8);
@@ -2594,6 +2713,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                             std::lock_guard<std::mutex> lk(state->mtx);
                             ++state->doneSolids;
                             const auto now = std::chrono::steady_clock::now();
+                            state->lastActivityTime = now;
                             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 now - state->lastSolidTime).count();
                             const int step = std::max(1, state->totalSolids / 10);
@@ -2619,6 +2739,35 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                         session->nativeProgress.push_back(std::move(obs));
                     }
                 }
+                if (state->totalSolids > 0 || state->totalFaces > 0) {
+                    guard.heartbeat = std::thread([state, notify]() {
+                        std::unique_lock<std::mutex> lk(state->mtx);
+                        while (!state->stopHeartbeat) {
+                            state->cv.wait_for(lk, std::chrono::seconds(15), [&] { return state->stopHeartbeat; });
+                            if (state->stopHeartbeat) break;
+                            const auto now = std::chrono::steady_clock::now();
+                            const auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(
+                                now - state->lastActivityTime).count();
+                            if (elapsedSec < 15) continue;
+                            const int dF = state->doneFaces;
+                            const int tF = state->totalFaces;
+                            const int dS = state->doneSolids;
+                            const int tS = state->totalSolids;
+                            const bool surfDone = state->surfaceDoneReported;
+                            lk.unlock();
+                            if (!surfDone && tF > 0 && dF < tF) {
+                                notify(std::string(u8"[SMESH进度] 正在划分表面网格（已完成 ") +
+                                    std::to_string(dF) + "/" + std::to_string(tF) +
+                                    u8" 个面，当前复杂面已耗时 " + std::to_string(elapsedSec) + u8" 秒）…");
+                            } else if (tS > 0 && dS < tS) {
+                                notify(std::string(u8"[SMESH进度] 正在划分体网格（已完成 ") +
+                                    std::to_string(dS) + "/" + std::to_string(tS) +
+                                    u8" 个区域，当前复杂区域已耗时 " + std::to_string(elapsedSec) + u8" 秒）…");
+                            }
+                            lk.lock();
+                        }
+                    });
+                }
             };
 
             ParentProgressGuard progressGuard;
@@ -2629,33 +2778,133 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             progressGuard.releaseAll();
             if (!computed && !request->boundaryLayerEnabled && session->completed.empty()) {
                 const std::string overlapErr = computeError(*mesh, computeShape);
-                if (overlapErr.find("boundary mesh is overlapping") != std::string::npos) {
-                    std::vector<int> failedSolids;
-                    std::set<int> failedSolidSet;
-                    std::map<int, std::set<int>> failedFacesBySolid;
-                    for (int i = 1; i <= solids.Extent(); ++i) {
-                        if (!isSelected(i)) continue;
-                        bool thisSolidFailed = false;
-                        if (auto* sm = mesh->GetSubMesh(solids(i))) {
-                            if (const auto f = sm->GetComputeError(); f && !f->IsOK())
-                                thisSolidFailed = true;
-                        }
-                        TopTools_IndexedMapOfShape sf;
-                        TopExp::MapShapes(solids(i), TopAbs_FACE, sf);
-                        for (int fi = 1; fi <= sf.Extent(); ++fi) {
-                            if (auto* fsm = mesh->GetSubMesh(sf(fi))) {
-                                if (const auto ff = fsm->GetComputeError(); ff && !ff->IsOK()) {
+                auto isRetriableSurface3dFailure = [](const std::string& err) {
+                    return err.find("boundary mesh is overlapping") != std::string::npos ||
+                           err.find("Stop meshing since too many attempts") != std::string::npos;
+                };
+                if (isRetriableSurface3dFailure(overlapErr)) {
+                    SMESH_HypoFilter surf2dFilter(SMESH_HypoFilter::HasName("NETGEN_Parameters_2D"));
+                    auto collectFailingSolids = [&](std::vector<int>& outSolids, std::set<int>& outSolidSet) {
+                        outSolids.clear();
+                        outSolidSet.clear();
+                        for (int i = 1; i <= solids.Extent(); ++i) {
+                            if (!isSelected(i)) continue;
+                            bool thisSolidFailed = false;
+                            if (auto* sm = mesh->GetSubMesh(solids(i))) {
+                                if (const auto f = sm->GetComputeError(); f && !f->IsOK())
                                     thisSolidFailed = true;
-                                    const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
-                                    if (fid > 0) failedFacesBySolid[i].insert(fid);
+                            }
+                            TopTools_IndexedMapOfShape sf;
+                            TopExp::MapShapes(solids(i), TopAbs_FACE, sf);
+                            for (int fi = 1; fi <= sf.Extent() && !thisSolidFailed; ++fi) {
+                                if (auto* fsm = mesh->GetSubMesh(sf(fi))) {
+                                    if (const auto ff = fsm->GetComputeError(); ff && !ff->IsOK())
+                                        thisSolidFailed = true;
+                                }
+                            }
+                            if (thisSolidFailed) {
+                                outSolids.push_back(i);
+                                outSolidSet.insert(i);
+                            }
+                        }
+                    };
+                    auto steppedMin = [](double curMin, double maxSz, double factor = 0.30) -> double {
+                        if (curMin <= 0.0) return 0.0;
+                        const double next = curMin * factor;
+                        return (maxSz > 0.0 && next < maxSz * 0.004) ? 0.0 : next;
+                    };
+                    auto activeSurfHypOnFace = [&](const TopoDS_Shape& f) -> const NETGENPlugin_Hypothesis_2D* {
+                        std::list<const SMESHDS_Hypothesis*> used;
+                        mesh->GetHypotheses(f, surf2dFilter, used, true);
+                        for (const auto* h : used) {
+                            if (const auto* p = dynamic_cast<const NETGENPlugin_Hypothesis_2D*>(h))
+                                return p;
+                        }
+                        return nullptr;
+                    };
+                    auto selectiveCleanAndCompute = [&](const std::vector<int>& targetSolids,
+                                                        const std::set<int>& targetSolidSet,
+                                                        const std::set<const NETGENPlugin_Hypothesis_2D*>& modSurfHyps,
+                                                        const std::set<int>& modFaceIds,
+                                                        bool includeAllTargetFaces) -> bool {
+                        TopTools_IndexedMapOfShape dirtyFaces;
+                        for (int sid : targetSolids) {
+                            TopTools_IndexedMapOfShape sf;
+                            TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
+                            for (int fi = 1; fi <= sf.Extent(); ++fi) {
+                                const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
+                                const bool matchesFace = includeAllTargetFaces ||
+                                    (fid > 0 && modFaceIds.count(fid)) ||
+                                    (!modSurfHyps.empty() && modSurfHyps.count(activeSurfHypOnFace(sf(fi))));
+                                if (matchesFace)
+                                    dirtyFaces.Add(sf(fi));
+                            }
+                        }
+                        std::set<int> affectedSolids = targetSolidSet;
+                        for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
+                            const int ownerIdx = faceOwners.FindIndex(dirtyFaces(fi));
+                            if (ownerIdx <= 0) continue;
+                            const auto& owners = faceOwners.FindFromIndex(ownerIdx);
+                            for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
+                                const int oSid = solids.FindIndex(it.Value());
+                                if (oSid > 0 && isSelected(oSid))
+                                    affectedSolids.insert(oSid);
+                            }
+                        }
+                        int selectedCount = 0;
+                        for (int i = 1; i <= solids.Extent(); ++i)
+                            if (isSelected(i)) ++selectedCount;
+
+                        if (selectedCount > 0 && int(affectedSolids.size()) * 2 > selectedCount && !dirtyFaces.IsEmpty()) {
+                            mesh->Clear();
+                        } else {
+                            TopTools_IndexedMapOfShape keptEdges;
+                            for (int i = 1; i <= solids.Extent(); ++i) {
+                                if (!isSelected(i) || affectedSolids.count(i)) continue;
+                                TopExp::MapShapes(solids(i), TopAbs_EDGE, keptEdges);
+                            }
+                            for (int sid : affectedSolids) {
+                                if (auto* sSub = mesh->GetSubMesh(solids(sid)))
+                                    sSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                            }
+                            for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
+                                if (auto* fSub = mesh->GetSubMesh(dirtyFaces(fi)))
+                                    fSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                            }
+                            for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
+                                TopTools_IndexedMapOfShape dEdges;
+                                TopExp::MapShapes(dirtyFaces(fi), TopAbs_EDGE, dEdges);
+                                for (int ei = 1; ei <= dEdges.Extent(); ++ei) {
+                                    if (!keptEdges.Contains(dEdges(ei))) {
+                                        if (auto* eSub = mesh->GetSubMesh(dEdges(ei)))
+                                            eSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                                    }
                                 }
                             }
                         }
-                        if (thisSolidFailed) {
-                            failedSolids.push_back(i);
-                            failedSolidSet.insert(i);
+                        requireNotCancelled();
+                        attachParentProgress(progressGuard);
+                        const bool ok = groupedSelection
+                            ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
+                            : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
+                        progressGuard.releaseAll();
+                        return ok;
+                    };
+                    auto solidPreviewList = [](const std::vector<int>& sids) {
+                        std::string idList;
+                        const std::size_t previewCount = std::min<std::size_t>(sids.size(), 8);
+                        for (std::size_t k = 0; k < previewCount; ++k) {
+                            if (k > 0) idList += u8"、";
+                            idList += std::to_string(sids[k]);
                         }
-                    }
+                        if (sids.size() > previewCount)
+                            idList += u8" 等 " + std::to_string(sids.size()) + u8" 个";
+                        return idList;
+                    };
+
+                    std::vector<int> failedSolids;
+                    std::set<int> failedSolidSet;
+                    collectFailingSolids(failedSolids, failedSolidSet);
 
                     bool relaxedAny = false;
                     std::map<NETGENPlugin_Hypothesis_2D*, int> surfTotalUsers, surfFailedUsers;
@@ -2676,9 +2925,11 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                         }
 
                         std::set<NETGENPlugin_Hypothesis_2D*> relaxedFaceHyps;
+                        std::set<const NETGENPlugin_Hypothesis_2D*> modifiedSurfHyps;
+                        std::set<int> modifiedFaceIds;
                         for (int sid : failedSolids) {
-                            const auto metaIt = solidRetryMeta.find(sid);
-                            const SolidRetryMeta meta = metaIt != solidRetryMeta.end()
+                            auto metaIt = solidRetryMeta.find(sid);
+                            SolidRetryMeta meta = metaIt != solidRetryMeta.end()
                                 ? metaIt->second
                                 : SolidRetryMeta{request->maxSize, request->fineness,
                                                  request->optimize != 0, request->surfaceCurvature != 0, nullptr};
@@ -2686,156 +2937,170 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                             TopTools_IndexedMapOfShape sf;
                             TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
 
-                            // 1) Relax any explicit face-submesh hypothesis on all faces of this failing solid.
+                            // 1) Relax explicit face-submesh hypotheses on failing solid (stepped + ensure Optimize).
                             for (int fi = 1; fi <= sf.Extent(); ++fi) {
                                 const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
                                 auto fhIt = faceSubmeshHyps.find(fid);
-                                if (fhIt != faceSubmeshHyps.end() && fhIt->second &&
-                                    fhIt->second->GetMinSize() > 0.0 && !relaxedFaceHyps.count(fhIt->second)) {
-                                    fhIt->second->SetMinSize(0.0);
-                                    relaxedFaceHyps.insert(fhIt->second);
-                                    relaxedAny = true;
+                                if (fhIt != faceSubmeshHyps.end() && fhIt->second) {
+                                    auto* fHyp = fhIt->second;
+                                    const double nextMin = steppedMin(fHyp->GetMinSize(), fHyp->GetMaxSize(), 0.30);
+                                    const bool needMin = nextMin < fHyp->GetMinSize();
+                                    const bool needOpt = !fHyp->GetOptimize();
+                                    if ((needMin || needOpt) && !relaxedFaceHyps.count(fHyp)) {
+                                        if (needMin) fHyp->SetMinSize(nextMin);
+                                        if (needOpt) {
+                                            fHyp->SetOptimize(true);
+                                            fHyp->SetNbSurfOptSteps(std::max(1, fHyp->GetNbSurfOptSteps()));
+                                        }
+                                        relaxedFaceHyps.insert(fHyp);
+                                        modifiedSurfHyps.insert(fHyp);
+                                        if (fid > 0) modifiedFaceIds.insert(fid);
+                                        relaxedAny = true;
+                                    } else if (relaxedFaceHyps.count(fHyp) && fid > 0) {
+                                        modifiedFaceIds.insert(fid);
+                                    }
                                 }
                             }
 
-                            // 2) Relax surface hypothesis for ALL faces of this failing solid
-                            //    (including shared faces, because volume overlap commonly stems
-                            //     from shared-interface triangles enforced by a coarse MinSize).
+                            // 2) Tighten maxSize (0.55x), bump VeryCoarse->Coarse, enable curvature+optimize,
+                            //    and relax minSize on ONLY the failing solid's own inherited surface faces
+                            //    (avoiding chord sagitta cuts on coarse outer walls without touching neighbors).
                             NETGENPlugin_Hypothesis_2D* sHyp =
                                 solidSurfaceHyps.count(sid) ? solidSurfaceHyps[sid] : parentSurfaceHyp;
-                            if (sHyp && sHyp->GetMinSize() > 0.0) {
+                            const int nextFineness = (meta.fineness == NETGENPlugin_Hypothesis::VeryCoarse)
+                                ? int(NETGENPlugin_Hypothesis::Coarse) : meta.fineness;
+                            const double curSurfMax = meta.maxSize > 0.0
+                                ? meta.maxSize : (sHyp ? sHyp->GetMaxSize() : request->maxSize);
+                            const double nextSurfMax = (curSurfMax > 0.0) ? curSurfMax * 0.55 : curSurfMax;
+                            if (sHyp) {
+                                const double nextMin = std::min(nextSurfMax, steppedMin(sHyp->GetMinSize(), nextSurfMax, 0.30));
                                 if (surfTotalUsers[sHyp] == surfFailedUsers[sHyp]) {
-                                    sHyp->SetMinSize(0.0);
+                                    if (nextSurfMax > 0.0 && nextSurfMax < sHyp->GetMaxSize())
+                                        sHyp->SetMaxSize(nextSurfMax);
+                                    if (nextMin < sHyp->GetMinSize())
+                                        sHyp->SetMinSize(nextMin);
+                                    if (int(sHyp->GetFineness()) == NETGENPlugin_Hypothesis::VeryCoarse)
+                                        applyNetgenFineness(sHyp, NETGENPlugin_Hypothesis::Coarse, meta.settings);
+                                    sHyp->SetOptimize(true);
+                                    sHyp->SetNbSurfOptSteps(std::max(1, sHyp->GetNbSurfOptSteps()));
+                                    sHyp->SetSurfaceCurvature(true);
+                                    modifiedSurfHyps.insert(sHyp);
                                     relaxedAny = true;
                                 } else {
                                     TopoDS_Compound targetFaces;
                                     BRep_Builder fBuilder;
                                     fBuilder.MakeCompound(targetFaces);
-                                    int addedFaces = 0;
+                                    std::vector<int> ownedFids;
                                     for (int fi = 1; fi <= sf.Extent(); ++fi) {
                                         const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
                                         if (faceSubmeshHyps.count(fid)) continue;
+                                        if (activeSurfHypOnFace(sf(fi)) != sHyp) continue;
                                         fBuilder.Add(targetFaces, sf(fi));
-                                        ++addedFaces;
+                                        if (fid > 0) ownedFids.push_back(fid);
                                     }
-                                    if (addedFaces > 0) {
+                                    if (!ownedFids.empty()) {
                                         auto* algo2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
                                         auto* hyp2d = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
-                                        hyp2d->SetMaxSize(meta.maxSize > 0.0 ? meta.maxSize : sHyp->GetMaxSize());
-                                        hyp2d->SetMinSize(0.0);
-                                        applyNetgenFineness(hyp2d, meta.fineness, meta.settings);
-                                        hyp2d->SetOptimize(meta.optimize);
-                                        hyp2d->SetSurfaceCurvature(meta.curvature);
+                                        hyp2d->SetMaxSize(nextSurfMax);
+                                        hyp2d->SetMinSize(nextMin);
+                                        applyNetgenFineness(hyp2d, nextFineness, meta.settings);
+                                        hyp2d->SetOptimize(true);
+                                        hyp2d->SetNbSurfOptSteps(std::max(1, hyp2d->GetNbSurfOptSteps()));
+                                        hyp2d->SetSurfaceCurvature(true);
                                         hyp2d->SetQuadAllowed(false);
                                         requireHypothesis(*mesh, targetFaces, *algo2d, "Targeted overlap retry 2D algo");
                                         requireHypothesis(*mesh, targetFaces, *hyp2d, "Targeted overlap retry 2D params");
+                                        modifiedSurfHyps.insert(hyp2d);
+                                        for (int fid : ownedFids) modifiedFaceIds.insert(fid);
                                         relaxedAny = true;
                                     }
                                 }
                             }
 
-                            // 3) Relax volume hypothesis for this failing solid only.
+                            // 3) Relax minSize and enable Optimize on volume hypothesis for this failing solid only,
+                            //    matching nextSurfMax on complex multi-face solids (>= 48 faces) while keeping
+                            //    existing fineness so VeryCoarse does not add extra global 3D smoothing passes.
                             NETGENPlugin_Hypothesis* vHyp =
                                 solidVolumeHyps.count(sid) ? solidVolumeHyps[sid] : parentVolumeHyp;
-                            if (vHyp && vHyp->GetMinSize() > 0.0) {
-                                if (volTotalUsers[vHyp] == volFailedUsers[vHyp]) {
-                                    vHyp->SetMinSize(0.0);
-                                    relaxedAny = true;
-                                } else {
-                                    auto* algo3d = splitSurfaceAndVolume
-                                        ? static_cast<SMESH_Hypothesis*>(make(new NETGENPlugin_NETGEN_3D(gen->GetANewId(), gen)))
-                                        : static_cast<SMESH_Hypothesis*>(make(new NETGENPlugin_NETGEN_2D3D(gen->GetANewId(), gen)));
-                                    auto* hyp3d = make(new NETGENPlugin_Hypothesis(gen->GetANewId(), gen));
-                                    hyp3d->SetMaxSize(meta.maxSize > 0.0 ? meta.maxSize : vHyp->GetMaxSize());
-                                    hyp3d->SetMinSize(0.0);
-                                    applyNetgenFineness(hyp3d, meta.fineness, meta.settings);
-                                    hyp3d->SetOptimize(meta.optimize);
-                                    hyp3d->SetSurfaceCurvature(meta.curvature);
-                                    hyp3d->SetQuadAllowed(false);
-                                    requireHypothesis(*mesh, solids(sid), *algo3d, "Targeted overlap retry 3D algo");
-                                    requireHypothesis(*mesh, solids(sid), *hyp3d, "Targeted overlap retry 3D params");
-                                    relaxedAny = true;
+                            if (vHyp) {
+                                const double curVolMax = vHyp->GetMaxSize();
+                                const int curVolFineness = int(vHyp->GetFineness());
+                                const double nextVolMax =
+                                    (sf.Extent() >= 48 && nextSurfMax > 0.0 && curVolMax > nextSurfMax * 1.05)
+                                        ? nextSurfMax : curVolMax;
+                                const double nextVolMin = (nextVolMax > 0.0)
+                                    ? std::min(nextVolMax, steppedMin(vHyp->GetMinSize(), nextVolMax, 0.30))
+                                    : steppedMin(vHyp->GetMinSize(), curVolMax, 0.30);
+                                const bool volNeed = (nextVolMax > 0.0 && nextVolMax < curVolMax) ||
+                                    (nextVolMin < vHyp->GetMinSize()) || !vHyp->GetOptimize();
+                                if (volNeed) {
+                                    if (volTotalUsers[vHyp] == volFailedUsers[vHyp]) {
+                                        if (nextVolMax > 0.0 && nextVolMax < curVolMax)
+                                            vHyp->SetMaxSize(nextVolMax);
+                                        if (nextVolMin < vHyp->GetMinSize())
+                                            vHyp->SetMinSize(nextVolMin);
+                                        if (!vHyp->GetOptimize()) vHyp->SetOptimize(true);
+                                        relaxedAny = true;
+                                    } else {
+                                        auto* algo3d = splitSurfaceAndVolume
+                                            ? static_cast<SMESH_Hypothesis*>(make(new NETGENPlugin_NETGEN_3D(gen->GetANewId(), gen)))
+                                            : static_cast<SMESH_Hypothesis*>(make(new NETGENPlugin_NETGEN_2D3D(gen->GetANewId(), gen)));
+                                        auto* hyp3d = make(new NETGENPlugin_Hypothesis(gen->GetANewId(), gen));
+                                        hyp3d->SetMaxSize(nextVolMax);
+                                        hyp3d->SetMinSize(nextVolMin);
+                                        applyNetgenFineness(hyp3d, curVolFineness, meta.settings);
+                                        hyp3d->SetOptimize(true);
+                                        hyp3d->SetSurfaceCurvature(meta.curvature);
+                                        hyp3d->SetQuadAllowed(false);
+                                        requireHypothesis(*mesh, solids(sid), *algo3d, "Targeted overlap retry 3D algo");
+                                        requireHypothesis(*mesh, solids(sid), *hyp3d, "Targeted overlap retry 3D params");
+                                        solidVolumeHyps[sid] = hyp3d;
+                                        relaxedAny = true;
+                                    }
                                 }
+                            }
+                            if (metaIt != solidRetryMeta.end()) {
+                                metaIt->second.maxSize = nextSurfMax;
+                                metaIt->second.fineness = nextFineness;
+                                metaIt->second.optimize = true;
+                                metaIt->second.curvature = true;
                             }
                         }
 
                         if (relaxedAny) {
-                            std::string idList;
-                            const std::size_t previewCount = std::min<std::size_t>(failedSolids.size(), 8);
-                            for (std::size_t k = 0; k < previewCount; ++k) {
-                                if (k > 0) idList += u8"、";
-                                idList += std::to_string(failedSolids[k]);
-                            }
-                            if (failedSolids.size() > previewCount)
-                                idList += u8" 等 " + std::to_string(failedSolids.size()) + u8" 个";
-                            notify(std::string(u8"[SMESH 自动放宽] 区域 ") + idList +
-                                   u8" 表面网格重叠，已仅对失败区域放宽最小尺寸下限并重试…");
-
-                            // Selectively clean ONLY the failing solids, their faces, and
-                            // solids sharing those faces so healthy untouched domains keep their mesh.
-                            TopTools_IndexedMapOfShape dirtyFaces;
-                            for (int sid : failedSolids)
-                                TopExp::MapShapes(solids(sid), TopAbs_FACE, dirtyFaces);
-
-                            std::set<int> affectedSolids = failedSolidSet;
-                            for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
-                                const int ownerIdx = faceOwners.FindIndex(dirtyFaces(fi));
-                                if (ownerIdx <= 0) continue;
-                                const auto& owners = faceOwners.FindFromIndex(ownerIdx);
-                                for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
-                                    const int oSid = solids.FindIndex(it.Value());
-                                    if (oSid > 0 && isSelected(oSid))
-                                        affectedSolids.insert(oSid);
-                                }
-                            }
-
-                            TopTools_IndexedMapOfShape keptEdges;
-                            for (int i = 1; i <= solids.Extent(); ++i) {
-                                if (!isSelected(i) || affectedSolids.count(i)) continue;
-                                TopExp::MapShapes(solids(i), TopAbs_EDGE, keptEdges);
-                            }
-
-                            for (int sid : affectedSolids) {
-                                if (auto* sSub = mesh->GetSubMesh(solids(sid)))
-                                    sSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
-                            }
-                            for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
-                                if (auto* fSub = mesh->GetSubMesh(dirtyFaces(fi)))
-                                    fSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
-                            }
-                            for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
-                                TopTools_IndexedMapOfShape dEdges;
-                                TopExp::MapShapes(dirtyFaces(fi), TopAbs_EDGE, dEdges);
-                                for (int ei = 1; ei <= dEdges.Extent(); ++ei) {
-                                    if (!keptEdges.Contains(dEdges(ei))) {
-                                        if (auto* eSub = mesh->GetSubMesh(dEdges(ei)))
-                                            eSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
-                                    }
-                                }
-                            }
-                            requireNotCancelled();
-                            attachParentProgress(progressGuard);
-                            computed = groupedSelection
-                                ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
-                                : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
-                            progressGuard.releaseAll();
+                            const bool isOverlapErr =
+                                overlapErr.find("boundary mesh is overlapping") != std::string::npos;
+                            notify(std::string(u8"[SMESH 自动放宽] 区域 ") + solidPreviewList(failedSolids) +
+                                   (isOverlapErr
+                                        ? u8" 表面网格重叠，已仅对失败区域调整最小尺寸与表面优化并重试…"
+                                        : u8" 局部体网格填充受阻，已仅对失败区域调整最小尺寸与表面优化并重试…"));
+                            computed = selectiveCleanAndCompute(
+                                failedSolids, failedSolidSet, modifiedSurfHyps, modifiedFaceIds, false);
                         }
                     } else {
                         for (const auto& h : session->hypotheses) {
                             if (auto* ng = dynamic_cast<NETGENPlugin_Hypothesis*>(h.get())) {
-                                if (ng->GetMinSize() > 0.0) {
-                                    ng->SetMinSize(0.0);
+                                if (ng->GetMinSize() > 0.0 || !ng->GetOptimize()) {
+                                    ng->SetMinSize(steppedMin(ng->GetMinSize(), ng->GetMaxSize(), 0.25));
+                                    if (!ng->GetOptimize()) {
+                                        ng->SetOptimize(true);
+                                        ng->SetNbSurfOptSteps(std::max(1, ng->GetNbSurfOptSteps()));
+                                    }
                                     relaxedAny = true;
                                 }
                             } else if (auto* ng2d = dynamic_cast<NETGENPlugin_Hypothesis_2D*>(h.get())) {
-                                if (ng2d->GetMinSize() > 0.0) {
-                                    ng2d->SetMinSize(0.0);
+                                if (ng2d->GetMinSize() > 0.0 || !ng2d->GetOptimize()) {
+                                    ng2d->SetMinSize(steppedMin(ng2d->GetMinSize(), ng2d->GetMaxSize(), 0.25));
+                                    if (!ng2d->GetOptimize()) {
+                                        ng2d->SetOptimize(true);
+                                        ng2d->SetNbSurfOptSteps(std::max(1, ng2d->GetNbSurfOptSteps()));
+                                    }
                                     relaxedAny = true;
                                 }
                             }
                         }
                         if (relaxedAny) {
-                            notify(u8"[SMESH 自动放宽] 检测到表面网格重叠（最小尺寸下限可能超过局部壁厚），已放宽最小尺寸下限并重试…");
+                            notify(u8"[SMESH 自动放宽] 检测到表面网格重叠，已适度放宽最小尺寸并重试…");
                             mesh->Clear();
                             requireNotCancelled();
                             attachParentProgress(progressGuard);
@@ -2846,48 +3111,181 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                         }
                     }
 
-                    // Pass 2 fallback: if localized selective retry still hit surface overlap,
-                    // relax all hypotheses bound to failing solids (plus session-wide 2D/3D fallbacks)
-                    // and rebuild cleanly.
+                    // Pass 2: direct-neighbor stepped relaxation on hypotheses touching failing solids
+                    // or their shared interfaces (preserves untouched regions where possible).
                     if (!computed &&
-                        computeError(*mesh, computeShape).find("boundary mesh is overlapping") != std::string::npos) {
+                        isRetriableSurface3dFailure(computeError(*mesh, computeShape))) {
+                        std::vector<int> p2Solids;
+                        std::set<int> p2SolidSet;
+                        collectFailingSolids(p2Solids, p2SolidSet);
+                        if (p2Solids.empty()) {
+                            p2Solids = failedSolids;
+                            p2SolidSet = failedSolidSet;
+                        }
+                        std::set<const NETGENPlugin_Hypothesis_2D*> p2ModSurf;
+                        std::set<int> p2ModFaces;
                         bool pass2Relaxed = false;
-                        for (const auto& kv : surfFailedUsers) {
-                            if (kv.first && kv.first->GetMinSize() > 0.0) {
-                                kv.first->SetMinSize(0.0);
+                        auto relax2dHyp = [&](NETGENPlugin_Hypothesis_2D* h, double factor, bool forceZero) {
+                            if (!h) return;
+                            const double cur = h->GetMinSize();
+                            const double next = forceZero ? 0.0 :
+                                ((cur > 0.0 && h->GetMaxSize() > 0.0 && cur * factor < h->GetMaxSize() * 0.01)
+                                    ? 0.0 : cur * factor);
+                            if (next < cur || !h->GetOptimize()) {
+                                if (next < cur) h->SetMinSize(next);
+                                if (!h->GetOptimize()) {
+                                    h->SetOptimize(true);
+                                    h->SetNbSurfOptSteps(std::max(1, h->GetNbSurfOptSteps()));
+                                }
+                                p2ModSurf.insert(h);
                                 pass2Relaxed = true;
                             }
-                        }
-                        for (const auto& kv : volFailedUsers) {
-                            if (kv.first && kv.first->GetMinSize() > 0.0) {
-                                kv.first->SetMinSize(0.0);
+                        };
+                        auto relax3dHyp = [&](NETGENPlugin_Hypothesis* h, double factor, bool forceZero) {
+                            if (!h) return;
+                            const double cur = h->GetMinSize();
+                            const double next = forceZero ? 0.0 :
+                                ((cur > 0.0 && h->GetMaxSize() > 0.0 && cur * factor < h->GetMaxSize() * 0.01)
+                                    ? 0.0 : cur * factor);
+                            if (next < cur || !h->GetOptimize()) {
+                                if (next < cur) h->SetMinSize(next);
+                                if (!h->GetOptimize()) {
+                                    h->SetOptimize(true);
+                                    h->SetNbSurfOptSteps(std::max(1, h->GetNbSurfOptSteps()));
+                                }
                                 pass2Relaxed = true;
                             }
-                        }
-                        if (!pass2Relaxed) {
-                            for (const auto& h : session->hypotheses) {
-                                if (auto* ng2d = dynamic_cast<NETGENPlugin_Hypothesis_2D*>(h.get())) {
-                                    if (ng2d->GetMinSize() > 0.0) {
-                                        ng2d->SetMinSize(0.0);
-                                        pass2Relaxed = true;
+                        };
+
+                        for (int sid : p2Solids) {
+                            auto metaIt = solidRetryMeta.find(sid);
+                            const CaeSMESHScopedNetgenControl* sSettings =
+                                metaIt != solidRetryMeta.end() ? metaIt->second.settings : nullptr;
+                            TopTools_IndexedMapOfShape sf;
+                            TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
+                            for (int fi = 1; fi <= sf.Extent(); ++fi) {
+                                const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
+                                if (fid > 0) p2ModFaces.insert(fid);
+                                auto* active2d = const_cast<NETGENPlugin_Hypothesis_2D*>(activeSurfHypOnFace(sf(fi)));
+                                relax2dHyp(active2d, 0.25, false);
+                                const int ownerIdx = faceOwners.FindIndex(sf(fi));
+                                bool sharedWithHealthy = false;
+                                if (ownerIdx > 0) {
+                                    const auto& owners = faceOwners.FindFromIndex(ownerIdx);
+                                    for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
+                                        const int nSid = solids.FindIndex(it.Value());
+                                        if (nSid <= 0 || !isSelected(nSid)) continue;
+                                        if (!p2SolidSet.count(nSid))
+                                            sharedWithHealthy = true;
+                                        if (solidSurfaceHyps.count(nSid))
+                                            relax2dHyp(solidSurfaceHyps[nSid], 0.25, false);
+                                        if (solidVolumeHyps.count(nSid))
+                                            relax3dHyp(solidVolumeHyps[nSid], 0.25, false);
                                     }
-                                } else if (auto* ng = dynamic_cast<NETGENPlugin_Hypothesis*>(h.get())) {
-                                    if (ng->GetMinSize() > 0.0) {
-                                        ng->SetMinSize(0.0);
+                                }
+                                if (!sharedWithHealthy && active2d) {
+                                    const double curMax = active2d->GetMaxSize();
+                                    if (curMax > 0.0) {
+                                        const double tightMax = curMax * 0.60;
+                                        if (tightMax < curMax) {
+                                            active2d->SetMaxSize(tightMax);
+                                            if (active2d->GetMinSize() > tightMax)
+                                                active2d->SetMinSize(tightMax * 0.25);
+                                            p2ModSurf.insert(active2d);
+                                            pass2Relaxed = true;
+                                        }
+                                    }
+                                    if (int(active2d->GetFineness()) < NETGENPlugin_Hypothesis::Moderate) {
+                                        applyNetgenFineness(active2d, NETGENPlugin_Hypothesis::Moderate, sSettings);
+                                        active2d->SetOptimize(true);
+                                        active2d->SetNbSurfOptSteps(std::max(1, active2d->GetNbSurfOptSteps()));
+                                        active2d->SetSurfaceCurvature(true);
+                                        p2ModSurf.insert(active2d);
                                         pass2Relaxed = true;
                                     }
                                 }
                             }
+                            auto* vHyp2 = solidVolumeHyps.count(sid) ? solidVolumeHyps[sid] : parentVolumeHyp;
+                            if (vHyp2) {
+                                if (volTotalUsers[vHyp2] == volFailedUsers[vHyp2] || solidVolumeHyps.count(sid)) {
+                                    if (vHyp2->GetMaxSize() > 0.0) {
+                                        vHyp2->SetMaxSize(vHyp2->GetMaxSize() * 0.60);
+                                        if (vHyp2->GetMinSize() > vHyp2->GetMaxSize())
+                                            vHyp2->SetMinSize(vHyp2->GetMaxSize() * 0.25);
+                                        pass2Relaxed = true;
+                                    }
+                                    if (int(vHyp2->GetFineness()) < NETGENPlugin_Hypothesis::Moderate) {
+                                        applyNetgenFineness(vHyp2, NETGENPlugin_Hypothesis::Moderate, sSettings);
+                                        pass2Relaxed = true;
+                                    }
+                                }
+                                relax3dHyp(vHyp2, 0.25, false);
+                            }
                         }
                         if (pass2Relaxed) {
-                            notify(u8"[SMESH 自动放宽] 局部放宽后仍存在表面重叠，已放宽关联区域最小尺寸下限并重试…");
-                            mesh->Clear();
-                            requireNotCancelled();
-                            attachParentProgress(progressGuard);
-                            computed = groupedSelection
-                                ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
-                                : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
-                            progressGuard.releaseAll();
+                            notify(std::string(u8"[SMESH 自动放宽] 区域 ") + solidPreviewList(p2Solids) +
+                                   u8" 仍存在表面重叠，已放宽相邻共享界面尺寸并重试…");
+                            computed = selectiveCleanAndCompute(p2Solids, p2SolidSet, p2ModSurf, p2ModFaces, false);
+                        }
+
+                        // Pass 3 final safety net: drop remaining positive minSize on failing solids +
+                        // direct neighbor hypotheses to 0.0 (never zeroing unrelated healthy domains).
+                        if (!computed &&
+                            isRetriableSurface3dFailure(computeError(*mesh, computeShape))) {
+                            std::vector<int> p3Solids;
+                            std::set<int> p3SolidSet;
+                            collectFailingSolids(p3Solids, p3SolidSet);
+                            if (p3Solids.empty()) {
+                                p3Solids = p2Solids;
+                                p3SolidSet = p2SolidSet;
+                            }
+                            p2ModSurf.clear();
+                            p2ModFaces.clear();
+                            bool pass3Relaxed = false;
+                            for (int sid : p3Solids) {
+                                TopTools_IndexedMapOfShape sf;
+                                TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
+                                for (int fi = 1; fi <= sf.Extent(); ++fi) {
+                                    const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
+                                    if (fid > 0) p2ModFaces.insert(fid);
+                                    auto* active2d = const_cast<NETGENPlugin_Hypothesis_2D*>(activeSurfHypOnFace(sf(fi)));
+                                    if (active2d && (active2d->GetMinSize() > 0.0 || !active2d->GetOptimize())) {
+                                        active2d->SetMinSize(0.0);
+                                        if (!active2d->GetOptimize()) {
+                                            active2d->SetOptimize(true);
+                                            active2d->SetNbSurfOptSteps(std::max(1, active2d->GetNbSurfOptSteps()));
+                                        }
+                                        p2ModSurf.insert(active2d);
+                                        pass3Relaxed = true;
+                                    }
+                                    const int ownerIdx = faceOwners.FindIndex(sf(fi));
+                                    if (ownerIdx > 0) {
+                                        const auto& owners = faceOwners.FindFromIndex(ownerIdx);
+                                        for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
+                                            const int nSid = solids.FindIndex(it.Value());
+                                            if (nSid <= 0 || !isSelected(nSid)) continue;
+                                            if (solidSurfaceHyps.count(nSid) && solidSurfaceHyps[nSid]->GetMinSize() > 0.0) {
+                                                solidSurfaceHyps[nSid]->SetMinSize(0.0);
+                                                p2ModSurf.insert(solidSurfaceHyps[nSid]);
+                                                pass3Relaxed = true;
+                                            }
+                                            if (solidVolumeHyps.count(nSid) && solidVolumeHyps[nSid]->GetMinSize() > 0.0) {
+                                                solidVolumeHyps[nSid]->SetMinSize(0.0);
+                                                pass3Relaxed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                auto* vHyp = solidVolumeHyps.count(sid) ? solidVolumeHyps[sid] : parentVolumeHyp;
+                                if (vHyp && vHyp->GetMinSize() > 0.0) {
+                                    vHyp->SetMinSize(0.0);
+                                    pass3Relaxed = true;
+                                }
+                            }
+                            if (pass3Relaxed) {
+                                notify(u8"[SMESH 自动放宽] 已对冲突区域及邻接界面取消最小尺寸下限并最终重试…");
+                                computed = selectiveCleanAndCompute(p3Solids, p3SolidSet, p2ModSurf, p2ModFaces, false);
+                            }
                         }
                     }
                 }
@@ -3042,11 +3440,13 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 slowSolids.emplace_back(i,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - currentSolidStart).count());
             largestSolids.emplace_back(i, addedVolumes);
-            notify(std::string(u8"[SMESH] 已完成几何体 ") + std::to_string(i) + "/" + std::to_string(solids.Extent())
-                + u8"；本体新增 " + std::to_string(addedVolumes)
-                + u8"；累计体单元 " + std::to_string(nowVolumes)
-                + u8"；本体尺寸上限 " + std::to_string(effectiveMaxSize));
-            if (addedVolumes >= 100000)
+            if (!parentCompute) {
+                notify(std::string(u8"[SMESH] 已完成几何体 ") + std::to_string(i) + "/" + std::to_string(solids.Extent())
+                    + u8"；本体新增 " + std::to_string(addedVolumes)
+                    + u8"；累计体单元 " + std::to_string(nowVolumes)
+                    + u8"；本体尺寸上限 " + std::to_string(effectiveMaxSize));
+            }
+            if (addedVolumes >= 500000)
                 notify(std::string(u8"[SMESH网格量提醒] 几何体 ") + std::to_string(i)
                     + u8" 单独新增 " + std::to_string(addedVolumes)
                     + u8" 个体单元；请优先检查该实体的 CAD 小特征与局部尺寸。 ");
@@ -3532,7 +3932,9 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
     setError(error, errorCapacity, {});
     std::ofstream report;
     const auto started = std::chrono::steady_clock::now();
+    std::mutex logMtx;
     auto log = [&](const std::string& message) {
+        std::lock_guard<std::mutex> lk(logMtx);
         if (report) {
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             report << '[' << std::fixed << std::setprecision(3) << elapsed << " s] " << message << '\n'; report.flush();
@@ -3616,6 +4018,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         const int requestedThreads = requestedNetgenThreads();
         const bool nativeSerialFlag = std::getenv("SALOME_NETGEN_DISABLE_MULTITHREADING") != nullptr;
         const int configuredMixedThreads = nativeSerialFlag ? 1 : requestedThreads;
+        std::map<int, SolidExtentDims> domainDimCache;
+        auto domainDimsOf = [&](int domain) -> SolidExtentDims {
+            const auto it = domainDimCache.find(domain);
+            return it != domainDimCache.end() ? it->second : SolidExtentDims{};
+        };
         auto configureMixedNetgen = [&](NETGENPlugin_Hypothesis* hyp, double maxSize, int domain = 0, bool emitLog = true) {
             (void)configureNativeNetgenThreads(hyp, configuredMixedThreads);
             const auto it=domainNetgen.find(domain);
@@ -3623,9 +4030,15 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const int fineness=c && c->fineness>=0?c->fineness:request->netgenFineness;
             const bool curvature=c && c->surfaceCurvature>=0?c->surfaceCurvature!=0:request->netgenSurfaceCurvature!=0;
             const bool optimize=c && c->optimize>=0?c->optimize!=0:request->netgenOptimize!=0;
-            const double minimum=c && c->automaticMinSize>=0
-                ? (c->automaticMinSize ? 0.0:c->manualMinSize):request->netgenMinSize;
-            if(minimum>maxSize)throw std::invalid_argument("Mixed SubMesh minimum size exceeds its target size");
+            const double effGrowth = (c && c->growthRate > 0.0) ? c->growthRate : request->netgenGrowthRate;
+            const bool autoMin = (c && c->automaticMinSize >= 0)
+                ? (c->automaticMinSize != 0) : (request->netgenMinSize == 0.0);
+            const SolidExtentDims sd = domainDimsOf(domain);
+            const double rawMinimum = autoMin
+                ? computeAutoMinSizeFloor(maxSize, fineness, effGrowth, sd.minDim, sd.maxDim)
+                : ((c && c->automaticMinSize >= 0) ? c->manualMinSize : request->netgenMinSize);
+            if(rawMinimum>maxSize && !autoMin)throw std::invalid_argument("Mixed SubMesh minimum size exceeds its target size");
+            const double minimum = std::min(rawMinimum, maxSize);
             hyp->SetMaxSize(maxSize);
             hyp->SetMinSize(minimum);
             hyp->SetFineness(static_cast<NETGENPlugin_Hypothesis::Fineness>(fineness));
@@ -3684,8 +4097,14 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         auto effectiveTetMinSize = [&](int domain, double maxSize) -> double {
             const auto it = domainNetgen.find(domain);
             const auto* c = it == domainNetgen.end() ? nullptr : &it->second;
-            const double minimum = c && c->automaticMinSize >= 0
-                ? (c->automaticMinSize ? 0.0 : c->manualMinSize) : request->netgenMinSize;
+            const int fineness = (c && c->fineness >= 0) ? c->fineness : request->netgenFineness;
+            const double gr = (c && c->growthRate > 0.0) ? c->growthRate : request->netgenGrowthRate;
+            const bool autoMin = (c && c->automaticMinSize >= 0)
+                ? (c->automaticMinSize != 0) : (request->netgenMinSize == 0.0);
+            const SolidExtentDims sd = domainDimsOf(domain);
+            const double minimum = autoMin
+                ? computeAutoMinSizeFloor(maxSize, fineness, gr, sd.minDim, sd.maxDim)
+                : ((c && c->automaticMinSize >= 0) ? c->manualMinSize : request->netgenMinSize);
             return std::min(maxSize, minimum);
         };
         auto tetOwnConfigFor = [&](int domain, double maxSize) -> std::string {
@@ -3694,8 +4113,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const int fineness = c && c->fineness >= 0 ? c->fineness : request->netgenFineness;
             const bool curvature = c && c->surfaceCurvature >= 0 ? c->surfaceCurvature != 0 : request->netgenSurfaceCurvature != 0;
             const bool optimize = c && c->optimize >= 0 ? c->optimize != 0 : request->netgenOptimize != 0;
-            const double minimum = c && c->automaticMinSize >= 0
-                ? (c->automaticMinSize ? 0.0 : c->manualMinSize) : request->netgenMinSize;
+            const double minimum = effectiveTetMinSize(domain, maxSize);
             const double gr = c && c->growthRate > 0 ? c->growthRate : request->netgenGrowthRate;
             const double spe = c && c->nbSegPerEdge > 0 ? c->nbSegPerEdge : request->netgenNbSegPerEdge;
             const double spr = c && c->nbSegPerRadius > 0 ? c->nbSegPerRadius : request->netgenNbSegPerRadius;
@@ -3805,6 +4223,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             g_nativeConformalSession->topologyKey == conformalTopologyKey)
         {
             auto* sess = g_nativeConformalSession.get();
+            for (int i : sess->included)
+            {
+                if (i >= 1 && i <= int(sess->solids.size()))
+                    domainDimCache[i] = solidBoundingExtents(sess->solids[i - 1]);
+            }
             std::map<int, double> desiredTetSizes;
             for (int i : sess->included)
             {
@@ -4550,10 +4973,12 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         // solid or a shared interface face is missing here, continuing would
         // mean hypotheses are being attached to shapes outside ShapeToMesh().
         std::size_t indexedSharedFaces = 0;
-        for (int i : included)
+        for (int i : included) {
+            domainDimCache[i] = solidBoundingExtents(solids[i - 1]);
             if (mesh->GetMeshDS()->ShapeToIndex(solids[i - 1]) <= 0)
                 throw std::runtime_error("Partition solid is not a sub-shape of SMESH ShapeToMesh: original solid " +
                                          std::to_string(i));
+        }
         for (const auto& entry : owners)
         {
             std::size_t activeOwners = 0;
@@ -6124,14 +6549,18 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         {
             struct WorkflowProgressState {
                 std::mutex mtx;
+                std::condition_variable cv;
+                bool stopHeartbeat = false;
                 int totalFaces = 0;
                 int doneFaces = 0;
                 int lastFaceCount = 0;
                 std::chrono::steady_clock::time_point lastFaceTime = std::chrono::steady_clock::now();
                 bool surfaceDoneReported = false;
                 int totalSolids = 0;
+                int doneSolids = 0;
                 int lastSolidCount = 0;
                 std::chrono::steady_clock::time_point lastSolidTime = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::time_point lastActivityTime = std::chrono::steady_clock::now();
             };
             auto wfProgress = std::make_shared<WorkflowProgressState>();
             wfProgress->totalSolids = static_cast<int>(included.size());
@@ -6147,6 +6576,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                         std::lock_guard<std::mutex> lk(wfProgress->mtx);
                         ++wfProgress->doneFaces;
                         const auto now = std::chrono::steady_clock::now();
+                        wfProgress->lastActivityTime = now;
                         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now - wfProgress->lastFaceTime).count();
                         const int step = std::max(1, wfProgress->totalFaces / 8);
@@ -6192,7 +6622,9 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                             ? ++nativeCompletedDomains
                             : nativeCompletedDomains;
                         const int done = static_cast<int>(doneCount);
+                        wfProgress->doneSolids = done;
                         const auto now = std::chrono::steady_clock::now();
+                        wfProgress->lastActivityTime = now;
                         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now - wfProgress->lastSolidTime).count();
                         const int step = std::max(1, wfProgress->totalSolids / 10);
@@ -6216,6 +6648,56 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 auto* sub = mesh->GetSubMesh(solids[i - 1]);
                 sub->SetEventListener(observer.get(), nullptr, sub);
                 nativeProgress.push_back(std::move(observer));
+            }
+            struct WorkflowHeartbeatGuard {
+                std::shared_ptr<WorkflowProgressState> state;
+                std::thread thread;
+                void stop() {
+                    if (state) {
+                        {
+                            std::lock_guard<std::mutex> lk(state->mtx);
+                            state->stopHeartbeat = true;
+                        }
+                        state->cv.notify_all();
+                    }
+                    if (thread.joinable())
+                        thread.join();
+                    state.reset();
+                }
+                ~WorkflowHeartbeatGuard() { stop(); }
+            } wfHeartbeat;
+            wfHeartbeat.state = wfProgress;
+            if (request && request->progress &&
+                (wfProgress->totalSolids > 0 || wfProgress->totalFaces > 0))
+            {
+                wfHeartbeat.thread = std::thread([wfProgress, &log]() {
+                    std::unique_lock<std::mutex> lk(wfProgress->mtx);
+                    while (!wfProgress->stopHeartbeat) {
+                        wfProgress->cv.wait_for(lk, std::chrono::seconds(15),
+                            [&] { return wfProgress->stopHeartbeat; });
+                        if (wfProgress->stopHeartbeat) break;
+                        const auto now = std::chrono::steady_clock::now();
+                        const auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(
+                            now - wfProgress->lastActivityTime).count();
+                        if (elapsedSec < 15) continue;
+                        const int dF = wfProgress->doneFaces;
+                        const int tF = wfProgress->totalFaces;
+                        const int dS = wfProgress->doneSolids;
+                        const int tS = wfProgress->totalSolids;
+                        const bool surfDone = wfProgress->surfaceDoneReported;
+                        lk.unlock();
+                        if (!surfDone && tF > 0 && dF < tF) {
+                            log(std::string(u8"[SMESH进度] 正在划分表面网格（已完成 ") +
+                                std::to_string(dF) + "/" + std::to_string(tF) +
+                                u8" 个面，当前复杂面已耗时 " + std::to_string(elapsedSec) + u8" 秒）…");
+                        } else if (tS > 0 && dS < tS) {
+                            log(std::string(u8"[SMESH进度] 正在划分体网格（已完成 ") +
+                                std::to_string(dS) + "/" + std::to_string(tS) +
+                                u8" 个区域，当前复杂区域已耗时 " + std::to_string(elapsedSec) + u8" 秒）…");
+                        }
+                        lk.lock();
+                    }
+                });
             }
             std::vector<bool> downgradedSweeps(sweeps.size(), false);
             std::vector<int> pendingTetDowngrades;
@@ -6574,6 +7056,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             }
             log("Compute parent Mesh once; native SMESH manages SubMesh dependencies with source-aware native priority.");
             bool parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+            wfHeartbeat.stop();
             log("[网格耗时][SMESH-剩余Tet计算] " + std::to_string(
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tTetStart).count()) + " ms");
             if (!parentComputed)

@@ -4888,9 +4888,6 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
         }
     }
 
-    QElapsedTimer importTotalTimer;
-    importTotalTimer.start();
-
     // A generated SMESH VTK is a new mesh, not a reload of the previous
     // previous imported mesh. Keeping the old map here left stale Physical ids,
     // boundary points and cell ids behind, so UI combo boxes targeted data
@@ -4899,14 +4896,11 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
     smeshPickMap.materialGroupCategory = QStringLiteral("REGION");
     smeshPickMap.excavationGroupCategory = QStringLiteral("REGION");
     MeshGridIO::instance().setMeshMap(smeshPickMap);
-    QElapsedTimer stageTimer;
-    stageTimer.start();
     {
         vtkSmartPointer<vtkUnstructuredGrid> tmpLine;
         vtkSmartPointer<vtkUnstructuredGrid> tmpNonLine;
         splitGridByDim(m_importedGrid, tmpLine, tmpNonLine);
     }
-    const qint64 splitMs = stageTimer.restart();
 
     syncPickMapGroupingFromGrid(m_importedGrid);
     if (!preservedSelections.isEmpty())
@@ -4920,25 +4914,12 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
         }
         MeshGridIO::instance().setMeshMap(updatedMap);
     }
-    const qint64 syncMs = stageTimer.restart();
     meshDisplayPreferSourceColors(m_importedGrid);
     displayCurrentGrid(true);
-    const qint64 displayMs = stageTimer.restart();
     openGridDisplayControlPage();
     updateQualityCheckContext(true);
     PickManager::instance().resetProjectState();
     EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
-    const qint64 postMs = stageTimer.elapsed();
-    if (auto* out = ServiceRegistry::instance().getService<OutputService>())
-    {
-        out->outputLog(
-            QStringLiteral("[网格耗时][导入与显示] 总计 %1 ms（维度拆分 %2 ms，分组与边界标签 %3 ms，外表面与渲染 %4 ms，面板与质量上下文 %5 ms）")
-                .arg(importTotalTimer.elapsed())
-                .arg(splitMs)
-                .arg(syncMs)
-                .arg(displayMs)
-                .arg(postMs));
-    }
     return true;
 }
 

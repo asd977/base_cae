@@ -1886,6 +1886,102 @@ static void checkDomainClassifierAndIncrementalScheduling(const QTemporaryDir& w
                   << ",radial=" << radial << ",tet=" << tet << ",needs=" << needs << ")"
                   << " err=" << errConf.toStdString() << std::endl;
     }
+
+    if (qEnvironmentVariableIsSet("CAE_TEST_321_PURE_TET") &&
+        QFileInfo::exists(brep321Conf)) {
+        TopoDS_Shape shapeTet;
+        BRep_Builder builderTet;
+        check(BRepTools::Read(shapeTet, QFile::encodeName(brep321Conf).constData(), builderTet),
+              "Read 321 pure-Tet ExportedModel.brep");
+        TopTools_IndexedMapOfShape solidsTet;
+        TopExp::MapShapes(shapeTet, TopAbs_SOLID, solidsTet);
+        const auto clsTet = MeshDomainClassifier::classify(solidsTet, {}, {}, 0);
+        std::cout << "321-PURE-TET groups=" << clsTet.groups.size()
+                  << " solids=" << clsTet.solids.size() << std::endl;
+        for (const auto& g : clsTet.groups) {
+            std::cout << "  Group [" << g.name.toStdString() << "] count=" << g.solidUiIds.size()
+                      << " max=" << g.recommendedMaxSize
+                      << " minSize=" << ((g.recommendedMinMode == 1) ? g.recommendedMinSize : 0.0)
+                      << " fineness=" << g.recommendedFineness
+                      << " curv=" << g.recommendedSurfaceCurvature
+                      << " opt=" << g.recommendedOptimize << std::endl;
+        }
+        Bnd_Box boxTet;
+        BRepBndLib::Add(shapeTet, boxTet, false);
+        double xt0 = 0, yt0 = 0, zt0 = 0, xt1 = 0, yt1 = 0, zt1 = 0;
+        boxTet.Get(xt0, yt0, zt0, xt1, yt1, zt1);
+        const double spanTet = std::max({xt1 - xt0, yt1 - yt0, zt1 - zt0});
+
+        auto runPureTetCase = [&](const QString& label, bool legacySavedOverrides) {
+            QElapsedTimer tTet;
+            tTet.start();
+            SmeshMeshingRequest reqTet;
+            reqTet.inputGeometryPath = brep321Conf;
+            reqTet.dimension = 3;
+            reqTet.elemType = 3;
+            reqTet.elementOrder = 1;
+            reqTet.conformalizeRegions = true;
+            reqTet.automaticSweep = false;
+            reqTet.allowTetFallback = true;
+            reqTet.lenMax = MeshAutoSizingFormula::maximumFromSpan(spanTet, 0);
+            reqTet.lenMin = 0.0;
+            reqTet.fineness = 0.0;
+            reqTet.nativeFineness = 0;
+            reqTet.optimize = true;
+            reqTet.surfaceCurvature = true;
+            reqTet.growthRate = 0.7;
+            reqTet.segmentsPerEdge = 0.3;
+            reqTet.segmentsPerRadius = 1.0;
+            reqTet.exportVtk = false;
+            reqTet.exportNas = false;
+            reqTet.workflow.meshUuid = QStringLiteral("321-pure-tet-%1").arg(legacySavedOverrides ? 2 : 1);
+            reqTet.progress = [&label](const QString& msg) {
+                std::cout << "  [" << label.toStdString() << "] " << msg.toStdString() << std::endl;
+            };
+            for (int gi = 0; gi < clsTet.groups.size(); ++gi) {
+                const auto& g = clsTet.groups[gi];
+                SmeshSubmeshSettings sub;
+                sub.uuid = QStringLiteral("%1-sub-%2").arg(reqTet.workflow.meshUuid).arg(gi);
+                sub.parentUuid = reqTet.workflow.meshUuid;
+                sub.name = g.name;
+                sub.dimension = 3;
+                sub.entityIds = g.solidUiIds;
+                for (int id : g.solidUiIds) sub.entities.push_back({3, id, 0});
+                sub.maxSize = g.recommendedMaxSize;
+                sub.minSize = (g.recommendedMinMode == 1) ? g.recommendedMinSize : 0.0;
+                sub.fineness = g.recommendedFineness;
+                sub.optimize = g.recommendedOptimize;
+                sub.surfaceCurvature = g.recommendedSurfaceCurvature;
+                sub.algorithmMode = g.recommendedAlgorithmMode;
+                sub.surfaceSizing = true;
+                if (legacySavedOverrides) {
+                    if (g.domainClass == MeshDomainClass::MappedHex)
+                        sub.minSize = 0.0;
+                    else if (g.domainClass == MeshDomainClass::PerforatedPlate)
+                        sub.optimize = 0;
+                }
+                reqTet.workflow.submeshes.push_back(std::move(sub));
+            }
+            SmeshMeshingResult resTet;
+            QString errTet;
+            const bool okTet = SmeshMeshGenerator::generate(reqTet, &resTet, &errTet);
+            std::cout << label.toStdString() << " DONE elapsed=" << tTet.elapsed()
+                      << " ms ok=" << okTet
+                      << " cells=" << resTet.volumeElementCount
+                      << " (tet=" << resTet.tetrahedra << ")"
+                      << " regions=" << resTet.regionCount
+                      << " minJac=" << resTet.minScaledJacobian
+                      << " conformalized=" << resTet.conformalized
+                      << " err=" << errTet.toStdString() << std::endl;
+            check(okTet && resTet.regionCount == solidsTet.Extent() &&
+                  resTet.volumeElementCount > 0 && resTet.volumeElementCount < 800000 &&
+                  resTet.minScaledJacobian > 0.0,
+                  (label + QStringLiteral(" failed quality/size bounds")).toUtf8().constData());
+        };
+
+        runPureTetCase(QStringLiteral("321-PURE-TET-NEW"), false);
+        runPureTetCase(QStringLiteral("321-PURE-TET-LEGACY"), true);
+    }
 }
 
 static void checkImmediateNativeCancellation(const QTemporaryDir& work);

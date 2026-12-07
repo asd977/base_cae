@@ -390,6 +390,10 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             info.outputRegionCount = cache.outputRegionCount;
             info.sharedInterfaceCount = cache.sharedInterfaceCount;
             info.processed = true;
+            if (request.progress)
+                request.progress(QStringLiteral("已命中共享拓扑缓存（%1 个区域，%2 个共享界面）。")
+                    .arg(info.outputRegionCount)
+                    .arg(info.sharedInterfaceCount));
             return true;
         }
     }
@@ -2730,6 +2734,8 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             if (msg.isEmpty())
                 return;
             // Filter internal technical trace diagnostics; keep concise region progress & cell counts.
+            if (msg.startsWith(QStringLiteral("[网格耗时]")))
+                return;
             if (msg.startsWith(QStringLiteral("[SMESH进度]"))) {
                 msg.remove(QStringLiteral("[SMESH进度]"));
                 req->progress(msg.trimmed());
@@ -2766,6 +2772,41 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             }
             if (msg.startsWith(QStringLiteral("[SMESH")))
                 return;
+            static const char* const kInternalTracePrefixes[] = {
+                "SMESH mixed mesh:",
+                "NETGEN mixed hypothesis:",
+                "SALOME GUI hierarchy:",
+                "Sweep UI ",
+                "MappedHex ",
+                "CAD Partition",
+                "OCC Partition",
+                "Prism_3D ",
+                "Native parent Compute",
+                "Cell type check",
+                "One parent ",
+                "Interface check:",
+                "CAD volume audit:",
+                "WARNING: mixed CAD/mesh",
+                "SUCCESS: mixed mesh",
+                "Policy:",
+                "Sweep horizontal",
+                "Sweep source",
+                "SALOME Extrusion ",
+                "Shared source cap:",
+                "Mixed local controls:",
+                "All local SubMeshes",
+                "SMESH geometry =",
+                "SMESH Partition",
+                "Compute parent Mesh once;",
+                "RadialPrism ",
+                "ViscousLayers",
+                "BoundaryLayer on Sweep",
+                "Pre-computing Tet+ViscousLayers"
+            };
+            for (const char* prefix : kInternalTracePrefixes) {
+                if (msg.startsWith(QLatin1String(prefix)))
+                    return;
+            }
             msg.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
             req->progress(msg);
         };

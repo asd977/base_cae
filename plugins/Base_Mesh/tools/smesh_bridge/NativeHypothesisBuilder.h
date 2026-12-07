@@ -168,6 +168,60 @@ void configureNetgenOptSteps(NETGENPlugin_Hypothesis* hyp, const int fineness)
     hyp->SetNbVolOptSteps(volSteps);
 }
 
+struct SolidExtentDims {
+    double minDim = 0.0;
+    double maxDim = 0.0;
+};
+
+SolidExtentDims solidBoundingExtents(const TopoDS_Shape& shape)
+{
+    SolidExtentDims dims;
+    if (shape.IsNull())
+        return dims;
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box, false);
+    if (box.IsVoid())
+        return dims;
+    Standard_Real x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+    box.Get(x0, y0, z0, x1, y1, z1);
+    const double dx = std::abs(double(x1 - x0));
+    const double dy = std::abs(double(y1 - y0));
+    const double dz = std::abs(double(z1 - z0));
+    const double minD = std::min({dx, dy, dz});
+    const double maxD = std::max({dx, dy, dz});
+    if (std::isfinite(minD) && minD > 0.0) dims.minDim = minD;
+    if (std::isfinite(maxD) && maxD > 0.0) dims.maxDim = maxD;
+    return dims;
+}
+
+// Compute a COMSOL-aligned positive lower size bound when automatic min-size (0.0)
+// is requested, so SALOME NETGEN's GetDefaultMinSize() never picks tiny partition
+// display-triangulation sliver edges and explodes surface triangle counts.
+double computeAutoMinSizeFloor(double maxSize, int fineness, double growthRate,
+                               double refMinDim, double refMaxDim = 0.0)
+{
+    if (!std::isfinite(maxSize) || maxSize <= 0.0)
+        return 0.0;
+    double ratio = 0.05;
+    switch (fineness) {
+    case NETGENPlugin_Hypothesis::VeryCoarse: ratio = 0.12; break;
+    case NETGENPlugin_Hypothesis::Coarse:     ratio = 0.08; break;
+    case NETGENPlugin_Hypothesis::Moderate:   ratio = 0.05; break;
+    case NETGENPlugin_Hypothesis::Fine:       ratio = 0.025; break;
+    case NETGENPlugin_Hypothesis::VeryFine:   ratio = 0.012; break;
+    case NETGENPlugin_Hypothesis::UserDefined:
+        if (std::isfinite(growthRate) && growthRate > 0.0)
+            ratio = std::clamp(growthRate * 0.16, 0.012, 0.12);
+        break;
+    default: break;
+    }
+    double hMin = maxSize * ratio;
+    const bool isSlender = (refMinDim > 0.0 && refMaxDim > 0.0 && (refMaxDim / refMinDim) >= 4.0);
+    if (!isSlender && std::isfinite(refMinDim) && refMinDim > 0.0)
+        hMin = std::min(hMin, 0.35 * refMinDim);
+    return std::clamp(hMin, maxSize * 0.005, maxSize * 0.25);
+}
+
 bool triMinSineForQuadSplit(const gp_Vec& a, const gp_Vec& b, const gp_Vec& c, const gp_Vec& refN, double& minSine)
 {
     const gp_Vec e01 = b - a;

@@ -66,6 +66,7 @@ struct MeshDomainSolidStats
     double characteristicThickness = 0.0;
     double oppositeWallThickness = 0.0;
     double minCylRadius = 0.0;
+    double minClosedCircleRadius = 0.0;
     double minHoleRadius = 0.0;
     double featureEdgeLength = 0.0;
     int faceCount = 0;
@@ -583,13 +584,16 @@ public:
             const TopoDS_Edge edge = TopoDS::Edge(edges(idx));
             const BRepAdaptor_Curve curve(edge);
             if (curve.GetType() == GeomAbs_Circle &&
-                std::abs(curve.LastParameter() - curve.FirstParameter()) > 5.0)
+                (TopExp::FirstVertex(edge).IsSame(TopExp::LastVertex(edge)) ||
+                 std::abs(curve.LastParameter() - curve.FirstParameter()) > 5.0))
             {
                 const double r = curve.Circle().Radius();
                 if (std::isfinite(r) && r > stats.extent * 1.0e-6)
                 {
                     stats.minCylRadius = (stats.minCylRadius <= 0.0)
                         ? r : std::min(stats.minCylRadius, r);
+                    stats.minClosedCircleRadius = (stats.minClosedCircleRadius <= 0.0)
+                        ? r : std::min(stats.minClosedCircleRadius, r);
                 }
             }
         }
@@ -782,6 +786,7 @@ public:
             int groupThinWallCount = 0;
             int groupFilletFaces = 0;
             double groupMinCylRadius = 0.0;
+            double groupMinClosedCircleRadius = 0.0;
             double groupMinHoleRadius = 0.0;
 
             for (const auto& m : c.members)
@@ -801,6 +806,11 @@ public:
                     groupMinCylRadius = (groupMinCylRadius <= 0.0)
                         ? m.minCylRadius : std::min(groupMinCylRadius, m.minCylRadius);
                 }
+                if (m.minClosedCircleRadius > 0.0)
+                {
+                    groupMinClosedCircleRadius = (groupMinClosedCircleRadius <= 0.0)
+                        ? m.minClosedCircleRadius : std::min(groupMinClosedCircleRadius, m.minClosedCircleRadius);
+                }
                 if (m.minHoleRadius > 0.0)
                 {
                     groupMinHoleRadius = (groupMinHoleRadius <= 0.0)
@@ -818,14 +828,21 @@ public:
 
             const double effHoleRadius = (groupMinHoleRadius > 0.0) ? groupMinHoleRadius : groupMinCylRadius;
             const auto safeMinSizeFloor = [&](double maxSize) -> double {
-                if (effHoleRadius > 0.0)
+                constexpr double kComsolMinRatio[5] = {0.12, 0.08, 0.05, 0.025, 0.012};
+                double hMin = maxSize * kComsolMinRatio[tf];
+                const double effClosedR = (groupMinClosedCircleRadius > 0.0)
+                    ? groupMinClosedCircleRadius
+                    : ((group.domainClass == MeshDomainClass::PerforatedPlate ||
+                        group.domainClass == MeshDomainClass::ComplexCurved) ? effHoleRadius : 0.0);
+                if (effClosedR > 0.0)
                 {
                     constexpr double kSegsPer2Pi[5] = {6.7, 8.5, 12.0, 16.0, 22.0};
-                    const double hCurv = (2.0 * 3.14159265358979323846 * effHoleRadius) / kSegsPer2Pi[tf];
-                    return std::clamp(hCurv, maxSize * 0.02, maxSize * 0.25);
+                    const double hCurv = std::min(
+                        (2.0 * 3.14159265358979323846 * effClosedR) / kSegsPer2Pi[tf],
+                        0.85 * effClosedR);
+                    hMin = std::min(hMin, hCurv);
                 }
-                constexpr double kSpanDivs[5] = {45.0, 75.0, 120.0, 180.0, 260.0};
-                return std::clamp(group.medianExtent / kSpanDivs[tf], maxSize * 0.02, maxSize * 0.20);
+                return std::clamp(hMin, maxSize * 0.005, maxSize * 0.25);
             };
 
             switch (group.domainClass)
@@ -841,19 +858,21 @@ public:
                     std::max(medianMinDim * minDimMult, group.medianExtent / kMapMinDiv[tf]));
                 group.recommendedMaxSize = std::clamp(
                     rawMax, group.medianExtent / kMapMinDiv[tf], group.medianExtent / kMapMaxDiv[tf]);
-                group.recommendedMinMode = 0;
-                group.recommendedMinSize = 0.0;
+                group.recommendedMinMode = 1;
+                group.recommendedMinSize = safeMinSizeFloor(group.recommendedMaxSize);
                 group.recommendedFineness = (tf == 0 || (tf == 1 && group.solidUiIds.size() >= 30)) ? 0 : tf;
-                group.recommendedSurfaceCurvature = 1;
+                group.recommendedSurfaceCurvature = (maxCylFaces == 0 && maxFreeformFaces == 0) ? 0 : 1;
+                group.recommendedOptimize = 1;
                 break;
             }
             case MeshDomainClass::SimpleSweep:
             {
                 group.recommendedMaxSize = MeshAutoSizingFormula::maximumFromSpan(group.medianExtent, tf);
-                group.recommendedMinMode = 0;
-                group.recommendedMinSize = 0.0;
+                group.recommendedMinMode = 1;
+                group.recommendedMinSize = safeMinSizeFloor(group.recommendedMaxSize);
                 group.recommendedFineness = tf;
                 group.recommendedSurfaceCurvature = 1;
+                group.recommendedOptimize = 1;
                 break;
             }
             case MeshDomainClass::PerforatedPlate:
@@ -867,8 +886,7 @@ public:
                     (groupMinCylRadius <= 0.0) ||
                     (group.recommendedMaxSize <= 0.85 * groupMinCylRadius);
                 group.recommendedSurfaceCurvature = safeToDisableCurvature ? 0 : 1;
-                const bool highComplexity = (maxCylFaces >= 24 || maxTotalFaces >= 200);
-                group.recommendedOptimize = (tf == 0 && highComplexity) ? 0 : 1;
+                group.recommendedOptimize = 1;
                 break;
             }
             case MeshDomainClass::ComplexCurved:
@@ -877,16 +895,8 @@ public:
                 const double curvedMax = MeshAutoSizingFormula::maximumFromSpan(group.medianExtent, tf);
                 group.recommendedMaxSize = curvedMax;
                 group.recommendedFineness = highComplexity ? std::max(0, tf - 1) : tf;
-                if (highComplexity || tf == 0)
-                {
-                    group.recommendedMinMode = 1;
-                    group.recommendedMinSize = safeMinSizeFloor(curvedMax);
-                }
-                else
-                {
-                    group.recommendedMinMode = 0;
-                    group.recommendedMinSize = 0.0;
-                }
+                group.recommendedMinMode = 1;
+                group.recommendedMinSize = safeMinSizeFloor(curvedMax);
                 const bool safeToDisableCurvature =
                     (maxCylFaces >= 24) && (maxFreeformFaces == 0) &&
                     (groupMinCylRadius <= 0.0 || group.recommendedMaxSize <= 0.85 * groupMinCylRadius);
