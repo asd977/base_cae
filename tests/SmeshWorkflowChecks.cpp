@@ -1066,6 +1066,77 @@ static void checkHollowBentPipeAndStepSeams(const QTemporaryDir& work)
                   << ", synthVC=" << pipeVcMesh.hexahedra << " Jmin=" << pipeVcMesh.minScaledJacobian
                   << ", splitBox=" << boxMesh.hexahedra << " hexes)\n";
     }
+
+    // 4. Real multi-body assembly at VeryCoarse (read-only on C:/test/rock/123)
+    const QString real123Path = QStringLiteral("C:/test/rock/123/.meshing-cache/run-47248/data/ExportedModel.brep");
+    if (QFile::exists(real123Path))
+    {
+        TopoDS_Shape shape123;
+        BRep_Builder builder123;
+        check(BRepTools::Read(shape123, QFile::encodeName(real123Path).constData(), builder123),
+              "Read 123 ExportedModel.brep");
+        TopTools_IndexedMapOfShape solids123;
+        TopExp::MapShapes(shape123, TopAbs_SOLID, solids123);
+        const auto cls123 = MeshDomainClassifier::classify(solids123, {}, {}, 0);
+        const double span123 = maxExtentOfShape(shape123);
+
+        SmeshMeshingRequest req123;
+        req123.inputGeometryPath = real123Path;
+        req123.dimension = 3;
+        req123.elemType = 3;
+        req123.elementOrder = 1;
+        req123.conformalizeRegions = true;
+        req123.automaticSweep = true;
+        req123.allowTetFallback = true;
+        req123.lenMax = MeshAutoSizingFormula::maximumFromSpan(span123, 0);
+        req123.lenMin = 0.0;
+        req123.fineness = 0.0;
+        req123.nativeFineness = 0;
+        req123.optimize = true;
+        req123.surfaceCurvature = true;
+        req123.growthRate = 0.7;
+        req123.segmentsPerEdge = 0.3;
+        req123.segmentsPerRadius = 1.0;
+        req123.workflow.meshUuid = QStringLiteral("real-123-vc-root");
+        for (int gi = 0; gi < cls123.groups.size(); ++gi)
+        {
+            const auto& g = cls123.groups[gi];
+            SmeshSubmeshSettings sub;
+            sub.uuid = QStringLiteral("real-123-vc-sub-%1").arg(gi + 1);
+            sub.parentUuid = req123.workflow.meshUuid;
+            sub.name = g.name;
+            sub.dimension = 3;
+            sub.entityIds = g.solidUiIds;
+            for (int id : g.solidUiIds)
+                sub.entities.push_back({3, id, 0});
+            sub.maxSize = g.recommendedMaxSize;
+            sub.minSize = (g.recommendedMinMode == 1) ? g.recommendedMinSize : 0.0;
+            sub.surfaceSizing = true;
+            sub.fineness = g.recommendedFineness;
+            sub.surfaceCurvature = g.recommendedSurfaceCurvature;
+            sub.algorithmMode = g.recommendedAlgorithmMode;
+            sub.optimize = g.recommendedOptimize;
+            sub.allowAutoDecompose = true;
+            req123.workflow.submeshes.push_back(std::move(sub));
+        }
+        const auto mesh123 = generate(req123);
+        check(mesh123.volumeElementCount > 0 && mesh123.regionCount == 19,
+              "Real 123 assembly at VeryCoarse (fineness=0) must succeed across all 19 regions");
+        check((mesh123.hexahedra + mesh123.prisms) > 0,
+              "Real 123 assembly at VeryCoarse must preserve hex/prism sweep meshes");
+
+        SmeshMeshingRequest req123Tet = req123;
+        req123Tet.automaticSweep = false;
+        const auto mesh123Tet = generate(req123Tet);
+        check(mesh123Tet.volumeElementCount > 0 && mesh123Tet.regionCount == 19,
+              "Real 123 assembly at VeryCoarse pure-Tet (automaticSweep=false) must succeed across all 19 regions");
+
+        std::cout << "PASS: real 123 assembly at VeryCoarse (cells=" << mesh123.volumeElementCount
+                  << ", hex=" << mesh123.hexahedra << ", prism=" << mesh123.prisms
+                  << ", tet=" << mesh123.tetrahedra << ", pyr=" << mesh123.pyramids
+                  << ", pureTet=" << mesh123Tet.tetrahedra
+                  << ", regions=" << mesh123.regionCount << ")\n";
+    }
 }
 
 static void checkLargePerforatedSteppedParts(const QTemporaryDir& work)

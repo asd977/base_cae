@@ -21,6 +21,7 @@
 #include "MeshSmeshSweepWidget.h"
 #include "MeshSmeshPartitionWidget.h"
 #include "SmeshMeshGenerator.h"
+#include "MeshExporter.h"
 #include "core/MeshDomainClassifier.h"
 #include "core/SmeshGridMerger.h"
 #include <PickManager.h>
@@ -30,6 +31,7 @@
 #include <PublicVariables.h>
 #include <SolverFilePaths.h>
 #include <ServiceRegistry.h>
+#include <QScopedValueRollback>
 #include <qfiledialog.h>
 #include <services/OutputService.h>
 #include <services/PreProcessingService.h>
@@ -5001,27 +5003,64 @@ void MeshModuleController::setMshPickMapSolid(const MshPickMap& pickMap)
 
 void MeshModuleController::onExportGrid()
 {
-    if (!m_hasGrid || !m_importedGrid)
+    if (!m_hasGrid || !m_importedGrid || m_importedGrid->GetNumberOfCells() == 0)
     {
-        QMessageBox::warning(nullptr, QString("无可导出的网格"), QString("请先导入网格后再导出。"));
+        QMessageBox::warning(nullptr, QString("无可导出的网格"), QString("请先生成或导入网格后再导出。"));
         return;
     }
 
-    QString defaultPath = m_sourceFileName.isEmpty()
-                              ? QString("IIIN.dat")
-                              : MeshGridIO::defaultIiinOutputPath(m_sourceFileName);
+    QString defaultBasePath = QStringLiteral("mesh");
+    if (!m_sourceFileName.isEmpty())
+    {
+        const QFileInfo sourceInfo(m_sourceFileName);
+        const QString normalizedPath = sourceInfo.absoluteFilePath();
+        const bool isTemporarySource =
+            normalizedPath.contains(QStringLiteral("/tempGrid/"), Qt::CaseInsensitive) ||
+            normalizedPath.contains(QStringLiteral("\\tempGrid\\"), Qt::CaseInsensitive) ||
+            normalizedPath.contains(QStringLiteral("job-"), Qt::CaseInsensitive);
+        if (!isTemporarySource && !sourceInfo.completeBaseName().isEmpty())
+            defaultBasePath = sourceInfo.dir().filePath(sourceInfo.completeBaseName());
+    }
 
-    QString fileName = QFileDialog::getSaveFileName(nullptr, QString("导出计算网格"), defaultPath,
-                                                    QString("计算网格文件 (*.dat)"));
+    QString selectedFilter;
+    const QString fileName = QFileDialog::getSaveFileName(
+        nullptr,
+        QStringLiteral("导出网格"),
+        defaultBasePath,
+        MeshExporter::fileDialogFilters(),
+        &selectedFilter);
     if (fileName.isEmpty())
         return;
 
+    QString resolvedPath;
+    MeshExportFormat resolvedFormat = MeshExportFormat::Auto;
     QString err;
-    if (!MeshGridIO::instance().exportIiinFile(fileName, m_importedGrid, &err, m_verticalAxis))
+    if (!MeshExporter::resolveSavePathAndFormat(
+            fileName, selectedFilter, resolvedPath, resolvedFormat, &err))
     {
-        QMessageBox::warning(nullptr, QString("导出失败"),
-                             err.isEmpty() ? QString("IIIN.DAT 导出失败") : err);
+        QMessageBox::warning(nullptr, QStringLiteral("导出失败"),
+                             err.isEmpty() ? QStringLiteral("无法确定网格导出格式。") : err);
         return;
+    }
+
+    if (!MeshExporter::exportMesh(
+            resolvedPath,
+            resolvedFormat,
+            m_importedGrid,
+            &MeshGridIO::instance().getMeshMapRef(),
+            m_verticalAxis,
+            &err))
+    {
+        QMessageBox::warning(nullptr, QStringLiteral("导出失败"),
+                             err.isEmpty() ? QStringLiteral("网格导出失败。") : err);
+        return;
+    }
+
+    if (auto* out = ServiceRegistry::instance().getService<OutputService>())
+    {
+        out->outputLog(
+            QStringLiteral("网格已导出至：%1（%2）")
+                .arg(resolvedPath, MeshExporter::formatDisplayName(resolvedFormat)));
     }
 }
 
@@ -5032,6 +5071,7 @@ void MeshModuleController::onMeshGlobal()
     {
         if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
             pm->setCurrentItem(existed);
+        ensureAutoMeshNodes(-1, false);
         return;
     }
     MeshGlobalMeshingWidget* w = new MeshGlobalMeshingWidget();
@@ -5044,6 +5084,7 @@ void MeshModuleController::onMeshGlobal()
     m_gridNode->setExpanded(true);
     if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
         pm->setCurrentItem(node);
+    ensureAutoMeshNodes(-1, false);
 }
 
 void MeshModuleController::onMeshSingle() { openLocalMeshSettings(3); }
@@ -9750,6 +9791,132 @@ void MeshModuleController::autoCreateDomainSubmeshes()
     }
 }
 
+void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshUntouchedAutoNodes)
+{
+    if (m_ensuringAutoNodes || !m_gridNode)
+        return;
+    QScopedValueRollback<bool> guard(m_ensuringAutoNodes, true);
+
+    auto* root = findDirectChildByKind(m_gridNode, QStringLiteral("GlobalMeshing"));
+    auto* global = root ? dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()) : nullptr;
+    if (!root || !global || global->meshingDimension() != 3)
+        return;
+
+    auto* pre = ServiceRegistry::instance().getService<PreProcessingService>();
+    const auto snap = pre ? pre->nativeCadSnapshot() : std::shared_ptr<const NativeCadSnapshot>{};
+    if (!snap || snap->shape.IsNull() || snap->entities[3].Extent() < 1)
+        return;
+
+    bool createdPartition = false;
+    if (!findDirectChildByKind(root, QStringLiteral("SmeshPartition"))) {
+        auto* page = new MeshSmeshPartitionWidget();
+        bindSmeshPage(page);
+        auto* pNode = new ProjectNode(tr("辅助分块"), QUuid::createUuid().toString(), page);
+        pNode->setData(0, ProjectNode::RoleUuid, pNode->getUuid());
+        pNode->setData(0, ProjectNode::RoleKind, QStringLiteral("SmeshPartition"));
+        pNode->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
+        root->addChild(pNode);
+        root->setExpanded(true);
+        page->setMeshPlanIdentity(root->getUuid(), root->text(0));
+        createdPartition = true;
+    }
+
+    if (snap->entities[3].Extent() < 2)
+        return;
+
+    QList<ProjectNode*> autoNodes;
+    bool hasManualVolumeSubmesh = false;
+    for (auto* child : root->getChildren()) {
+        if (!child || child->data(0, ProjectNode::RoleKind).toString() != QStringLiteral("SmeshVolumeSubmesh"))
+            continue;
+        if (auto* subPage = dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
+            if (subPage->isAutoGenerated())
+                autoNodes.push_back(child);
+            else
+                hasManualVolumeSubmesh = true;
+        }
+    }
+    if (hasManualVolumeSubmesh || !sweptCadVolumeIds().isEmpty())
+        return;
+    if (!autoNodes.isEmpty() && !refreshUntouchedAutoNodes)
+        return;
+
+    const int tf = (targetFineness >= 0)
+        ? std::clamp(targetFineness, 0, 4)
+        : std::clamp(global->saveJson().value(QStringLiteral("smesh_fineness")).toInt(2), 0, 4);
+
+    QVector<int> scopeIds;
+    if (!global->usesAllGeometry()) {
+        for (int id : global->selectedGeometryIds())
+            if (id > 0) scopeIds.push_back(id);
+    }
+    const MeshDomainClassificationResult classified =
+        MeshDomainClassifier::classify(*snap, scopeIds, {}, tf);
+
+    auto removeAutoNodes = [&]() {
+        auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
+        for (ProjectNode* oldNode : autoNodes) {
+            if (!oldNode) continue;
+            if (pm && oldNode->getPage() && oldNode->getPage()->isVisible())
+                pm->setCurrentItem(root);
+            root->removeChild(oldNode);
+            std::function<void(ProjectNode*)> destroy = [&](ProjectNode* item) {
+                const auto children = item->getChildren();
+                for (auto* ch : children) { item->removeChild(ch); destroy(ch); }
+                if (auto* page = item->getPage()) { page->beforeUnload(); item->setPage(nullptr); delete page; }
+                delete item;
+            };
+            destroy(oldNode);
+        }
+        autoNodes.clear();
+    };
+
+    if (classified.groups.size() < 2) {
+        if (refreshUntouchedAutoNodes && !autoNodes.isEmpty())
+            removeAutoNodes();
+        return;
+    }
+
+    const bool hadAutoNodes = !autoNodes.isEmpty();
+    removeAutoNodes();
+
+    QSet<QString> usedNames;
+    for (auto* child : root->getChildren())
+        usedNames.insert(child->text(0));
+
+    for (const auto& g : classified.groups) {
+        QString nodeName = g.name;
+        int suffix = 2;
+        while (usedNames.contains(nodeName))
+            nodeName = QStringLiteral("%1-%2").arg(g.name).arg(suffix++);
+        usedNames.insert(nodeName);
+
+        auto* page = new MeshSmeshSubmeshWidget(3);
+        bindSmeshPage(page);
+        auto* node = new ProjectNode(nodeName, QUuid::createUuid().toString(), page);
+        node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+        node->setData(0, ProjectNode::RoleKind, QStringLiteral("SmeshVolumeSubmesh"));
+        node->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
+        root->addChild(node);
+        page->applyDomainPreset(nodeName, g.solidUiIds, g.recommendedMaxSize,
+                                g.recommendedMinMode, g.recommendedMinSize,
+                                g.recommendedFineness, g.recommendedSurfaceCurvature,
+                                g.recommendedAlgorithmMode, g.recommendedOptimize);
+        page->setAutoGenerated(true);
+        node->setText(0, page->settings().name);
+    }
+    root->setExpanded(true);
+    global->invalidateAutomaticPreviewCache();
+    if (!hadAutoNodes) {
+        if (auto* out = ServiceRegistry::instance().getService<OutputService>()) {
+            out->outputLog(tr("已自动创建 %1 个特征分域节点%2（共 %3 个几何体），可在左侧树中查看或微调。")
+                               .arg(classified.groups.size())
+                               .arg(createdPartition ? tr("及「辅助分块」节点") : QString())
+                               .arg(classified.solids.size()));
+        }
+    }
+}
+
 void MeshModuleController::removeSmeshNode(const QString& uuid)
 {
     auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();auto* node=pm?pm->findNodeByUuid(uuid):nullptr;
@@ -9816,12 +9983,29 @@ bool MeshModuleController::collectSmeshWorkflow(const QString& meshUuid,SmeshWor
     const auto planes=MeshSmeshWorkflowState::planePayload(partitionRules);
     // Detect duplicate ownership before filtering out tasks with no valid
     // direction. An unconfigured row must also belong to only one node.
+    QSet<int> manualVolumeIds;
+    bool hasAnyAutoVolume = false;
+    for (auto* child : root->getChildren()) {
+        if (auto* subPage = dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
+            const auto s = subPage->settings();
+            if (s.dimension == 3) {
+                if (subPage->isAutoGenerated()) hasAnyAutoVolume = true;
+                else for (int id : s.entityIds) manualVolumeIds.insert(id);
+            }
+        }
+    }
+    const bool filterAutoDuplicates = hasAnyAutoVolume && !manualVolumeIds.isEmpty();
+
     QSet<QString> sweepAssignments;
     QSet<int> regionalMethodAssigned;
     std::function<bool(ProjectNode*,QString)> walk=[&](ProjectNode* node,QString parentUuid){
         for(auto* child:node->getChildren()) {
             if(auto* page=dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
                 auto sub=page->settings();sub.parentUuid=parentUuid;
+                if (filterAutoDuplicates && page->isAutoGenerated() && sub.dimension == 3) {
+                    sub.entityIds.removeIf([&](int id) { return manualVolumeIds.contains(id); });
+                    if (sub.entityIds.isEmpty()) continue;
+                }
                 if(sub.entityIds.isEmpty()){
                     // An unused volume sizing node must not block a complete
                     // sweep mesh. It has no effect until an eligible solid is selected.

@@ -269,7 +269,7 @@ static void scopedSizeRecommendationChecks(QTreeWidget* tree, MeshModuleControll
     check(global && global->getPage() && global->data(0, ProjectNode::RoleKind) == "GlobalMeshing", "global mesh settings page");
     global->getPage()->beforeLoad();
     const double globalSize = global->getPage()->saveJson().value("max_size").toDouble();
-    check(std::abs(globalSize - 3.) < 1.e-5, "global recommendation uses the whole model");
+    check(std::abs(globalSize - 75.0 / 15.0) < 1.e-5, "global recommendation uses the whole model");
     auto* controller = dynamic_cast<QObject*>(&mesh);
     for (int dimension : {3, 2, 1})
     {
@@ -292,24 +292,24 @@ static void scopedSizeRecommendationChecks(QTreeWidget* tree, MeshModuleControll
         check(dimension == 3 || !smallIds.isEmpty(), "small region has subshapes");
         selectEntity(dimension == 3 ? small : smallIds.first().toInt());
         recommend->click();
-        check(std::abs(maximum->value() - .2) < 1.e-5, "recommendation uses selected geometry span");
+        check(std::abs(maximum->value() - 5.0 / 15.0) < 1.e-5, "recommendation uses selected geometry span");
         if (dimension >= 2)
             check(page->saveJson().value("min_size").toDouble(-1.) == 0., "recommendation enables local automatic minimum");
         if (dimension == 3)
         {
             selectEntity(large);
-            check(std::abs(maximum->value() - .2) < 1.e-5, "selection changes leave the current size editable");
+            check(std::abs(maximum->value() - 5.0 / 15.0) < 1.e-5, "selection changes leave the current size editable");
             recommend->click();
-            check(std::abs(maximum->value() - 1.) < 1.e-5, "larger region receives a larger size");
+            check(std::abs(maximum->value() - 25.0 / 15.0) < 1.e-5, "larger region receives a larger size");
             auto* fineness = page->findChild<QComboBox*>("submeshFineness");
             fineness->setCurrentIndex(fineness->findData(4));
             recommend->click();
-            check(std::abs(maximum->value() - .5) < 1.e-5, "finest preset recommends a smaller size");
+            check(std::abs(maximum->value() - 25.0 / 38.0) < 1.e-5, "finest preset recommends a smaller size");
             auto* mode = page->findChild<QComboBox*>("submeshMinimumMode");
             mode->setCurrentIndex(mode->findData(1));
-            page->findChild<QDoubleSpinBox*>("submeshMinSize")->setValue(.75);
+            page->findChild<QDoubleSpinBox*>("submeshMinSize")->setValue(1.0);
             recommend->click();
-            check(maximum->value() == .75 && page->saveJson().value("min_size").toDouble() == .75,
+            check(maximum->value() == 1.0 && page->saveJson().value("min_size").toDouble() == 1.0,
                   "recommendation respects explicit minimum");
         }
         if (dimension == 1)
@@ -1334,6 +1334,40 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     for (auto* label : volume->getPage()->findChildren<QLabel*>())
         explainsMismatch |= label->isVisible() && label->text().contains(QStringLiteral("原网格已保留"));
     check(explainsMismatch, "incremental page explains geometry mismatch");
+
+    // Fresh heterogeneous multi-solid project: GlobalMeshing auto-creates 辅助分块 + feature domain
+    // submeshes without stealing selection, and auto-displays block preview without clicking Preview.
+    mesh->newProject();
+    geometry->newProject();
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessCylinder);
+    auto* cyl2 = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(cyl2 && cyl2->getPage(), "heterogeneous cylinder page");
+    cyl2->getPage()->loadJson({{"height", 10}, {"radius", 3}, {"x", 0}, {"y", 0}, {"z", 0}});
+    cyl2->getPage()->findChild<QPushButton*>("generateButton")->click();
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessBox);
+    auto* box2 = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(box2 && box2->getPage(), "heterogeneous box page");
+    box2->getPage()->loadJson({{"length", 6}, {"width", 6}, {"height", 6}, {"x", 20}, {"y", 0}, {"z", 0}});
+    box2->getPage()->findChild<QPushButton*>("generateButton")->click();
+    check(geometry->listEntityIds(3).size() == 2, "heterogeneous 2-solid geometry ready");
+
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshGlobal);
+    auto* autoGlobal = dynamic_cast<ProjectNode*>(tree->currentItem());
+    check(autoGlobal && autoGlobal->data(0, ProjectNode::RoleKind) == QStringLiteral("GlobalMeshing"),
+          "opening GlobalMeshing keeps selection on GlobalMeshing");
+    bool hasPartitionChild = false;
+    int autoVolumeChildren = 0;
+    for (auto* ch : autoGlobal->getChildren()) {
+        const QString k = ch->data(0, ProjectNode::RoleKind).toString();
+        if (k == QStringLiteral("SmeshPartition")) hasPartitionChild = true;
+        if (k == QStringLiteral("SmeshVolumeSubmesh") && ch->getPage() &&
+            ch->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool())
+            ++autoVolumeChildren;
+    }
+    check(hasPartitionChild, "GlobalMeshing auto-creates SmeshPartition node");
+    check(autoVolumeChildren >= 2, "GlobalMeshing auto-creates feature domain submesh nodes");
+    check(waitFor([&] { return visiblePlan(autoGlobal->getPage()); }),
+          "GlobalMeshing auto-displays block preview without clicking preview");
 
     registry.registerService<ProjectManagerService>(previousTree);
     std::cout << "Mesh preview and incremental replacement checks passed\n";

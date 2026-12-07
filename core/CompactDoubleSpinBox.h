@@ -2,6 +2,7 @@
 
 #include <QDoubleSpinBox>
 #include <QRegularExpression>
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include "NumericText.h"
@@ -15,6 +16,60 @@ public:
     explicit CompactDoubleSpinBox(QWidget* parent = nullptr) : QDoubleSpinBox(parent)
     {
         setValue(value());
+    }
+
+    void setAdaptiveScaleStepping(bool enabled) { m_adaptiveScaleStepping = enabled; }
+    bool adaptiveScaleStepping() const { return m_adaptiveScaleStepping; }
+
+    void stepBy(int steps) override
+    {
+        if (!m_adaptiveScaleStepping || steps == 0)
+        {
+            QDoubleSpinBox::stepBy(steps);
+            return;
+        }
+        double v = value();
+        if (!std::isfinite(v) || v <= 0.0)
+        {
+            if (steps > 0)
+                QDoubleSpinBox::stepBy(steps);
+            return;
+        }
+        auto niceStep = [this](double ref) -> double {
+            const double raw = std::abs(ref) * 0.12;
+            if (!std::isfinite(raw) || raw <= 0.0)
+                return singleStep();
+            const double mag = std::pow(10.0, std::floor(std::log10(raw)));
+            const double norm = raw / mag;
+            const double nice = (norm < 1.5) ? 1.0 : (norm < 3.5 ? 2.0 : (norm < 7.5 ? 5.0 : 10.0));
+            return nice * mag;
+        };
+        const int count = std::abs(steps);
+        for (int i = 0; i < count; ++i)
+        {
+            if (steps > 0)
+            {
+                const double step = niceStep(v);
+                double next = std::floor(v / step + 1.0e-9) * step + step;
+                if (next - v < 0.35 * step)
+                    next += step;
+                v = std::min(maximum(), next);
+            }
+            else
+            {
+                const double step = niceStep(v * 0.85);
+                double next = std::ceil(v / step - 1.0e-9) * step - step;
+                if (v - next < 0.35 * step)
+                    next -= step;
+                if (next <= minimum())
+                {
+                    v = minimum();
+                    break;
+                }
+                v = next;
+            }
+        }
+        setValue(std::clamp(v, minimum(), maximum()));
     }
 
     static bool evaluateExpression(const QString& raw, double& outValue)
@@ -227,4 +282,7 @@ protected:
             return QString::number(value, 'g', 6);
         return NumericText::trimFixedZeros(QDoubleSpinBox::textFromValue(value), locale());
     }
+
+private:
+    bool m_adaptiveScaleStepping = false;
 };

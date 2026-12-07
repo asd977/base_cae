@@ -117,6 +117,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     Q_INVOKABLE void addSmeshSubmesh(int dimension, const QString& parentUuid);
     Q_INVOKABLE void addSmeshSweep();
     Q_INVOKABLE void addSmeshPartition();
+    void ensureAutoMeshNodes(int targetFineness = -1, bool refreshUntouchedAutoNodes = false);
     Q_INVOKABLE void addSmeshTet();
     Q_INVOKABLE void addMeshVolumeControl();
     Q_INVOKABLE void addMeshFaceControl();
@@ -217,4 +218,5 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     QVector<VolumeControlRule> m_volumeRules;
     vtkSmartPointer<vtkActor> m_previewActor;
     vtkSmartPointer<vtkUnstructuredGrid> m_previewGrid;
+    bool m_ensuringAutoNodes = false;
 };

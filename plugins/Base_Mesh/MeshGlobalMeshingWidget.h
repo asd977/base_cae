@@ -22,7 +22,10 @@ class QDoubleSpinBox;
 class QListWidget;
 class QLabel;
 class QPushButton;
+class QSlider;
 class QTemporaryDir;
+class QTimer;
+class QToolButton;
 
 namespace Ui
 {
@@ -142,6 +145,8 @@ class MeshGlobalMeshingWidget : public BasePage
     void refreshAlgoCombo(int dim);
     void refreshElemCombo(int dim);
     void updateAlgorithmControls();
+    void updateSizeModeIndicators();
+    void scheduleAutoPreview();
     void runMeshing(QWidget* previewOrigin = nullptr, MeshControlSelectionPresentation* presentation = nullptr,
                     QWidget* feedbackOrigin = nullptr);
     MeshAutomaticPlanWidget* ensurePlanPanel(QWidget* origin);
@@ -175,6 +180,19 @@ class MeshGlobalMeshingWidget : public BasePage
     QCheckBox* m_automaticMin = nullptr;
     QCheckBox* m_automaticMax = nullptr;
     QComboBox* m_fineness = nullptr;
+    QSlider* m_finenessSlider = nullptr;
+    QLabel* m_maxAutoState = nullptr;
+    QLabel* m_minAutoState = nullptr;
+    QPushButton* m_resetAutoSize = nullptr;
+    QWidget* m_scopeDetailWidget = nullptr;
+    QToolButton* m_advancedToggle = nullptr;
+    QWidget* m_advancedContainer = nullptr;
+    QTimer* m_autoPreviewDebounce = nullptr;
+    bool m_updatingSizes = false;
+    bool m_threadIsPreview = false;
+    bool m_pendingGenerate = false;
+    QString m_pendingIncrementalUuid;
+    QPointer<QWidget> m_pendingFeedbackOrigin;
     QDoubleSpinBox* m_growthRate = nullptr;
     QDoubleSpinBox* m_segmentsPerEdge = nullptr;
     QDoubleSpinBox* m_segmentsPerRadius = nullptr;

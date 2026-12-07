@@ -19,6 +19,7 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
 
@@ -48,10 +49,12 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
     auto* nameRow=new QFormLayout;
     nameRow->addRow(tr("名称"),m_name);
     layout->addLayout(nameRow);
-    auto* group=new QGroupBox(tr("网格参数"),this);
+    auto* group=new QGroupBox(dimension==3?tr("尺寸控制"):tr("网格参数"),this);
     auto* form=new QFormLayout(group);
     form->setSpacing(7);
+    m_paramsForm=form;
     m_max=sizeEditor(this,"submeshMaxSize");
+    static_cast<CompactDoubleSpinBox*>(m_max)->setAdaptiveScaleStepping(true);
     m_recommendSize=new QPushButton(tr("按区域推荐"),this);
     m_recommendSize->setObjectName("submeshRecommendSize");
     m_recommendSize->setToolTip(dimension>=2
@@ -65,25 +68,61 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
     m_minMode=new QComboBox(this); m_minMode->setObjectName("submeshMinimumMode");
     m_minMode->addItem(tr("继承父级"),-1); m_minMode->addItem(tr("自动"),0); m_minMode->addItem(tr("指定尺寸"),1);
     m_min=sizeEditor(this,"submeshMinSize",.1); m_min->setSpecialValueText(QString()); m_min->setMinimum(1.e-8);
-    if (dimension>=2) { form->addRow(tr("最小尺寸"),m_minMode); form->addRow(tr("最小尺寸值"),m_min); }
+    static_cast<CompactDoubleSpinBox*>(m_min)->setAdaptiveScaleStepping(true);
+    if (dimension>=2) {
+        form->addRow(tr("最小尺寸"),m_minMode);
+        form->addRow(tr("最小尺寸值"),m_min);
+        form->setRowVisible(m_min,false);
+    }
     else { m_minMode->hide(); m_min->hide(); }
     m_min->setEnabled(false);
-    connect(m_minMode,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{m_min->setEnabled(m_minMode->currentData().toInt()==1);});
+    connect(m_minMode,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{
+        const bool manual=m_minMode->currentData().toInt()==1;
+        m_min->setEnabled(manual);
+        if(m_paramsForm && m_dimension>=2)m_paramsForm->setRowVisible(m_min,manual);
+    });
     if(dimension==3) {
-        m_scope=new QComboBox(this); m_scope->setObjectName("submeshSizingScope");
-        m_scope->addItem(tr("表面及内部"),1); m_scope->addItem(tr("仅内部"),0);
-        form->addRow(tr("作用范围"),m_scope);
-        m_algorithmMode=new QComboBox(this); m_algorithmMode->setObjectName("submeshAlgorithmMode");
+        m_fineness=new QComboBox(this); m_fineness->setObjectName("submeshFineness"); m_fineness->addItem(tr("继承父级"),-1);
+        const QStringList levels{tr("极粗"),tr("粗"),tr("标准"),tr("细"),tr("极细")};
+        for(int i=0;i<levels.size();++i)m_fineness->addItem(levels[i],i);
+        form->insertRow(0,tr("细化程度"),m_fineness);
+
+        m_advancedToggle=new QToolButton(this);
+        m_advancedToggle->setObjectName(QStringLiteral("submeshAdvancedToggle"));
+        m_advancedToggle->setText(tr("高级参数"));
+        m_advancedToggle->setCheckable(true);
+        m_advancedToggle->setChecked(false);
+        m_advancedToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_advancedToggle->setArrowType(Qt::RightArrow);
+        m_advancedToggle->setAutoRaise(true);
+
+        m_advancedContainer=new QWidget(this);
+        m_advancedContainer->setObjectName(QStringLiteral("submeshAdvancedContainer"));
+        m_advancedContainer->setVisible(false);
+        auto* advOuter=new QVBoxLayout(m_advancedContainer);
+        advOuter->setContentsMargins(0,0,0,0);
+        auto* advGroup=new QGroupBox(m_advancedContainer);
+        auto* advForm=new QFormLayout(advGroup);
+        advForm->setSpacing(7);
+
+        m_algorithmMode=new QComboBox(advGroup); m_algorithmMode->setObjectName("submeshAlgorithmMode");
         m_algorithmMode->addItem(tr("跟随整体（仅控制尺寸）"),SmeshMeshOptions::Inherit);
         m_algorithmMode->addItem(tr("强制四面体"),SmeshMeshOptions::ForceTet);
         m_algorithmMode->setToolTip(tr("仅控制该体区域的局部尺寸与密度；如需指定结构化映射或扫掠，请使用「扫掠/六面体设置」。"));
-        form->insertRow(0,tr("网格算法"),m_algorithmMode);
-        m_fineness=new QComboBox(this); m_fineness->setObjectName("submeshFineness"); m_fineness->addItem(tr("继承父级"),-1);
-        const QStringList levels{tr("很粗"),tr("粗"),tr("中等"),tr("细"),tr("很细")};
-        for(int i=0;i<levels.size();++i)m_fineness->addItem(levels[i],i);
-        form->addRow(tr("细化程度"),m_fineness);
-        m_optimize=inheritedToggle(this,"submeshOptimize"); form->addRow(tr("网格优化"),m_optimize);
-        m_curvature=inheritedToggle(this,"submeshCurvature"); form->addRow(tr("曲率细化"),m_curvature);
+        advForm->addRow(tr("网格算法"),m_algorithmMode);
+
+        m_scope=new QComboBox(advGroup); m_scope->setObjectName("submeshSizingScope");
+        m_scope->addItem(tr("表面及内部"),1); m_scope->addItem(tr("仅内部"),0);
+        advForm->addRow(tr("作用范围"),m_scope);
+
+        m_optimize=inheritedToggle(advGroup,"submeshOptimize"); advForm->addRow(tr("网格优化"),m_optimize);
+        m_curvature=inheritedToggle(advGroup,"submeshCurvature"); advForm->addRow(tr("曲率细化"),m_curvature);
+        advOuter->addWidget(advGroup);
+
+        connect(m_advancedToggle,&QToolButton::toggled,this,[this](bool expanded){
+            m_advancedToggle->setArrowType(expanded?Qt::DownArrow:Qt::RightArrow);
+            m_advancedContainer->setVisible(expanded);
+        });
     } else if(dimension==2) {
         m_algorithmMode=new QComboBox(this); m_algorithmMode->setObjectName("submeshAlgorithmMode");
         m_algorithmMode->addItem(tr("跟随整体"),0); m_algorithmMode->addItem(tr("相邻体使用四面体"),1);
@@ -101,6 +140,10 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
                 &MeshSmeshSubmeshWidget::updateSizeRecommendationControls);
     }
     layout->addWidget(group);
+    if(m_advancedToggle && m_advancedContainer) {
+        layout->addWidget(m_advancedToggle);
+        layout->addWidget(m_advancedContainer);
+    }
     auto* entitiesGroup=new QGroupBox(tr("几何范围"),this);
     auto* entitiesLayout=new QVBoxLayout(entitiesGroup);
     entitiesLayout->setContentsMargins(8, 8, 8, 8);
@@ -179,9 +222,20 @@ MeshSmeshSubmeshWidget::MeshSmeshSubmeshWidget(int dimension, QWidget* parent)
         connect(compute, &QPushButton::clicked, this, [this] { stopGeometryPick(); emit computeRequested(getUuid()); });
     }
     connect(m_name,&QLineEdit::textChanged,this,&MeshSmeshSubmeshWidget::configurationChanged);
-    if(m_algorithmMode)
+    connect(m_name,&QLineEdit::textEdited,this,[this]{ m_autoGenerated=false; });
+    auto markManualEdit=[this]{ m_autoGenerated=false; };
+    connect(m_max,qOverload<double>(&QDoubleSpinBox::valueChanged),this,markManualEdit);
+    connect(m_minMode,qOverload<int>(&QComboBox::currentIndexChanged),this,markManualEdit);
+    connect(m_min,qOverload<double>(&QDoubleSpinBox::valueChanged),this,markManualEdit);
+    if(m_fineness) connect(m_fineness,qOverload<int>(&QComboBox::currentIndexChanged),this,markManualEdit);
+    if(m_optimize) connect(m_optimize,qOverload<int>(&QComboBox::currentIndexChanged),this,markManualEdit);
+    if(m_curvature) connect(m_curvature,qOverload<int>(&QComboBox::currentIndexChanged),this,markManualEdit);
+    if(m_scope) connect(m_scope,qOverload<int>(&QComboBox::currentIndexChanged),this,markManualEdit);
+    if(m_algorithmMode) {
         connect(m_algorithmMode,QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this,&MeshSmeshSubmeshWidget::configurationChanged);
+        connect(m_algorithmMode,qOverload<int>(&QComboBox::currentIndexChanged),this,markManualEdit);
+    }
     updateSizeRecommendationControls();
 }
 
@@ -262,6 +316,7 @@ void MeshSmeshSubmeshWidget::refreshEntities()
 }
 void MeshSmeshSubmeshWidget::updateSelection()
 {
+    m_autoGenerated = false;
     m_selected.clear();QList<int> highlight;
     for(int i=0;i<m_entities->count();++i) {
         auto* item=m_entities->item(i);
@@ -318,6 +373,7 @@ void MeshSmeshSubmeshWidget::recommendSize()
     m_max->setValue(std::max({recommended, manualMin, 1.e-8}));
     if (m_dimension >= 2 && minMode < 0)
         m_minMode->setCurrentIndex(m_minMode->findData(0));
+    m_autoGenerated = false;
     emit configurationChanged();
 }
 
@@ -341,7 +397,7 @@ QJsonObject MeshSmeshSubmeshWidget::saveJson()
     return {{"name",s.name},{"dimension",s.dimension},{"entity_ids",ids},{"max_size",s.maxSize},{"min_size",s.minSize},
         {"fineness",s.fineness},{"optimize",s.optimize},{"curvature",s.surfaceCurvature},{"surface_sizing",s.surfaceSizing},
         {"algorithm_mode",s.algorithmMode},{"allow_auto_decompose",s.allowAutoDecompose},{"edge_segments",s.edgeSegments},{"edge_bias",s.edgeBias},
-        {"curvature_segments",s.curvatureSegments}};
+        {"curvature_segments",s.curvatureSegments},{"auto_generated",m_autoGenerated}};
 }
 void MeshSmeshSubmeshWidget::loadJson(const QJsonObject& obj)
 {
@@ -366,6 +422,16 @@ void MeshSmeshSubmeshWidget::loadJson(const QJsonObject& obj)
     }
     if(m_segments){m_segments->setValue(obj.value("edge_segments").toInt());m_bias->setValue(obj.value("edge_bias").toDouble(1.));}
     if(m_faceCurvature)m_faceCurvature->setValue(obj.value("curvature_segments").toInt());
+    if(m_paramsForm && m_dimension>=2)
+        m_paramsForm->setRowVisible(m_min,m_minMode->currentData().toInt()==1);
+    if(m_dimension==3 && m_advancedToggle) {
+        const bool adv=(m_algorithmMode && m_algorithmMode->currentData().toInt()!=SmeshMeshOptions::Inherit)
+            || (m_scope && !m_scope->currentData().toBool())
+            || (m_optimize && m_optimize->currentData().toInt()!=-1)
+            || (m_curvature && m_curvature->currentData().toInt()!=-1);
+        m_advancedToggle->setChecked(adv);
+    }
+    m_autoGenerated=obj.value("auto_generated").toBool(false);
     updateSizeRecommendationControls();
 }
 
@@ -399,6 +465,8 @@ void MeshSmeshSubmeshWidget::applyDomainPreset(const QString& displayName, const
         if (minModeIdx >= 0)
             m_minMode->setCurrentIndex(minModeIdx);
         m_min->setEnabled(resolvedMinMode == 1);
+        if (m_paramsForm && m_dimension >= 2)
+            m_paramsForm->setRowVisible(m_min, resolvedMinMode == 1);
         if (resolvedMinMode == 1 && minSize > 0.0)
             m_min->setValue(minSize);
 
@@ -420,6 +488,13 @@ void MeshSmeshSubmeshWidget::applyDomainPreset(const QString& displayName, const
         }
     }
     refreshEntities();
+    if (m_dimension == 3 && m_advancedToggle) {
+        const bool adv = (m_algorithmMode && m_algorithmMode->currentData().toInt() != SmeshMeshOptions::Inherit)
+            || (m_scope && !m_scope->currentData().toBool())
+            || (m_optimize && m_optimize->currentData().toInt() != -1)
+            || (m_curvature && m_curvature->currentData().toInt() != -1);
+        m_advancedToggle->setChecked(adv);
+    }
     updateSizeRecommendationControls();
     emit configurationChanged();
 }
@@ -427,6 +502,7 @@ void MeshSmeshSubmeshWidget::applyDomainPreset(const QString& displayName, const
 void MeshSmeshSubmeshWidget::addForceTetVolume(int volumeUiId)
 {
     if (m_dimension != 3 || volumeUiId <= 0) return;
+    m_autoGenerated = false;
     if (m_algorithmMode) {
         const int idx = m_algorithmMode->findData(SmeshMeshOptions::ForceTet);
         if (idx >= 0) m_algorithmMode->setCurrentIndex(idx);

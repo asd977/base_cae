@@ -1,4 +1,5 @@
 #include "core/MeshAutoSizing.h"
+#include "core/MeshDomainClassifier.h"
 #include "core/MeshFaceSizePolicy.h"
 #include "core/MeshSmeshWorkflowState.h"
 #include "MeshGlobalMeshingWidget.h"
@@ -6,6 +7,8 @@
 #include <MeshWorkingPaths.h>
 
 #include "SmeshMeshGenerator.h"
+#include "MeshExporter.h"
+#include "MeshGridIO.h"
 #include "MeshModuleController.h"
 #include "ui_MeshGlobalMeshingWidget.h"
 
@@ -31,6 +34,7 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -41,9 +45,12 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QEvent>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QScrollArea>
+#include <QSlider>
 #include <QTimer>
+#include <QToolButton>
 #include "CompactDoubleSpinBox.h"
 #include <QDesktopServices>
 #include <QDir>
@@ -308,15 +315,222 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
 {
     Q_UNUSED(parent);
     ui->setupUi(this);
+    ui->widget->hide();
+    ui->contentLayout->setSpacing(8);
+
+    if (auto* rootLayout = qobject_cast<QVBoxLayout*>(this->layout()))
+        rootLayout->insertWidget(0, m_selectionPresentation.createViewSelector(this));
+
+    setupGeometryScope();
+    initCombos();
+
+    // Keep legacy fields and internal auto-state checkboxes for backwards project
+    // compatibility while presenting a clean 4-section layout.
+    ui->dsFactor->hide();
+    m_automaticMax = new QCheckBox(tr("按模型自动确定最大尺寸"), this);
+    m_automaticMax->setObjectName(QStringLiteral("smeshAutomaticMaxSize"));
+    m_automaticMax->setChecked(true);
+    m_automaticMax->hide();
+    m_automaticMin = new QCheckBox(tr("自动确定最小尺寸"), this);
+    m_automaticMin->setObjectName(QStringLiteral("smeshAutomaticMinSize"));
+    m_automaticMin->setChecked(true);
+    m_automaticMin->hide();
+
+    auto spin = [this](const char* name, double minimum, double maximum, int decimals, double step, double value) {
+        auto* field = new CompactDoubleSpinBox(this);
+        field->setObjectName(name);
+        field->setDecimals(decimals);
+        field->setRange(minimum, maximum);
+        field->setSingleStep(step);
+        field->setValue(value);
+        return field;
+    };
+    m_growthRate = spin("smeshGrowthRate", 0.01, 1.0, 3, 0.05, 0.3);
+    m_segmentsPerEdge = spin("smeshSegmentsPerEdge", 0.05, 20.0, 2, 0.25, 1.0);
+    m_segmentsPerRadius = spin("smeshSegmentsPerRadius", 0.1, 50.0, 2, 0.5, 2.0);
+
+    int insertIdx = 0;
+
+    // 1. 快速划分（粗细档位 + 一键生成/取消）
+    auto* quickGroup = new QGroupBox(tr("快速划分"), this);
+    quickGroup->setObjectName(QStringLiteral("meshQuickGroup"));
+    auto* quickLayout = new QVBoxLayout(quickGroup);
+    quickLayout->setContentsMargins(9, 9, 9, 9);
+    quickLayout->setSpacing(8);
+
+    auto* finenessRow = new QHBoxLayout();
+    finenessRow->setContentsMargins(0, 0, 0, 0);
+    finenessRow->setSpacing(6);
+    ui->labelFactor->setText(tr("网格粗细"));
+    m_finenessSlider = new QSlider(Qt::Horizontal, quickGroup);
+    m_finenessSlider->setObjectName(QStringLiteral("smeshFinenessSlider"));
+    m_finenessSlider->setRange(0, 4);
+    m_finenessSlider->setTickPosition(QSlider::TicksBelow);
+    m_finenessSlider->setTickInterval(1);
+    m_finenessSlider->setValue(2);
+
+    m_fineness = new QComboBox(quickGroup);
+    m_fineness->setObjectName(QStringLiteral("smeshFineness"));
+    const QStringList levels{tr("极粗"), tr("粗"), tr("标准"), tr("细"), tr("极细"), tr("自定义")};
+    for (int i = 0; i < levels.size(); ++i)
+        m_fineness->addItem(levels[i], i);
+    m_fineness->setCurrentIndex(2);
+    finenessRow->addWidget(ui->labelFactor);
+    finenessRow->addWidget(m_finenessSlider, 1);
+    finenessRow->addWidget(m_fineness);
+    quickLayout->addLayout(finenessRow);
+
+    auto* actionRow = new QHBoxLayout();
+    actionRow->setContentsMargins(0, 0, 0, 0);
+    actionRow->setSpacing(6);
+    ui->generateButton->setText(tr("生成网格"));
+    ui->generateButton->setMinimumHeight(30);
+    m_cancelButton = new QPushButton(tr("取消"), quickGroup);
+    m_cancelButton->setObjectName(QStringLiteral("cancelMeshGeneration"));
+    m_cancelButton->setMinimumHeight(30);
+    m_cancelButton->setEnabled(false);
+    actionRow->addWidget(ui->generateButton, 2);
+    actionRow->addWidget(m_cancelButton, 1);
+    quickLayout->addLayout(actionRow);
+    ui->contentLayout->insertWidget(insertIdx++, quickGroup);
+
     auto* planHost = new QWidget(this);
     planHost->setObjectName(QStringLiteral("meshAutomaticPlanHost"));
     auto* planLayout = new QVBoxLayout(planHost);
     planLayout->setContentsMargins(0, 0, 0, 0);
-    ui->verticalLayout_2->insertWidget(1, planHost);
-    m_cancelButton = new QPushButton(tr("取消生成"), this);
-    m_cancelButton->setObjectName(QStringLiteral("cancelMeshGeneration"));
-    m_cancelButton->setEnabled(false);
-    ui->horizontalLayout->addWidget(m_cancelButton);
+    ui->contentLayout->insertWidget(insertIdx++, planHost);
+
+    // 2. 尺寸控制（直接编辑 + 按尺度比例步进 + 恢复自动）
+    auto* sizingGroup = new QGroupBox(tr("尺寸控制"), this);
+    sizingGroup->setObjectName(QStringLiteral("meshSizingGroup"));
+    auto* sizingForm = new QFormLayout(sizingGroup);
+    sizingForm->setContentsMargins(9, 9, 9, 9);
+    sizingForm->setSpacing(7);
+
+    ui->dsMax->setAdaptiveScaleStepping(true);
+    ui->dsMax->setKeyboardTracking(false);
+    ui->dsMax->setMinimum(1.0e-6);
+    ui->dsMax->setEnabled(true);
+    ui->dsMin->setAdaptiveScaleStepping(true);
+    ui->dsMin->setKeyboardTracking(false);
+    ui->dsMin->setSpecialValueText(QString());
+    ui->dsMin->setMinimum(1.0e-6);
+    ui->dsMin->setEnabled(true);
+
+    m_maxAutoState = new QLabel(tr("自动"), sizingGroup);
+    m_maxAutoState->setStyleSheet(QStringLiteral("color: #667085;"));
+    m_minAutoState = new QLabel(tr("自动"), sizingGroup);
+    m_minAutoState->setStyleSheet(QStringLiteral("color: #667085;"));
+
+    auto* maxRow = new QHBoxLayout();
+    maxRow->setContentsMargins(0, 0, 0, 0);
+    maxRow->setSpacing(6);
+    maxRow->addWidget(ui->dsMax, 1);
+    maxRow->addWidget(m_maxAutoState);
+    ui->labelMax->setText(tr("最大尺寸"));
+    sizingForm->addRow(ui->labelMax, maxRow);
+
+    auto* minRow = new QHBoxLayout();
+    minRow->setContentsMargins(0, 0, 0, 0);
+    minRow->setSpacing(6);
+    minRow->addWidget(ui->dsMin, 1);
+    minRow->addWidget(m_minAutoState);
+    ui->labelMin->setText(tr("最小尺寸"));
+    sizingForm->addRow(ui->labelMin, minRow);
+
+    m_resetAutoSize = new QPushButton(tr("恢复自动"), sizingGroup);
+    m_resetAutoSize->setObjectName(QStringLiteral("smeshResetAutoSize"));
+    m_resetAutoSize->setEnabled(false);
+    auto* resetRow = new QHBoxLayout();
+    resetRow->setContentsMargins(0, 0, 0, 0);
+    resetRow->addStretch(1);
+    resetRow->addWidget(m_resetAutoSize);
+    sizingForm->addRow(QString(), resetRow);
+    ui->contentLayout->insertWidget(insertIdx++, sizingGroup);
+
+    // 3. 划分方式与范围
+    auto* strategyGroup = new QGroupBox(tr("划分方式与范围"), this);
+    strategyGroup->setObjectName(QStringLiteral("meshStrategyGroup"));
+    auto* strategyForm = new QFormLayout(strategyGroup);
+    strategyForm->setContentsMargins(9, 9, 9, 9);
+    strategyForm->setSpacing(7);
+
+    strategyForm->addRow(tr("几何范围"), m_scopeMode);
+    strategyForm->addRow(QString(), m_geometryStatus);
+    strategyForm->addRow(m_scopeDetailWidget);
+    ui->labelDim->setText(tr("维度"));
+    strategyForm->addRow(ui->labelDim, ui->cmbDim);
+    ui->labelAlgo->setText(tr("划分策略"));
+    strategyForm->addRow(ui->labelAlgo, ui->cmbAlgo);
+    strategyForm->addRow(m_autoPartition);
+
+    m_allowTetFallback = new QCheckBox(tr("允许复杂域回退四面体"), strategyGroup);
+    m_allowTetFallback->setObjectName(QStringLiteral("allowAutomaticTetFallback"));
+    m_allowTetFallback->setChecked(true);
+    m_allowTetFallback->setToolTip(tr("只对未指定算法的自动区域允许回退。关闭此项并不代表严格全六面体，扫掠仍可能生成棱柱。"));
+    strategyForm->addRow(m_allowTetFallback);
+
+    m_previewPlan = new QPushButton(tr("预览方案"), strategyGroup);
+    m_previewPlan->setObjectName(QStringLiteral("previewAutomaticMeshPlan"));
+    m_decomposeOptions = new QPushButton(strategyGroup);
+    m_decomposeOptions->setObjectName(QStringLiteral("automaticDecomposeOptions"));
+    m_decomposeOptions->setToolTip(tr("前往「辅助分块」配置自动分块策略与排除实体，或手动添加切面。"));
+    auto* planActions = new QHBoxLayout();
+    planActions->setContentsMargins(0, 0, 0, 0);
+    planActions->setSpacing(6);
+    planActions->addWidget(m_previewPlan, 1);
+    planActions->addWidget(m_decomposeOptions, 1);
+    strategyForm->addRow(planActions);
+
+    m_autoGroupDomains = new QPushButton(tr("按特征自动分域…"), strategyGroup);
+    m_autoGroupDomains->setObjectName(QStringLiteral("autoGroupDomainsButton"));
+    m_autoGroupDomains->setToolTip(tr("按几何拓扑特征与尺度自动创建多个「体网格设置」子节点，分别控制尺寸、曲率与细化度，并支持单域增量生成。"));
+    strategyForm->addRow(m_autoGroupDomains);
+    refreshDecomposeSummary();
+    ui->contentLayout->insertWidget(insertIdx++, strategyGroup);
+
+    // 4. 高级参数（默认折叠）
+    m_advancedToggle = new QToolButton(this);
+    m_advancedToggle->setObjectName(QStringLiteral("meshAdvancedToggle"));
+    m_advancedToggle->setText(tr("高级参数"));
+    m_advancedToggle->setCheckable(true);
+    m_advancedToggle->setChecked(false);
+    m_advancedToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_advancedToggle->setArrowType(Qt::RightArrow);
+    m_advancedToggle->setAutoRaise(true);
+    ui->contentLayout->insertWidget(insertIdx++, m_advancedToggle);
+
+    m_advancedContainer = new QWidget(this);
+    m_advancedContainer->setObjectName(QStringLiteral("meshAdvancedContainer"));
+    m_advancedContainer->setVisible(false);
+    auto* advOuter = new QVBoxLayout(m_advancedContainer);
+    advOuter->setContentsMargins(0, 0, 0, 0);
+    auto* advGroup = new QGroupBox(m_advancedContainer);
+    advGroup->setObjectName(QStringLiteral("meshAdvancedGroup"));
+    auto* advForm = new QFormLayout(advGroup);
+    advForm->setContentsMargins(9, 9, 9, 9);
+    advForm->setSpacing(7);
+    ui->labelCurvature->setText(tr("曲率细化"));
+    advForm->addRow(ui->labelCurvature, ui->chkCurvature);
+    ui->labelSmooth->setText(tr("网格优化"));
+    advForm->addRow(ui->labelSmooth, ui->chkOptimize);
+    advForm->addRow(tr("尺寸增长率"), m_growthRate);
+    advForm->addRow(tr("每边分段密度"), m_segmentsPerEdge);
+    advForm->addRow(tr("每曲率半径分段"), m_segmentsPerRadius);
+    ui->labelElem->setText(tr("单元类型"));
+    advForm->addRow(ui->labelElem, ui->cmbElemType);
+    ui->labelOrder->setText(tr("单元阶次"));
+    advForm->addRow(ui->labelOrder, ui->spOrder);
+    ui->labelTol->setText(tr("容差"));
+    advForm->addRow(ui->labelTol, ui->dsTol);
+    advOuter->addWidget(advGroup);
+    ui->contentLayout->insertWidget(insertIdx++, m_advancedContainer);
+
+    connect(m_advancedToggle, &QToolButton::toggled, this, [this](bool expanded) {
+        m_advancedToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        m_advancedContainer->setVisible(expanded);
+    });
+
     connect(m_cancelButton, &QPushButton::clicked, this, [this] {
         SmeshMeshGenerator::requestCancellation(m_cancelled);
         m_cancelButton->setEnabled(false);
@@ -324,88 +538,46 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
             m_planPanel->setMessage(tr("正在终止…"));
         appendLog(tr("正在终止网格生成…"));
     });
-    setupGeometryScope();
-
-    ui->labelFactor->setText(tr("精细度"));
-    ui->dsMin->setSpecialValueText(tr("自动"));
-    ui->dsFactor->setDecimals(2);
-    ui->dsFactor->setRange(0.0, 1.0);
-    ui->dsFactor->setSingleStep(0.25);
-    ui->dsFactor->setValue(0.5);
-
-    initCombos();
-
-    // Keep existing designer fields/IDs, and arrange the complete SMESH sizing
-    // settings together. The hidden factor remains readable by older projects.
-    ui->dsFactor->hide();
-    m_fineness=new QComboBox(this);m_fineness->setObjectName("smeshFineness");
-    const QStringList levels{tr("很粗"),tr("粗"),tr("标准"),tr("细"),tr("很细"),tr("自定义")};
-    for(int i=0;i<levels.size();++i)m_fineness->addItem(levels[i],i);
-    m_fineness->setCurrentIndex(2);
-    m_automaticMin=new QCheckBox(tr("自动确定最小尺寸"),this);
-    m_automaticMin->setObjectName("smeshAutomaticMinSize");m_automaticMin->setChecked(true);
-    auto spin=[this](const char* name,double minimum,double maximum,int decimals,double step,double value){
-        auto* field=new CompactDoubleSpinBox(this);field->setObjectName(name);
-        field->setDecimals(decimals);field->setRange(minimum,maximum);field->setSingleStep(step);field->setValue(value);
-        return field;
-    };
-    m_growthRate=spin("smeshGrowthRate",0.01,1.0,3,0.05,0.3);
-    m_segmentsPerEdge=spin("smeshSegmentsPerEdge",0.05,20,2,0.25,1);
-    m_segmentsPerRadius=spin("smeshSegmentsPerRadius",0.1,50,2,0.5,2);
-    auto* grid=ui->gridLayout;
-    for(QWidget* field:QList<QWidget*>{ui->labelMin,ui->dsMin,ui->labelMax,ui->dsMax,
-        ui->labelFactor,ui->dsFactor,ui->labelOrder,ui->spOrder,ui->labelSmooth,ui->chkOptimize,
-        ui->labelTol,ui->dsTol,ui->labelCurvature,ui->chkCurvature,ui->labelAlgo,ui->cmbAlgo})grid->removeWidget(field);
-    auto row=[&](QWidget* label,QWidget* field,int index){grid->addWidget(label,index,0);grid->addWidget(field,index,1);};
-    m_allowTetFallback = new QCheckBox(tr("允许四面体回退"), this);
-    m_allowTetFallback->setObjectName(QStringLiteral("allowAutomaticTetFallback"));
-    m_allowTetFallback->setChecked(true);
-    m_allowTetFallback->setToolTip(tr("只对未指定算法的自动区域允许回退。关闭此项并不代表严格全六面体，扫掠仍可能生成棱柱。"));
-    m_previewPlan = new QPushButton(tr("预览方案"), this);
-    m_previewPlan->setObjectName(QStringLiteral("previewAutomaticMeshPlan"));
     connect(m_previewPlan, &QPushButton::clicked, this, [this] { previewAutomaticPlan(); });
-    row(ui->labelAlgo, ui->cmbAlgo, 2);
-    grid->addWidget(m_allowTetFallback, 3, 0, 1, 2);
-    m_decomposeOptions = new QPushButton(this);
-    m_decomposeOptions->setObjectName(QStringLiteral("automaticDecomposeOptions"));
-    m_decomposeOptions->setToolTip(tr("前往「辅助分块」配置自动分块策略与排除实体，或手动添加切面。"));
     connect(m_decomposeOptions, &QPushButton::clicked, this, &MeshGlobalMeshingWidget::configureDecomposeRequested);
-    auto* planActions = new QHBoxLayout;
-    planActions->setContentsMargins(0, 0, 0, 0);
-    planActions->addWidget(m_decomposeOptions, 1);
-    planActions->addWidget(m_previewPlan, 1);
-    grid->addLayout(planActions, 4, 0, 1, 2);
-    refreshDecomposeSummary();
-    m_autoGroupDomains = new QPushButton(tr("按特征自动分域…"), this);
-    m_autoGroupDomains->setObjectName(QStringLiteral("autoGroupDomainsButton"));
-    m_autoGroupDomains->setToolTip(tr("按几何拓扑特征与尺度自动创建多个「体网格设置」子节点，分别控制尺寸、曲率与细化度，并支持单域增量生成。"));
     connect(m_autoGroupDomains, &QPushButton::clicked, this, &MeshGlobalMeshingWidget::autoCreateDomainSubmeshesRequested);
-    grid->addWidget(m_autoGroupDomains, 5, 0, 1, 2);
-    m_automaticMax=new QCheckBox(tr("按模型自动确定最大尺寸"),this);
-    m_automaticMax->setObjectName("smeshAutomaticMaxSize");
-    m_automaticMax->setChecked(true);
-    grid->addWidget(m_automaticMax,6,0,1,2);
-    row(ui->labelMax,ui->dsMax,7);
-    ui->dsMax->setEnabled(false);
-    connect(m_automaticMax,&QCheckBox::toggled,this,[this](bool automatic) {
-        ui->dsMax->setEnabled(!automatic);updateAutomaticSize();
+
+    connect(m_finenessSlider, &QSlider::valueChanged, this, [this](int val) {
+        if (m_fineness && m_fineness->currentData().toInt() != val)
+            m_fineness->setCurrentIndex(m_fineness->findData(val));
     });
-    grid->addWidget(m_automaticMin,8,1);
-    ui->labelMin->setText(tr("手动最小尺寸"));row(ui->labelMin,ui->dsMin,9);
-    row(ui->labelFactor,m_fineness,10);
-    row(ui->labelCurvature,ui->chkCurvature,11);row(ui->labelSmooth,ui->chkOptimize,12);
-    row(new QLabel(tr("尺寸增长率"),this),m_growthRate,13);
-    row(new QLabel(tr("每边分段密度"),this),m_segmentsPerEdge,14);
-    row(new QLabel(tr("每曲率半径分段"),this),m_segmentsPerRadius,15);
-    row(ui->labelOrder,ui->spOrder,16);row(ui->labelTol,ui->dsTol,17);
-    connect(m_automaticMin,&QCheckBox::toggled,ui->dsMin,&QWidget::setDisabled);
-    ui->dsMin->setDisabled(true);
-    connect(m_fineness,QOverload<int>::of(&QComboBox::currentIndexChanged),this,&MeshGlobalMeshingWidget::updateFinenessControls);
-    connect(m_automaticMin,&QCheckBox::toggled,this,[this] { updateAutomaticSize(); });
-    connect(ui->dsMin,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this] { updateAutomaticSize(); });
-    for(auto* field:{m_growthRate,m_segmentsPerEdge,m_segmentsPerRadius})
-        connect(field,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[this]{m_fineness->setCurrentIndex(5);});
+    connect(m_fineness, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            &MeshGlobalMeshingWidget::updateFinenessControls);
+    connect(ui->dsMax, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val) {
+        if (m_updatingSizes) return;
+        QScopedValueRollback<bool> guard(m_updatingSizes, true);
+        if (m_automaticMax) m_automaticMax->setChecked(false);
+        if (m_automaticMin && m_automaticMin->isChecked()) {
+            updateAutomaticSize();
+        } else if (ui->dsMin->value() > val) {
+            ui->dsMin->setValue(val);
+        }
+        updateSizeModeIndicators();
+    });
+    connect(ui->dsMin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val) {
+        if (m_updatingSizes) return;
+        QScopedValueRollback<bool> guard(m_updatingSizes, true);
+        if (m_automaticMin) m_automaticMin->setChecked(false);
+        if (val > ui->dsMax->value())
+            ui->dsMin->setValue(ui->dsMax->value());
+        updateSizeModeIndicators();
+    });
+    connect(m_resetAutoSize, &QPushButton::clicked, this, [this] {
+        if (m_automaticMax) m_automaticMax->setChecked(true);
+        if (m_automaticMin) m_automaticMin->setChecked(true);
+        updateAutomaticSize();
+    });
+
+    for (auto* field : {m_growthRate, m_segmentsPerEdge, m_segmentsPerRadius})
+        connect(field, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this] { m_fineness->setCurrentIndex(5); });
+
     updateFinenessControls();
+    updateSizeModeIndicators();
 
     connect(ui->cmbDim, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MeshGlobalMeshingWidget::onDimChanged);
@@ -414,9 +586,35 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     connect(ui->cmbAlgo, &QComboBox::currentIndexChanged, this,
             &MeshGlobalMeshingWidget::updateAlgorithmControls);
 
-    connect(m_allowTetFallback, &QCheckBox::toggled, this, [this] { clearAutomaticPreview(true, true); });
-    connect(m_autoPartition, &QCheckBox::toggled, this, [this] { clearAutomaticPreview(true, true); });
-    connect(m_scopeMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { clearAutomaticPreview(true, true); });
+    connect(m_allowTetFallback, &QCheckBox::toggled, this, [this] {
+        clearAutomaticPreview(true, true);
+        scheduleAutoPreview();
+    });
+    connect(m_autoPartition, &QCheckBox::toggled, this, [this] {
+        clearAutomaticPreview(true, true);
+        scheduleAutoPreview();
+    });
+    connect(m_scopeMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        clearAutomaticPreview(true, true);
+        scheduleAutoPreview();
+    });
+
+    m_autoPreviewDebounce = new QTimer(this);
+    m_autoPreviewDebounce->setSingleShot(true);
+    m_autoPreviewDebounce->setInterval(180);
+    connect(m_autoPreviewDebounce, &QTimer::timeout, this, [this] {
+        if (isVisible() && m_selectionPresentation.showingGeometry())
+            restoreAutomaticPreview();
+    });
+    if (auto* view = findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector"))) {
+        connect(view, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+            if (!isVisible()) return;
+            if (m_selectionPresentation.showingGeometry())
+                scheduleAutoPreview();
+            else
+                clearAutomaticPreview(false, false, false);
+        });
+    }
     onDimChanged(ui->cmbDim->currentIndex());
 }
 
@@ -434,6 +632,10 @@ void MeshGlobalMeshingWidget::beforeLoad()
     m_selectionPresentation.enter();
     refreshDecomposeSummary();
     refreshGeometryScope();
+    if (meshingDimension() == 3) {
+        if (auto* controller = dynamic_cast<MeshModuleController*>(ServiceRegistry::instance().getService<MeshModuleControllerService>()))
+            controller->ensureAutoMeshNodes(std::clamp(m_fineness->currentData().toInt(), 0, 4), false);
+    }
     QMetaObject::invokeMethod(this, [this] {
         if (isVisible())
             restoreAutomaticPreview();
@@ -442,6 +644,7 @@ void MeshGlobalMeshingWidget::beforeLoad()
 
 void MeshGlobalMeshingWidget::beforeUnload()
 {
+    if (m_autoPreviewDebounce) m_autoPreviewDebounce->stop();
     clearAutomaticPreview(false, false);
     stopGeometryPick();
     m_selectionPresentation.leave();
@@ -449,36 +652,38 @@ void MeshGlobalMeshingWidget::beforeUnload()
 
 void MeshGlobalMeshingWidget::setupGeometryScope()
 {
-    auto* layout = qobject_cast<QVBoxLayout*>(this->layout());
-    if (!layout) return;
-    layout->insertWidget(0, m_selectionPresentation.createViewSelector(this));
-    auto* group = new QGroupBox(tr("几何范围"), this);
-    auto* content = new QVBoxLayout(group);
-    m_scopeMode = new QComboBox(group);
+    m_scopeMode = new QComboBox(this);
     m_scopeMode->setObjectName("globalGeometryScopeMode");
     m_scopeMode->addItems({tr("全部几何"), tr("指定几何")});
-    content->addWidget(m_scopeMode);
-    m_geometryList = new QListWidget(group);
+
+    m_scopeDetailWidget = new QWidget(this);
+    m_scopeDetailWidget->setObjectName(QStringLiteral("globalGeometryScopeDetail"));
+    auto* detailLayout = new QVBoxLayout(m_scopeDetailWidget);
+    detailLayout->setContentsMargins(0, 0, 0, 0);
+    detailLayout->setSpacing(6);
+
+    m_geometryList = new QListWidget(m_scopeDetailWidget);
     m_geometryList->setObjectName("globalGeometryList");
     m_geometryList->setMaximumHeight(150);
-    content->addWidget(m_geometryList);
-    auto* actions = new QHBoxLayout;
-    m_pickGeometry = new QPushButton(tr("选取几何"), group);
+    detailLayout->addWidget(m_geometryList);
+    auto* actions = new QHBoxLayout();
+    actions->setContentsMargins(0, 0, 0, 0);
+    actions->setSpacing(4);
+    m_pickGeometry = new QPushButton(tr("选取几何"), m_scopeDetailWidget);
     m_pickGeometry->setObjectName("pickGlobalGeometry");
-    auto* refresh = new QPushButton(tr("刷新"), group);
-    auto* all = new QPushButton(tr("全选"), group);
-    auto* clear = new QPushButton(tr("清空"), group);
+    auto* refresh = new QPushButton(tr("刷新"), m_scopeDetailWidget);
+    auto* all = new QPushButton(tr("全选"), m_scopeDetailWidget);
+    auto* clear = new QPushButton(tr("清空"), m_scopeDetailWidget);
     for (auto* button : {m_pickGeometry, refresh, all, clear}) actions->addWidget(button);
-    content->addLayout(actions);
-    m_geometryStatus = new QLabel(group);
+    detailLayout->addLayout(actions);
+    m_scopeDetailWidget->setVisible(false);
+
+    m_geometryStatus = new QLabel(this);
     m_geometryStatus->setWordWrap(true);
-    content->addWidget(m_geometryStatus);
-    m_autoPartition = new QCheckBox(tr("统一共享拓扑（Partition）"), group);
+    m_autoPartition = new QCheckBox(tr("统一共享拓扑（Partition）"), this);
     m_autoPartition->setObjectName("globalAutoPartition");
     m_autoPartition->setChecked(true);
     m_autoPartition->setToolTip(tr("剖分前对本次所选几何建立共享边界，使相邻区域共用网格节点；关闭时使用源几何已有拓扑。"));
-    content->addWidget(m_autoPartition);
-    layout->insertWidget(1, group);
     connect(refresh, &QPushButton::clicked, this, &MeshGlobalMeshingWidget::refreshGeometryScope);
     connect(m_scopeMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { updateGeometryScope(); });
     connect(m_geometryList, &QListWidget::itemChanged, this, [this] {
@@ -579,6 +784,7 @@ void MeshGlobalMeshingWidget::updateGeometryScope()
 {
     if (!m_scopeMode) return;
     const bool all = m_scopeMode->currentIndex() == 0;
+    if (m_scopeDetailWidget) m_scopeDetailWidget->setVisible(!all);
     m_geometryList->setEnabled(!all);
     m_pickGeometry->setEnabled(!m_availableGeometryIds.isEmpty());
     const QString error = geometryScopeError();
@@ -587,7 +793,7 @@ void MeshGlobalMeshingWidget::updateGeometryScope()
         : tr("已选 %1 / %2 项").arg(m_geometryIds[meshingDimension()].size()).arg(m_availableGeometryIds.size());
     m_geometryStatus->setText(error.isEmpty() ? count : error);
     ui->generateButton->setToolTip(error);
-    ui->generateButton->setEnabled(!m_thread && error.isEmpty());
+    ui->generateButton->setEnabled((!m_thread || m_threadIsPreview) && error.isEmpty());
     if (m_previewPlan) m_previewPlan->setEnabled(!m_thread && error.isEmpty());
     if (m_decomposeOptions) m_decomposeOptions->setEnabled(!m_thread);
     if (m_autoGroupDomains) m_autoGroupDomains->setEnabled(!m_thread && meshingDimension() == 3 && !m_availableGeometryIds.isEmpty());
@@ -691,7 +897,8 @@ void MeshGlobalMeshingWidget::refreshAlgoCombo(int dim)
         ui->cmbAlgo->addItem(QStringLiteral("自动四面体网格"), 1);
         ui->cmbAlgo->addItem(tr("自动（六面体优先）"), kAutomaticSweepAlgorithm);
     }
-    ui->cmbAlgo->setCurrentIndex(qMax(0, ui->cmbAlgo->findData(previous)));
+    const int preferred = (dim == 3 && previous <= 0) ? kAutomaticSweepAlgorithm : previous;
+    ui->cmbAlgo->setCurrentIndex(qMax(0, ui->cmbAlgo->findData(preferred)));
 }
 
 void MeshGlobalMeshingWidget::updateAlgorithmControls()
@@ -701,6 +908,12 @@ void MeshGlobalMeshingWidget::updateAlgorithmControls()
     const bool automatic = autoAvailable && ui->cmbAlgo->currentData().toInt() == kAutomaticSweepAlgorithm;
     ui->labelAlgo->setVisible(autoAvailable);
     ui->cmbAlgo->setVisible(autoAvailable);
+    if (auto* advGroup = m_advancedContainer ? m_advancedContainer->findChild<QGroupBox*>(QStringLiteral("meshAdvancedGroup")) : nullptr) {
+        if (auto* advForm = qobject_cast<QFormLayout*>(advGroup->layout())) {
+            advForm->setRowVisible(ui->cmbElemType, !automatic);
+            advForm->setRowVisible(ui->spOrder, !automatic);
+        }
+    }
     ui->cmbElemType->setVisible(!automatic);
     ui->labelElem->setVisible(!automatic);
     ui->spOrder->setVisible(!automatic);
@@ -709,6 +922,8 @@ void MeshGlobalMeshingWidget::updateAlgorithmControls()
     m_previewPlan->setVisible(automatic);
     m_decomposeOptions->setVisible(automatic);
     if (m_autoGroupDomains) m_autoGroupDomains->setVisible(autoAvailable);
+    if (automatic && isVisible() && m_selectionPresentation.showingGeometry())
+        scheduleAutoPreview();
 }
 
 void MeshGlobalMeshingWidget::onDimChanged(int)
@@ -756,56 +971,110 @@ Params MeshGlobalMeshingWidget::collectParams() const
 
 void MeshGlobalMeshingWidget::updateFinenessControls()
 {
-    const int level=m_fineness->currentData().toInt();
-    if(level>=0&&level<5) {
-        static const double growth[]{.7,.5,.3,.2,.1},edge[]{.3,.5,1.,2.,3.},radius[]{1.,1.5,2.,3.,5.};
-        const QSignalBlocker a(m_growthRate),b(m_segmentsPerEdge),c(m_segmentsPerRadius);
-        m_growthRate->setValue(growth[level]);m_segmentsPerEdge->setValue(edge[level]);m_segmentsPerRadius->setValue(radius[level]);
+    const int level = m_fineness->currentData().toInt();
+    if (m_finenessSlider && level >= 0 && level <= 4) {
+        const QSignalBlocker bs(m_finenessSlider);
+        m_finenessSlider->setValue(level);
     }
-    m_growthRate->setEnabled(level==5);m_segmentsPerEdge->setEnabled(level==5);
+    if (level >= 0 && level < 5) {
+        static const double growth[]{.7, .5, .3, .2, .1}, edge[]{.3, .5, 1., 2., 3.}, radius[]{1., 1.5, 2., 3., 5.};
+        const QSignalBlocker a(m_growthRate), b(m_segmentsPerEdge), c(m_segmentsPerRadius);
+        m_growthRate->setValue(growth[level]);
+        m_segmentsPerEdge->setValue(edge[level]);
+        m_segmentsPerRadius->setValue(radius[level]);
+    }
+    m_growthRate->setEnabled(level == 5);
+    m_segmentsPerEdge->setEnabled(level == 5);
     // Radius can be adjusted directly and promotes the preset to Custom.
     m_segmentsPerRadius->setEnabled(true);
+    if (level == 5 && m_advancedToggle && !m_advancedToggle->isChecked())
+        m_advancedToggle->setChecked(true);
     updateAutomaticSize();
+    if (!m_updatingSizes && meshingDimension() == 3 &&
+        m_automaticMax && m_automaticMax->isChecked() &&
+        m_automaticMin && m_automaticMin->isChecked())
+    {
+        if (auto* controller = dynamic_cast<MeshModuleController*>(ServiceRegistry::instance().getService<MeshModuleControllerService>()))
+            controller->ensureAutoMeshNodes(std::clamp(level, 0, 4), true);
+    }
+}
+
+void MeshGlobalMeshingWidget::updateSizeModeIndicators()
+{
+    const bool autoMax = !m_automaticMax || m_automaticMax->isChecked();
+    const bool autoMin = !m_automaticMin || m_automaticMin->isChecked();
+    if (m_maxAutoState)
+        m_maxAutoState->setText(autoMax ? tr("自动") : tr("手动"));
+    if (m_minAutoState)
+        m_minAutoState->setText(autoMin ? tr("自动") : tr("手动"));
+    if (m_resetAutoSize)
+        m_resetAutoSize->setEnabled(!autoMax || !autoMin);
 }
 
 void MeshGlobalMeshingWidget::updateAutomaticSize()
 {
-    if (!m_automaticMax || !m_automaticMax->isChecked() || !m_fineness)
+    if (!m_automaticMax || !m_automaticMin || !m_fineness)
         return;
+    const bool autoMaxEnabled = m_automaticMax->isChecked();
+    const bool autoMinEnabled = m_automaticMin->isChecked();
+    if (!autoMaxEnabled && !autoMinEnabled)
+    {
+        updateSizeModeIndicators();
+        return;
+    }
     auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>();
     QVariantList ids;
-    if (m_scopeMode && m_scopeMode->currentIndex()!=0)
+    if (m_scopeMode && m_scopeMode->currentIndex() != 0)
     {
-        for (int id:m_geometryIds[meshingDimension()])ids.append(id);
-        if (ids.isEmpty())return;
+        for (int id : m_geometryIds[meshingDimension()])
+            ids.append(id);
+        if (ids.isEmpty())
+        {
+            updateSizeModeIndicators();
+            return;
+        }
     }
     const double span = MeshAutoSizing::geometrySpan(geometry, meshingDimension(), ids);
     if (span <= 0.0)
+    {
+        updateSizeModeIndicators();
         return;
-    const int level=std::clamp(m_fineness->currentData().toInt(),0,5);
+    }
+
+    QScopedValueRollback<bool> guard(m_updatingSizes, true);
+    const int level = std::clamp(m_fineness->currentData().toInt(), 0, 5);
     const double autoMax = MeshAutoSizingFormula::maximumFromSpan(span, level);
+    double autoMin = 0.0;
     if (geometry)
     {
         if (auto snap = geometry->nativeCadSnapshot())
         {
             QVector<int> scopeSolids;
             if (m_scopeMode && m_scopeMode->currentIndex() != 0 && meshingDimension() == 3)
-                for (int id : m_geometryIds[3]) scopeSolids.push_back(id);
+                for (int id : m_geometryIds[3])
+                    scopeSolids.push_back(id);
             const auto scale = MeshAutoSizing::measure(*snap, scopeSolids);
             if (scale.valid)
             {
                 const QString density = (level <= 1) ? QStringLiteral("few") : (level >= 3 ? QStringLiteral("fine") : QStringLiteral("normal"));
                 const auto sizing = MeshAutoSizing::infer(scale, density);
-                if (sizing.minSize > 0.0 && m_automaticMin && m_automaticMin->isChecked())
-                {
-                    const QSignalBlocker b(ui->dsMin);
-                    ui->dsMin->setValue(sizing.minSize);
-                }
+                if (sizing.minSize > 0.0)
+                    autoMin = sizing.minSize;
             }
         }
     }
-    const double minimum=m_automaticMin && !m_automaticMin->isChecked()?ui->dsMin->value():0.0;
-    ui->dsMax->setValue(std::max({autoMax,minimum,1.e-6}));
+    const double minimum = !autoMinEnabled ? ui->dsMin->value() : 0.0;
+    if (autoMaxEnabled)
+        ui->dsMax->setValue(std::max({autoMax, minimum, 1.0e-6}));
+    if (autoMinEnabled)
+    {
+        double targetMin = (autoMin > 0.0) ? autoMin : (autoMax * 0.1);
+        if (!autoMaxEnabled && autoMax > 1.0e-12)
+            targetMin *= (ui->dsMax->value() / autoMax);
+        targetMin = std::clamp(targetMin, 1.0e-6, std::max(1.0e-6, ui->dsMax->value() * 0.5));
+        ui->dsMin->setValue(targetMin);
+    }
+    updateSizeModeIndicators();
 }
 
 QString MeshGlobalMeshingWidget::tempDirPath() const
@@ -837,11 +1106,19 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
     totalTimer->start();
     const QString targetIncrementalUuid = m_incrementalDomainUuid;
     m_incrementalDomainUuid.clear();
+    const bool preview = previewOrigin != nullptr;
     if (m_thread) {
+        if (m_threadIsPreview && !preview) {
+            m_pendingGenerate = true;
+            m_pendingIncrementalUuid = targetIncrementalUuid;
+            m_pendingFeedbackOrigin = feedbackOrigin;
+            SmeshMeshGenerator::requestCancellation(m_cancelled);
+            appendLog(tr("正在停止方案预览并启动网格划分…"));
+            return;
+        }
         if (previewOrigin) appendLog(tr("网格任务仍在运行，请稍候。"));
         return;
     }
-    const bool preview = previewOrigin != nullptr;
     clearAutomaticPreview(true, !preview);
     QWidget* origin = previewOrigin ? previewOrigin : feedbackOrigin ? feedbackOrigin : this;
     const auto fail = [this, origin](const QString& message) { showPlanMessage(origin, message); };
@@ -993,6 +1270,10 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
     QSet<int> incrementalSolidIds;
     QString incrementalDomainName;
     if(auto* controller=dynamic_cast<MeshModuleController*>(ServiceRegistry::instance().getService<MeshModuleControllerService>())) {
+        if (!preview && p.dimension == 3 && p.automaticSweep && targetIncrementalUuid.isEmpty()) {
+            const bool autoSizes = m_automaticMax && m_automaticMax->isChecked() && m_automaticMin && m_automaticMin->isChecked();
+            controller->ensureAutoMeshNodes(std::clamp(p.nativeFineness, 0, 4), autoSizes);
+        }
         QString error;
         if(!controller->collectSmeshWorkflow(getUuid(),p.workflow,error)) {
             fail(error);return;
@@ -1177,7 +1458,9 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
     const QString requestFingerprint = preview ? autoPreviewFingerprint() : QString{};
     QPointer<MeshAutomaticPlanWidget> taskPanel = ensurePlanPanel(origin);
     if (taskPanel) taskPanel->setBusy(preview);
-    m_cancelButton->setText(preview ? tr("取消预览") : tr("取消生成"));
+    m_cancelButton->setText(preview ? tr("取消预览") : tr("取消"));
+    if (m_autoPreviewDebounce) m_autoPreviewDebounce->stop();
+    m_threadIsPreview = preview;
     m_thread = new QThread;
     activeMeshThread = m_thread;
     m_cancelled = std::make_shared<std::atomic_bool>(false);
@@ -1340,7 +1623,14 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
 
     connect(m_thread, &QThread::finished, worker, &QObject::deleteLater);
     connect(m_thread, &QThread::finished, this, [this, cancelled, preview, taskPanel] {
+        const bool wasPending = m_pendingGenerate;
+        const QString pendingIncr = m_pendingIncrementalUuid;
+        const QPointer<QWidget> pendingOrigin = m_pendingFeedbackOrigin;
+        m_pendingGenerate = false;
+        m_pendingIncrementalUuid.clear();
+        m_pendingFeedbackOrigin.clear();
         m_thread = nullptr;
+        m_threadIsPreview = false;
         m_cancelled.reset();
         updateGeometryScope();
         m_cancelButton->setEnabled(false);
@@ -1349,9 +1639,15 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
             appendLog(message);
             if (taskPanel) taskPanel->setMessage(message);
         }
+        if (wasPending) {
+            QMetaObject::invokeMethod(this, [this, pendingIncr, pendingOrigin] {
+                m_incrementalDomainUuid = pendingIncr;
+                runMeshing(nullptr, nullptr, pendingOrigin.data());
+            }, Qt::QueuedConnection);
+        }
     });
     connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
-    ui->generateButton->setEnabled(false);
+    ui->generateButton->setEnabled(preview);
     m_previewPlan->setEnabled(false);
     m_decomposeOptions->setEnabled(false);
     if (m_autoGroupDomains) m_autoGroupDomains->setEnabled(false);
@@ -1423,20 +1719,38 @@ void MeshGlobalMeshingWidget::invalidateAutomaticPreviewCache()
         clearAutomaticPreview(true, true);
 }
 
+void MeshGlobalMeshingWidget::scheduleAutoPreview()
+{
+    if (!m_autoPreviewDebounce) return;
+    if (meshingDimension() == 3 && ui->cmbAlgo->currentData().toInt() == kAutomaticSweepAlgorithm &&
+        isVisible() && m_selectionPresentation.showingGeometry()) {
+        m_autoPreviewDebounce->start();
+    }
+}
+
 void MeshGlobalMeshingWidget::restoreAutomaticPreview(QWidget* origin, MeshControlSelectionPresentation* presentation)
 {
-    if (!m_cachedPreview.valid || m_thread) return;
+    if (m_thread) return;
     if (meshingDimension() != 3 || ui->cmbAlgo->currentData().toInt() != kAutomaticSweepAlgorithm) return;
     if (!origin) {
         origin = this;
         presentation = &m_selectionPresentation;
     }
     if (!origin->isVisible() || !presentation || !presentation->showingGeometry()) return;
-    const QFileInfo cur(m_cachedPreview.sourceGeometryPath);
-    if (!cur.exists() || cur.lastModified() != m_cachedPreview.sourceModified ||
-        cur.size() != m_cachedPreview.sourceBytes ||
-        autoPreviewFingerprint() != m_cachedPreview.fingerprint) {
-        m_cachedPreview.valid = false;
+    if (!geometryScopeError().isEmpty()) return;
+
+    bool cacheValid = m_cachedPreview.valid;
+    if (cacheValid) {
+        const QFileInfo cur(m_cachedPreview.sourceGeometryPath);
+        if (!cur.exists() || cur.lastModified() != m_cachedPreview.sourceModified ||
+            cur.size() != m_cachedPreview.sourceBytes ||
+            autoPreviewFingerprint() != m_cachedPreview.fingerprint) {
+            m_cachedPreview.valid = false;
+            cacheValid = false;
+        }
+    }
+    if (!cacheValid) {
+        previewAutomaticPlan(origin, presentation);
         return;
     }
     clearAutomaticPreview(false, false);
@@ -1709,72 +2023,87 @@ void MeshGlobalMeshingWidget::showAutomaticPlan(const QString& text, const QJson
 
 void MeshGlobalMeshingWidget::onExportAs()
 {
-    const QString filters = QStringLiteral("VTK 网格文件 (*.vtk);;Nastran 网格文件 (*.nas)");
-
     QString selectedFilter;
-    QString savePath = QFileDialog::getSaveFileName(
-        this, QStringLiteral("网格另存为"), QString(), filters, &selectedFilter);
-    if (savePath.isEmpty())
+    const QString rawPath = QFileDialog::getSaveFileName(
+        this,
+        QStringLiteral("网格另存为"),
+        QStringLiteral("mesh"),
+        MeshExporter::fileDialogFilters(),
+        &selectedFilter);
+    if (rawPath.isEmpty())
         return;
 
-    if (QFileInfo(savePath).suffix().isEmpty())
+    QString savePath;
+    MeshExportFormat format = MeshExportFormat::Auto;
+    QString resolveErr;
+    if (!MeshExporter::resolveSavePathAndFormat(
+            rawPath, selectedFilter, savePath, format, &resolveErr))
     {
-        if (selectedFilter.contains(QStringLiteral("*.nas")))
-            savePath += QStringLiteral(".nas");
-        else
-            savePath += QStringLiteral(".vtk");
+        showPlanMessage(this, resolveErr.isEmpty() ? tr("不支持的网格导出格式。") : resolveErr);
+        return;
     }
 
-    QString src;
-    if (savePath.endsWith(QStringLiteral(".vtk"), Qt::CaseInsensitive))
+    if (format == MeshExportFormat::VtkLegacy && QFileInfo::exists(tempVtkPath()))
     {
-        src = tempVtkPath();
-    }
-    else if (savePath.endsWith(QStringLiteral(".nas"), Qt::CaseInsensitive))
-    {
-        src = tempNasPath();
-        if (!QFileInfo::exists(src))
+        QFile::remove(savePath);
+        if (QFile::copy(tempVtkPath(), savePath))
         {
-            const QString vtkSrc = tempVtkPath();
-            if (!QFileInfo::exists(vtkSrc))
-            {
-                showPlanMessage(this, tr("临时网格文件不存在，请先生成网格。"));
-                return;
-            }
-            auto reader = vtkSmartPointer<vtkUnstructuredGridReader>::New();
-            reader->SetFileName(QFile::encodeName(vtkSrc).constData());
-            reader->ReadAllScalarsOn();
-            reader->Update();
-            QString nasErr;
-            if (!SmeshMeshGenerator::writeNastran(reader->GetOutput(), savePath, &nasErr))
-            {
-                showPlanMessage(this, nasErr.isEmpty() ? tr("导出 Nastran 网格失败。") : nasErr);
-                return;
-            }
-            appendLog(QStringLiteral("网格已保存至：%1").arg(savePath));
+            appendLog(QStringLiteral("网格已保存至：%1（%2）")
+                          .arg(savePath, MeshExporter::formatDisplayName(format)));
             return;
         }
     }
-    else
+
+    vtkSmartPointer<vtkUnstructuredGrid> exportGrid;
+    const MshPickMap* pickMapPtr = nullptr;
+    int verticalAxis = 2;
+
+    if (auto* controller = dynamic_cast<MeshModuleController*>(
+            ServiceRegistry::instance().getService<MeshModuleControllerService>()))
     {
-        showPlanMessage(this, tr("请选择支持的网格文件扩展名：.vtk、.nas"));
+        if (controller->hasMeshGrid())
+        {
+            exportGrid = controller->getVtkUnstructuredGrid();
+            pickMapPtr = &MeshGridIO::instance().getMeshMapRef();
+            verticalAxis = controller->verticalAxis();
+        }
+    }
+
+    if (!exportGrid || exportGrid->GetNumberOfCells() == 0)
+    {
+        const QString vtkSrc = tempVtkPath();
+        if (!QFileInfo::exists(vtkSrc))
+        {
+            showPlanMessage(this, tr("临时网格文件不存在，请先生成网格。"));
+            return;
+        }
+        auto reader = vtkSmartPointer<vtkUnstructuredGridReader>::New();
+        reader->SetFileName(QFile::encodeName(vtkSrc).constData());
+        reader->ReadAllScalarsOn();
+        reader->ReadAllVectorsOn();
+        reader->ReadAllFieldsOn();
+        reader->ReadAllTensorsOn();
+        reader->ReadAllNormalsOn();
+        reader->ReadAllColorScalarsOn();
+        reader->Update();
+        exportGrid = reader->GetOutput();
+    }
+
+    if (!exportGrid || exportGrid->GetNumberOfCells() == 0)
+    {
+        showPlanMessage(this, tr("无可导出的网格数据，请先生成网格。"));
         return;
     }
 
-    if (!QFileInfo::exists(src))
+    QString errMsg;
+    if (!MeshExporter::exportMesh(savePath, format, exportGrid, pickMapPtr, verticalAxis, &errMsg))
     {
-        showPlanMessage(this, tr("临时网格文件不存在，请先生成网格。"));
+        showPlanMessage(this, errMsg.isEmpty() ? tr("导出网格失败。") : errMsg);
         return;
     }
 
-    QFile::remove(savePath);
-    if (!QFile::copy(src, savePath))
-    {
-        showPlanMessage(this, tr("网格文件复制失败，请检查保存位置是否可写。"));
-        return;
-    }
-
-    appendLog(QStringLiteral("网格已保存至：%1").arg(savePath));
+    appendLog(QStringLiteral("网格已保存至：%1（%2）")
+                  .arg(savePath, MeshExporter::formatDisplayName(format)));
 }
 
 void MeshGlobalMeshingWidget::onOpenTempDir()
@@ -1892,6 +2221,7 @@ QJsonObject MeshGlobalMeshingWidget::saveJson()
 void MeshGlobalMeshingWidget::loadJson(const QJsonObject& o)
 {
     if(o.isEmpty())return;
+    QScopedValueRollback<bool> guard(m_updatingSizes, true);
     // Older saved sizes are manual choices. Do not silently replace them.
     m_automaticMax->setChecked(false);
     for (int dimension : {2,3}) {
@@ -1941,4 +2271,5 @@ void MeshGlobalMeshingWidget::loadJson(const QJsonObject& o)
     updateFinenessControls();
     m_automaticMax->setChecked(o.value("automatic_max_size").toBool(!o.contains("max_size")));
     refreshGeometryScope();
+    updateSizeModeIndicators();
 }

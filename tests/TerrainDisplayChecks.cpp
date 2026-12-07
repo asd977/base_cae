@@ -114,9 +114,17 @@ static void automaticMeshSizingChecks()
     auto* automatic=page->findChild<QCheckBox*>("smeshAutomaticMaxSize");
     auto* maximum=page->findChild<QDoubleSpinBox*>("dsMax");
     auto* fineness=page->findChild<QComboBox*>("smeshFineness");
-    check(automatic->isChecked() && !maximum->isEnabled(),"new mesh defaults to automatic maximum");
-    check(std::abs(maximum->value()-41.0/25.0)<1.e-4,"automatic size follows complete model bounds");
-    const double standard=maximum->value();fineness->setCurrentIndex(0);
+    auto* resetAuto=page->findChild<QPushButton*>("smeshResetAutoSize");
+    check(automatic->isChecked() && maximum->isEnabled(),"new mesh defaults to automatic maximum and stays editable");
+    check(std::abs(maximum->value()-41.0/15.0)<1.e-4,"automatic size follows complete model bounds");
+    const double standard=maximum->value();
+    maximum->stepBy(1);
+    check(maximum->value()>standard*1.05 && !automatic->isChecked() && resetAuto && resetAuto->isEnabled(),
+          "stepping maximum increases proportionally and marks manual override");
+    resetAuto->click();
+    check(automatic->isChecked() && std::abs(maximum->value()-standard)<1.e-4 && !resetAuto->isEnabled(),
+          "reset button restores automatic size");
+    fineness->setCurrentIndex(0);
     check(maximum->value()>standard,"coarse fineness increases automatic size");
     auto legacy=page->saveJson();legacy.remove("automatic_max_size");legacy["max_size"]=123.0;
     page->loadJson(legacy);page->beforeLoad();
@@ -124,7 +132,7 @@ static void automaticMeshSizingChecks()
     auto selected=legacy;selected["automatic_max_size"]=true;selected["all_geometry"]=false;
     selected["geometry_solids"]=QJsonArray{17};selected["smesh_fineness"]=2;
     selected["automatic_min_size"]=true;page->loadJson(selected);
-    check(std::abs(maximum->value()-.04)<1.e-4,"selected unit cube uses its own extent instead of the complete assembly");
+    check(std::abs(maximum->value()-1.0/15.0)<1.e-4,"selected unit cube uses its own extent instead of the complete assembly");
     check(page->saveJson()["automatic_max_size"].toBool(),"automatic maximum mode persists");
     page->beforeUnload();mesh->closeProject();
     std::cout<<"Mesh sizing: model-scale default, fineness, selected geometry, manual legacy settings and persistence passed\n";

@@ -64,6 +64,7 @@
 #include <vtkUnstructuredGridReader.h>
 #include "tools/SMESHBridgeApi.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QLibrary>
 #include <QTemporaryDir>
 #include <QProcessEnvironment>
@@ -358,18 +359,31 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     (void)temporaryBrep;
     const double fuzzyTol = std::max(request.tolerance, Precision::Confusion());
     const bool cacheable = (request.dimension == 3 && info.faceDomains.isEmpty());
+    const QString absInputPath = inputInfo.absoluteFilePath();
     QString cacheKey = inputInfo.canonicalFilePath();
     if (cacheKey.isEmpty())
-        cacheKey = inputInfo.absoluteFilePath();
+        cacheKey = absInputPath;
     const qint64 cacheMtime = inputInfo.lastModified().toMSecsSinceEpoch();
     const qint64 cacheBytes = inputInfo.size();
+    if (cacheable)
+    {
+        QFile file(absInputPath);
+        QCryptographicHash sha(QCryptographicHash::Sha256);
+        if (file.open(QIODevice::ReadOnly) && sha.addData(&file))
+        {
+            cacheKey = QStringLiteral("sha256:%1:%2")
+                .arg(QString::fromLatin1(sha.result().toHex()))
+                .arg(cacheBytes);
+        }
+    }
 
     if (cacheable)
     {
         auto& cache = conformalPartitionCache();
         const std::lock_guard<std::mutex> lock(cache.mutex);
+        const bool sameStamp = cacheKey.startsWith(QStringLiteral("sha256:")) || (cache.mtime == cacheMtime);
         if (cache.bytes == cacheBytes &&
-            cache.mtime == cacheMtime &&
+            sameStamp &&
             cache.sourceRegionCount == info.sourceRegionCount &&
             std::abs(cache.fuzzyTol - fuzzyTol) <= 1.0e-15 &&
             cache.key == cacheKey &&
@@ -386,6 +400,14 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
                     .arg(info.outputRegionCount).arg(info.sharedInterfaceCount));
             return true;
         }
+    }
+
+    if (request.previewAutomaticPlan && info.sourceRegionCount > 24)
+    {
+        if (request.progress)
+            request.progress(QStringLiteral("大装配预览快速模式（%1 个实体）：跳过跨实体布尔切分以秒级预览方案；正式生成将执行完整共享拓扑。")
+                                 .arg(info.sourceRegionCount));
+        return true;
     }
 
     QElapsedTimer tPartition, tStage;
@@ -1821,8 +1843,9 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
             return false;
 
         retryReasons.push_back(*error);
-        const bool sweepCapTopologyMismatch =
-            error->contains(QStringLiteral("Native sweep cap topology mismatch"), Qt::CaseInsensitive);
+        const bool skipTriangleSweepRetry =
+            error->contains(QStringLiteral("Native sweep cap topology mismatch"), Qt::CaseInsensitive) ||
+            error->contains(QStringLiteral("Prism_3D native geometry applicability check rejected"), Qt::CaseInsensitive);
         int newlyDowngraded = 0;
         const auto& currentRegions = output->automaticPlan.regions;
         for (const int failedId : failedSolids) {
@@ -1837,7 +1860,7 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
                     excludedMappedSolids.insert(failedId);
                     ++newlyDowngraded;
                 } else if (reg.method == SmeshAutoMethod::Sweep &&
-                           !sweepCapTopologyMismatch &&
+                           !skipTriangleSweepRetry &&
                            !triangleSweepSolids.contains(failedId)) {
                     triangleSweepSolids.insert(failedId);
                     ++newlyDowngraded;

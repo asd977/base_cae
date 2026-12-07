@@ -2468,9 +2468,31 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             }
             requireNotCancelled();
             computeLayeredScope();
-            const bool computed = groupedSelection
+            bool computed = groupedSelection
                 ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
                 : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
+            if (!computed && !request->boundaryLayerEnabled && session->completed.empty()) {
+                const std::string overlapErr = computeError(*mesh, computeShape);
+                if (overlapErr.find("boundary mesh is overlapping") != std::string::npos) {
+                    bool relaxedAny = false;
+                    for (const auto& h : session->hypotheses) {
+                        if (auto* ng = dynamic_cast<NETGENPlugin_Hypothesis*>(h.get())) {
+                            if (ng->GetMinSize() > 0.0) {
+                                ng->SetMinSize(0.0);
+                                relaxedAny = true;
+                            }
+                        }
+                    }
+                    if (relaxedAny) {
+                        notify(u8"[SMESH 自动放宽] 检测到表面网格重叠（最小尺寸下限可能超过局部壁厚），已放宽最小尺寸为自动并重新划分…");
+                        mesh->Clear();
+                        requireNotCancelled();
+                        computed = groupedSelection
+                            ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
+                            : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
+                    }
+                }
+            }
             if (!computed) {
                 bool failedLayerDomain=false,failedOtherDomain=false;
                 for(int i=1;i<=solids.Extent();++i)if(isSelected(i)) {
@@ -4562,6 +4584,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         };
 
         std::map<int, std::pair<std::vector<TopoDS_Shape>, std::vector<TopoDS_Shape>>> radialShellFaces;
+        TopTools_IndexedMapOfShape structuredCapEdges;
         for (int i = 0; i < int(sweeps.size()); ++i)
         {
             const auto& s = sweeps[i]; const auto& req = s.settings;
@@ -4857,7 +4880,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                 for (int ce = 1; ce <= cEdges.Extent(); ++ce)
                                 {
                                     const TopoDS_Edge edge = TopoDS::Edge(cEdges(ce));
-                                    if (BRep_Tool::Degenerated(edge) || layerEdges.Contains(edge)) continue;
+                                    if (BRep_Tool::Degenerated(edge) || layerEdges.Contains(edge) || structuredCapEdges.Contains(edge)) continue;
                                     try
                                     {
                                         BRepAdaptor_Curve curve(edge);
@@ -4878,6 +4901,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                     ++maxFullCircleSegs;
                                 for (const auto& entry : entries)
                                 {
+                                    if (structuredCapEdges.Contains(entry.edge))
+                                        continue;
                                     int segs = entry.segs;
                                     if (unifyRingSegs && maxFullCircleSegs > 0)
                                     {
@@ -4887,10 +4912,41 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                             : std::max(4, int(std::llround(maxFullCircleSegs * frac)));
                                     }
                                     if (sweepRegular)
-                                        requireHypothesis(*mesh, entry.edge, *sweepRegular, "Regular_1D on structured circular cap edge");
+                                    {
+                                        std::string detail;
+                                        const auto st = mesh->AddHypothesis(entry.edge, sweepRegular->GetID(), &detail);
+                                        if (st == SMESH_Hypothesis::HYP_ALREADY_EXIST)
+                                        {
+                                            structuredCapEdges.Add(entry.edge);
+                                            continue;
+                                        }
+                                        if (SMESH_Hypothesis::IsStatusFatal(st))
+                                        {
+                                            std::ostringstream message;
+                                            message << "SMESH rejected Regular_1D on structured circular cap edge (status=" << int(st) << ')';
+                                            if (!detail.empty()) message << ": " << detail;
+                                            throw std::runtime_error(message.str());
+                                        }
+                                    }
                                     auto* segHyp = make(new StdMeshers_NumberOfSegments(gen->GetANewId(), gen));
                                     segHyp->SetNumberOfSegments(segs);
-                                    requireHypothesis(*mesh, entry.edge, *segHyp, "NumberOfSegments on structured circular cap edge");
+                                    {
+                                        std::string detail;
+                                        const auto st = mesh->AddHypothesis(entry.edge, segHyp->GetID(), &detail);
+                                        if (st == SMESH_Hypothesis::HYP_ALREADY_EXIST)
+                                        {
+                                            structuredCapEdges.Add(entry.edge);
+                                            continue;
+                                        }
+                                        if (SMESH_Hypothesis::IsStatusFatal(st))
+                                        {
+                                            std::ostringstream message;
+                                            message << "SMESH rejected NumberOfSegments on structured circular cap edge (status=" << int(st) << ')';
+                                            if (!detail.empty()) message << ": " << detail;
+                                            throw std::runtime_error(message.str());
+                                        }
+                                    }
+                                    structuredCapEdges.Add(entry.edge);
                                 }
                             };
                             const int srcShapeId = mesh->GetMeshDS()->ShapeToIndex(s.source);

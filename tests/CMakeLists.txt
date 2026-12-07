@@ -192,6 +192,16 @@ cae_vtk_autoinit(NastranImportChecks)
 add_test(NAME NastranImportChecks COMMAND NastranImportChecks)
 set_tests_properties(NastranImportChecks PROPERTIES ENVIRONMENT "PATH=${_smesh_test_path}")
 
+add_executable(MeshExportChecks
+    MeshExportChecks.cpp
+    ../plugins/Base_Mesh/MeshExporter.cpp
+    ../plugins/Base_Mesh/MeshGridIO.cpp)
+target_include_directories(MeshExportChecks PRIVATE "${CMAKE_SOURCE_DIR}/core" "${CMAKE_SOURCE_DIR}/interfaces")
+target_link_libraries(MeshExportChecks PRIVATE core Qt6::Widgets CAE::VTK)
+cae_vtk_autoinit(MeshExportChecks)
+add_test(NAME MeshExportChecks COMMAND MeshExportChecks)
+set_tests_properties(MeshExportChecks PROPERTIES ENVIRONMENT "PATH=${_smesh_test_path}")
+
 add_executable(GdalTerrainChecks GdalTerrainChecks.cpp
     ../plugins/Base_Gemo/builders/DxfReader.cpp
     ../plugins/Base_Gemo/terrain/TerrainSurfaceBuilder.cpp)

@@ -124,6 +124,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
                 if (b->isChecked()) m_autoStrategies |= b->property("strategyFlag").toInt();
             saveAutoDecomposeConfig();
             emit autoDecomposeChanged();
+            scheduleAutoPreview();
         });
     }
     auto* stratBtnRow = new QHBoxLayout();
@@ -139,6 +140,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
         m_loadingAutoConfig = false;
         saveAutoDecomposeConfig();
         emit autoDecomposeChanged();
+        scheduleAutoPreview();
     });
     connect(stratNone, &QPushButton::clicked, this, [this] {
         m_loadingAutoConfig = true;
@@ -147,6 +149,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
         m_loadingAutoConfig = false;
         saveAutoDecomposeConfig();
         emit autoDecomposeChanged();
+        scheduleAutoPreview();
     });
     autoLayout->addWidget(stratGroup);
 
@@ -189,6 +192,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
         refreshExcludedVolumeList();
         saveAutoDecomposeConfig();
         emit autoDecomposeChanged();
+        scheduleAutoPreview();
     });
     connect(m_excludedVolumes, &QListWidget::itemChanged, this, [this](QListWidgetItem*) {
         if (m_loadingAutoConfig) return;
@@ -200,6 +204,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
         }
         saveAutoDecomposeConfig();
         emit autoDecomposeChanged();
+        scheduleAutoPreview();
     });
     connect(m_excludedVolumes, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
         if (!item || !m_selectionPresentation.showingGeometry()) return;
@@ -319,13 +324,13 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
         if (idx == 0) {
             restoreCad();
             refreshExcludedVolumeList();
-            QMetaObject::invokeMethod(this, [this] {
-                if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0))
-                    emit autoPreviewRestoreRequested(&m_selectionPresentation);
-            }, Qt::QueuedConnection);
+            scheduleAutoPreview();
         } else if (m_selectionPresentation.showingGeometry()) {
+            if (m_autoPreviewDebounce) m_autoPreviewDebounce->stop();
             if (m_ruleData.isEmpty()) showCuttingPlanePreview();
             else showSavedCutters();
+        } else if (m_autoPreviewDebounce) {
+            m_autoPreviewDebounce->stop();
         }
     });
 
@@ -365,13 +370,24 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
     connect(remove, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::removeSelectedRule);
     connect(clear, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::clearRules);
     connect(m_preview, &QPushButton::clicked, this, &MeshSmeshPartitionWidget::previewPartition);
+    m_autoPreviewDebounce = new QTimer(this);
+    m_autoPreviewDebounce->setSingleShot(true);
+    m_autoPreviewDebounce->setInterval(180);
+    connect(m_autoPreviewDebounce, &QTimer::timeout, this, [this] {
+        if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0) && m_selectionPresentation.showingGeometry())
+            emit autoPreviewRestoreRequested(&m_selectionPresentation);
+    });
     if (auto* view = findChild<QComboBox*>(QStringLiteral("meshSettingsViewSelector")))
         connect(view, &QComboBox::currentIndexChanged, this, [this](int index) {
             if (index == 0) {
-                if (m_tabs && m_tabs->currentIndex() != 1) return;
+                if (m_tabs && m_tabs->currentIndex() == 0) {
+                    scheduleAutoPreview();
+                    return;
+                }
                 if (m_ruleData.isEmpty()) showCuttingPlanePreview();
                 else showSavedCutters();
             } else {
+                if (m_autoPreviewDebounce) m_autoPreviewDebounce->stop();
                 restoreCad();
                 m_selectionPresentation.refresh();
             }
@@ -632,9 +648,17 @@ void MeshSmeshPartitionWidget::beforeLoad()
 
 void MeshSmeshPartitionWidget::beforeUnload()
 {
+    if (m_autoPreviewDebounce) m_autoPreviewDebounce->stop();
     stopPick();
     restoreCad();
     m_selectionPresentation.leave();
+}
+
+void MeshSmeshPartitionWidget::scheduleAutoPreview()
+{
+    if (!m_autoPreviewDebounce) return;
+    if (isVisible() && (!m_tabs || m_tabs->currentIndex() == 0) && m_selectionPresentation.showingGeometry())
+        m_autoPreviewDebounce->start();
 }
 
 void MeshSmeshPartitionWidget::loadAutoDecomposeConfig()
