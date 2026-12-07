@@ -1188,8 +1188,13 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     check(global && global->getPage() && !global->getPage()->isVisible(), "global page hidden");
     auto* preview = partition->getPage()->findChild<QPushButton*>("previewAutoDecomposeBtn");
     check(preview && preview->isVisible(), "partition preview button");
-    auto* globalPreview = global->getPage()->findChild<QPushButton*>("previewAutomaticMeshPlan");
-    check(globalPreview, "global preview button");
+    check(preview->text() == QStringLiteral("自动生成方案"), "partition button renamed to auto generate plan");
+    check(!global->getPage()->findChild<QPushButton*>("previewAutomaticMeshPlan"), "global page omits duplicate preview button");
+    check(!global->getPage()->findChild<QWidget*>("meshAutomaticPlanHost"), "global page omits embedded plan host");
+    check(!global->getPage()->findChild<QPushButton*>("automaticDecomposeOptions"), "global page omits redundant decompose options button");
+    check(!global->getPage()->findChild<QPushButton*>("autoGroupDomainsButton"), "global page omits redundant auto-group button");
+    auto* cancelGlobalBtn = global->getPage()->findChild<QPushButton*>("cancelMeshGeneration");
+    check(cancelGlobalBtn != nullptr, "global cancel button present");
     const QString overlay = QStringLiteral("mesh.auto.preview.") + global->getUuid();
     const auto visiblePlan = [](QWidget* origin) -> QWidget* {
         for (auto* panel : origin->findChildren<QWidget*>("automaticMeshPlanResult")) {
@@ -1208,10 +1213,13 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
         }
         return predicate();
     };
+    app.processEvents();
+    check(!visiblePlan(partition->getPage()), "entering partition does not auto-compute plan");
     preview->click();
     check(waitFor([&] { return visiblePlan(partition->getPage()); }), "plan shown on partition page");
     check(tree->currentItem() == partition, "preview preserves active settings page");
     auto* panel = visiblePlan(partition->getPage());
+    check(!panel->findChild<QPushButton*>("automaticPlanAutoGroup"), "plan panel omits redundant auto-group button");
     auto* table = panel->findChild<QTableWidget*>("automaticMeshPlanTable");
     check(table && table->rowCount() == 5 && table->currentRow() >= 0, "five O-Grid blocks shown");
     check(visual->getProp(overlay) && visual->getProp(overlay)->GetVisibility(), "partition lines visible");
@@ -1240,7 +1248,8 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     check(verifiedControls == 2, "line and face controls present");
     tree->setCurrentItem(global);
     check(!visiblePlan(partition->getPage()), "leave partition clears its panel");
-    check(waitFor([&] { return globalPreview->isEnabled(); }), "global preview is available");
+    check(!visiblePlan(global->getPage()), "global page stays free of plan panel");
+    check(waitFor([&] { return !cancelGlobalBtn->isEnabled(); }), "mesh task released after page switch");
 
     tree->setCurrentItem(partition);
     auto* partitionTabs = partition->getPage()->findChild<QTabWidget*>();
@@ -1258,15 +1267,14 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     partitionTabs->setCurrentIndex(0);
     preview->click();
     tree->setCurrentItem(global);
-    check(waitFor([&] { return globalPreview->isEnabled(); }), "pending preview ends after page switch");
+    check(waitFor([&] { return !cancelGlobalBtn->isEnabled(); }), "pending preview ends after page switch");
     check(!visiblePlan(partition->getPage()), "late result stays hidden on the inactive page");
+    check(!visiblePlan(global->getPage()), "late result never appears on global page");
 
-    globalPreview->click();
-    check(waitFor([&] { return visiblePlan(global->getPage()); }), "plan shown on global page");
     tree->setCurrentItem(cylinder);
     check(!visual->getProp(overlay) && !visual->getProp(overlay + QStringLiteral(".faces")),
           "leaving the plan removes preview geometry");
-    check(waitFor([&] { return globalPreview->isEnabled(); }), "preview task released after close");
+    check(waitFor([&] { return !cancelGlobalBtn->isEnabled(); }), "preview task released after close");
     EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshSweep);
     auto* sweep = dynamic_cast<ProjectNode*>(tree->currentItem());
     check(sweep && sweep->getPage() && sweep != global, "sweep settings page");
@@ -1296,7 +1304,7 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     auto* generateAll = volume->getPage()->findChild<QPushButton*>("computeSubmesh");
     check(generateAll, "whole mesh generation button");
     generateAll->click();
-    check(waitFor([&] { return mesh->getVtkUnstructuredGrid() && globalPreview->isEnabled(); }),
+    check(waitFor([&] { return mesh->getVtkUnstructuredGrid() && !cancelGlobalBtn->isEnabled(); }),
           "generate baseline mesh");
     check(QDir().mkpath(QFileInfo(QDir(project.path()).filePath(PublicConstants::kMeshProjectFileName)).absolutePath()),
           "create mesh storage directory");
@@ -1355,6 +1363,25 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     auto* autoGlobal = dynamic_cast<ProjectNode*>(tree->currentItem());
     check(autoGlobal && autoGlobal->data(0, ProjectNode::RoleKind) == QStringLiteral("GlobalMeshing"),
           "opening GlobalMeshing keeps selection on GlobalMeshing");
+    check(autoGlobal->getChildren().isEmpty(),
+          "opening GlobalMeshing does not auto-create scheme child nodes");
+    auto* createSchemeBtn = autoGlobal->getPage()->findChild<QPushButton*>(QStringLiteral("createAutoMeshScheme"));
+    auto* cancelAutoGlobalBtn = autoGlobal->getPage()->findChild<QPushButton*>(QStringLiteral("cancelMeshGeneration"));
+    auto* globalFineness = autoGlobal->getPage()->findChild<QComboBox*>(QStringLiteral("smeshFineness"));
+    check(createSchemeBtn != nullptr && createSchemeBtn->isEnabled() && cancelAutoGlobalBtn != nullptr,
+          "create scheme button present and enabled");
+    check(globalFineness != nullptr && globalFineness->count() == 10, "GlobalMeshing fineness combo has 9 presets + custom");
+    check(!autoGlobal->getPage()->findChild<QSlider*>(QStringLiteral("smeshFinenessSlider")), "fineness slider removed");
+    globalFineness->setCurrentIndex(globalFineness->findData(5));
+    app.processEvents();
+    check(autoGlobal->getChildren().isEmpty(),
+          "changing coarseness before scheme creation does not auto-create nodes");
+    globalFineness->setCurrentIndex(globalFineness->findData(4)); // 标准
+    app.processEvents();
+
+    createSchemeBtn->click();
+    app.processEvents();
+    check(!cancelAutoGlobalBtn->isEnabled(), "create scheme does not launch mesh generation");
     bool hasPartitionChild = false;
     int autoVolumeChildren = 0;
     for (auto* ch : autoGlobal->getChildren()) {
@@ -1364,10 +1391,131 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
             ch->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool())
             ++autoVolumeChildren;
     }
-    check(hasPartitionChild, "GlobalMeshing auto-creates SmeshPartition node");
-    check(autoVolumeChildren >= 2, "GlobalMeshing auto-creates feature domain submesh nodes");
-    check(waitFor([&] { return visiblePlan(autoGlobal->getPage()); }),
-          "GlobalMeshing auto-displays block preview without clicking preview");
+    check(hasPartitionChild, "clicking create scheme creates SmeshPartition node");
+    check(autoVolumeChildren >= 2, "clicking create scheme creates feature domain submesh nodes");
+    app.processEvents();
+    check(!visiblePlan(autoGlobal->getPage()),
+          "GlobalMeshing does not auto-display or embed a plan panel");
+
+    QList<ProjectNode*> autoSubNodes;
+    for (auto* ch : autoGlobal->getChildren()) {
+        if (ch->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("SmeshVolumeSubmesh") &&
+            ch->getPage() && ch->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool())
+            autoSubNodes.push_back(ch);
+    }
+    check(autoSubNodes.size() >= 2, "collect initial auto submesh nodes");
+    const QString keptUuid0 = autoSubNodes[0]->getUuid();
+    const QString keptUuid1 = autoSubNodes[1]->getUuid();
+    const double initialMax0 = autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
+    const double initialMax1 = autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
+
+    auto* advContainer = autoGlobal->getPage()->findChild<QWidget*>(QStringLiteral("meshAdvancedContainer"));
+    auto* autoPartitionChk = autoGlobal->getPage()->findChild<QCheckBox*>(QStringLiteral("globalAutoPartition"));
+    auto* tetFallbackChk = autoGlobal->getPage()->findChild<QCheckBox*>(QStringLiteral("allowAutomaticTetFallback"));
+    check(advContainer && autoPartitionChk && tetFallbackChk &&
+          advContainer->isAncestorOf(autoPartitionChk) && advContainer->isAncestorOf(tetFallbackChk) &&
+          autoPartitionChk->isChecked() && tetFallbackChk->isChecked(),
+          "shared topology and tet fallback moved into advanced container and enabled by default");
+
+    globalFineness->setCurrentIndex(globalFineness->findData(5)); // 较细
+    app.processEvents();
+    const double mediumFineMax1 = autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
+    globalFineness->setCurrentIndex(globalFineness->findData(8)); // 极细
+    app.processEvents();
+    check(autoSubNodes[0]->getUuid() == keptUuid0 && autoSubNodes[1]->getUuid() == keptUuid1,
+          "switching coarseness preserves untouched auto domain UUIDs in-place");
+    const double fineMax1 = autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
+    check(mediumFineMax1 < initialMax1 && fineMax1 > 0.0 && fineMax1 < mediumFineMax1,
+          "untouched auto domain max_size steps across intermediate and finest tiers");
+    Q_UNUSED(initialMax0);
+
+    // Manually editing one domain protects only that domain while leaving other untouched auto domains reactive.
+    auto* manualMaxSpin = autoSubNodes[0]->getPage()->findChild<QDoubleSpinBox*>(QStringLiteral("submeshMaxSize"));
+    auto* autoStateLabel = autoSubNodes[0]->getPage()->findChild<QLabel*>(QStringLiteral("submeshAutoStateLabel"));
+    auto* restoreAutoBtn = autoSubNodes[0]->getPage()->findChild<QPushButton*>(QStringLiteral("submeshRestoreAuto"));
+    check(manualMaxSpin != nullptr && autoStateLabel != nullptr && restoreAutoBtn != nullptr,
+          "auto submesh max spinbox and auto-linkage controls present");
+    check(autoStateLabel->text().contains(QStringLiteral("跟随整体")) && !restoreAutoBtn->isEnabled(),
+          "fresh auto submesh displays auto-sync status and disables restore button");
+    const double lockedManualMax = 3.21;
+    manualMaxSpin->setValue(lockedManualMax);
+    app.processEvents();
+    check(!autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool(),
+          "manual edit marks only edited domain as protected");
+    check(autoStateLabel->text().contains(QStringLiteral("已手动修改")) && restoreAutoBtn->isEnabled(),
+          "manual edit displays protected status and enables restore button");
+
+    globalFineness->setCurrentIndex(globalFineness->findData(0)); // 极粗
+    app.processEvents();
+    check(std::abs(autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - lockedManualMax) < 1e-6,
+          "manually edited domain size stays protected across global coarseness changes");
+    check(autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool() &&
+          autoSubNodes[1]->getUuid() == keptUuid1 &&
+          autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() > fineMax1,
+          "remaining untouched auto domain still updates with global coarseness and preserves UUID");
+
+    restoreAutoBtn->click();
+    app.processEvents();
+    check(autoSubNodes[0]->getUuid() == keptUuid0 &&
+          autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool(),
+          "clicking restore auto re-enables global linkage and preserves UUID");
+    check(std::abs(autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - lockedManualMax) > 1e-4,
+          "clicking restore auto immediately resyncs domain size to global coarseness");
+    check(autoStateLabel->text().contains(QStringLiteral("跟随整体")) && !restoreAutoBtn->isEnabled(),
+          "restored domain displays auto-sync status again");
+
+    ProjectNode* partChild = nullptr;
+    for (auto* ch : autoGlobal->getChildren()) {
+        if (ch->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("SmeshPartition")) {
+            partChild = ch;
+            break;
+        }
+    }
+    check(partChild != nullptr, "partition node exists");
+    check(QMetaObject::invokeMethod(controller, "removeSmeshNode", Qt::DirectConnection,
+                                    Q_ARG(QString, partChild->getUuid())),
+          "delete SmeshPartition node");
+    app.processEvents();
+    auto findPartitionNode = [&]() -> ProjectNode* {
+        for (auto* ch : autoGlobal->getChildren())
+            if (ch->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("SmeshPartition"))
+                return ch;
+        return nullptr;
+    };
+    check(findPartitionNode() == nullptr, "SmeshPartition node completely deleted");
+    check(autoGlobal->getPage()->saveJson().value(QStringLiteral("auto_decompose_strategies")).toInt(-1) == 0,
+          "deleting SmeshPartition clears auto decompose strategies");
+
+    tree->setCurrentItem(cyl2);
+    app.processEvents();
+    tree->setCurrentItem(autoGlobal);
+    app.processEvents();
+    globalFineness->setCurrentIndex(globalFineness->findData(4));
+    app.processEvents();
+    check(findPartitionNode() == nullptr, "deleted SmeshPartition never auto-reappears on entry or tier switch");
+
+    for (auto* ch : autoGlobal->getChildren()) {
+        check(QMetaObject::invokeMethod(controller, "removeSmeshNode", Qt::DirectConnection,
+                                        Q_ARG(QString, ch->getUuid())),
+              "delete remaining child node");
+    }
+    app.processEvents();
+    check(autoGlobal->getChildren().isEmpty(), "all child nodes deleted cleanly");
+    tree->setCurrentItem(cyl2);
+    app.processEvents();
+    tree->setCurrentItem(autoGlobal);
+    app.processEvents();
+    globalFineness->setCurrentIndex(globalFineness->findData(6));
+    app.processEvents();
+    check(autoGlobal->getChildren().isEmpty(),
+          "entering GlobalMeshing or switching coarseness never recreates deleted scheme nodes");
+
+    createSchemeBtn->click();
+    app.processEvents();
+    check(findPartitionNode() != nullptr && autoGlobal->getChildren().size() >= 3,
+          "clicking create scheme recreates SmeshPartition and domain nodes on demand");
+    check(autoGlobal->getPage()->saveJson().value(QStringLiteral("auto_decompose_strategies")).toInt(0) == 63,
+          "recreating SmeshPartition restores default auto decompose strategies");
 
     registry.registerService<ProjectManagerService>(previousTree);
     std::cout << "Mesh preview and incremental replacement checks passed\n";
@@ -1425,6 +1573,9 @@ static void integrationChecks(QApplication& app, const QString& output, const QS
     check(ribbon && toolbar && viewport && viewport->inherits("QVTKOpenGLNativeWidget") &&
           !toolbar->isAncestorOf(badge) && !ribbon->isAncestorOf(badge),"branding is inside VTK canvas, outside all toolbars");
     check(!frame->windowIcon().isNull(),"native window icon");
+    check(!toolbar->findChild<QToolButton*>("clipPlaneButton"),"clip button removed from visualization toolbar");
+    for (const auto* act : toolbar->findChildren<QAction*>())
+        check(act->text() != QStringLiteral("动态焦点"), "dynamic pivot action removed from visualization toolbar");
     bool modulesOrdered=false;
     for(auto* tabs:ribbon->findChildren<QTabBar*>()) {
         QStringList names;for(int i=0;i<tabs->count();++i)names.append(tabs->tabText(i));

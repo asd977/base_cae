@@ -1547,9 +1547,13 @@ static void checkDomainClassifierAndIncrementalScheduling(const QTemporaryDir& w
     check(stagedRes.regionCount == 8, "Staged batch mesh missing one or more solids");
     check(stagedRes.minScaledJacobian > 0.0, "Staged batch mesh contains inverted elements");
     const bool sawStagedProgress = std::any_of(stagedLogs.cbegin(), stagedLogs.cend(), [](const QString& s) {
-        return s.contains(QStringLiteral("[分域调度"));
+        return s.contains(QStringLiteral("组区域"));
     });
     check(sawStagedProgress, "Staged non-conformal batch scheduling progress log missing");
+    const bool leakedSmesh = std::any_of(stagedLogs.cbegin(), stagedLogs.cend(), [](const QString& s) {
+        return s.contains(QStringLiteral("SMESH"), Qt::CaseInsensitive);
+    });
+    check(!leakedSmesh, "Staged progress log must not expose internal SMESH wording");
     std::cout << "PASS: domain classifier, sweep curvature scope, incremental merge & staged scheduling ("
               << stagedRes.volumeElementCount << " cells across " << stagedRes.regionCount << " solids)\n";
 
@@ -1688,7 +1692,7 @@ static void checkDomainClassifierAndIncrementalScheduling(const QTemporaryDir& w
         req321.exportNas = false;
         req321.workflow.meshUuid = QStringLiteral("321-root");
         req321.progress = [](const QString& msg) {
-            if (msg.contains(QStringLiteral("[分域调度")) || msg.contains(QStringLiteral("回退")) ||
+            if (msg.contains(QStringLiteral("组区域")) || msg.contains(QStringLiteral("回退")) ||
                 msg.contains(QStringLiteral("超")) || msg.contains(QStringLiteral("SweepSource"))) {
                 std::cout << "  [321] " << msg.toStdString() << std::endl;
             }

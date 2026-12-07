@@ -3227,10 +3227,11 @@ void MeshModuleController::initTreeMenu()
                             dimension=page->meshingDimension();
                         if(dimension==3) {
                             ContextMenuHub::addAction(menu,this,tr("添加体网格设置"),[this,uuid]{addSmeshSubmesh(3,uuid);});
-                            ContextMenuHub::addAction(menu,this,tr("按特征自动分域…"),[this]{autoCreateDomainSubmeshes();});
+                            ContextMenuHub::addAction(menu,this,tr("重新按特征分域…"),[this]{autoCreateDomainSubmeshes();});
                             ContextMenuHub::addAction(menu,this,tr("添加四面体域网格"),[this]{addSmeshTet();});
                             ContextMenuHub::addAction(menu,this,tr("添加扫掠/六面体设置"),[this]{addSmeshSweep();});
-                            ContextMenuHub::addAction(menu,this,tr("辅助分块"),[this]{addSmeshPartition();});
+                            if (!node || !findDirectChildByKind(node, QStringLiteral("SmeshPartition")))
+                                ContextMenuHub::addAction(menu,this,tr("辅助分块"),[this]{addSmeshPartition();});
                             ContextMenuHub::addAction(menu,this,tr("体细化控制"),[this]{addMeshVolumeControl();});
                         }
                         if(dimension>=2) {
@@ -5071,7 +5072,6 @@ void MeshModuleController::onMeshGlobal()
     {
         if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
             pm->setCurrentItem(existed);
-        ensureAutoMeshNodes(-1, false);
         return;
     }
     MeshGlobalMeshingWidget* w = new MeshGlobalMeshingWidget();
@@ -5084,7 +5084,6 @@ void MeshModuleController::onMeshGlobal()
     m_gridNode->setExpanded(true);
     if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
         pm->setCurrentItem(node);
-    ensureAutoMeshNodes(-1, false);
 }
 
 void MeshModuleController::onMeshSingle() { openLocalMeshSettings(3); }
@@ -9359,19 +9358,24 @@ void MeshModuleController::bindSmeshPage(BasePage* page)
             }
             if(auto* sub=tetSubNode?dynamic_cast<MeshSmeshSubmeshWidget*>(tetSubNode->getPage()):nullptr) {
                 sub->addForceTetVolume(volumeId);
-                if(auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>())
-                    pm->setCurrentItem(root);
-                QMetaObject::invokeMethod(global, [global]{global->previewAutomaticPlan();}, Qt::QueuedConnection);
+                global->invalidateAutomaticPreviewCache();
+                if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>()) {
+                    if (auto* pNode = findDirectChildByKind(root, QStringLiteral("SmeshPartition")))
+                        pm->setCurrentItem(pNode);
+                }
             }
         });
-        connect(global,&MeshGlobalMeshingWidget::autoCreateDomainSubmeshesRequested,
-                this,&MeshModuleController::autoCreateDomainSubmeshes);
     }
     if(auto* sub=dynamic_cast<MeshSmeshSubmeshWidget*>(page)) {
         sub->setAvailableEntities([this,sub](int dim){return availableSubmeshEntities(sub->getUuid(),dim);});
         sub->setReservedVolumeIds([this]{return sweptCadVolumeIds();});
         connect(sub,&MeshSmeshSubmeshWidget::computeRequested,this,&MeshModuleController::generateSmeshSubmesh);
         connect(sub,&MeshSmeshSubmeshWidget::computeSingleDomainRequested,this,&MeshModuleController::generateSingleDomainSubmesh);
+        connect(sub,&MeshSmeshSubmeshWidget::restoreAutoRequested,this,[this]{
+            auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+                global->syncAutoDomainNodes(true, false);
+        });
         connect(sub,&MeshSmeshSubmeshWidget::configurationChanged,this,[this,sub]{
             auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();
             if(auto* node=pm?pm->findNodeByUuid(sub->getUuid()):nullptr)node->setText(0,sub->settings().name);
@@ -9434,8 +9438,10 @@ void MeshModuleController::bindSmeshPage(BasePage* page)
         });
         connect(partition,&MeshSmeshPartitionWidget::autoDecomposeChanged,this,[this]{
             auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
-            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr)
+            if(auto* global=root?dynamic_cast<MeshGlobalMeshingWidget*>(root->getPage()):nullptr) {
                 global->refreshDecomposeSummary();
+                global->invalidateAutomaticPreviewCache();
+            }
         });
         connect(partition,&MeshSmeshPartitionWidget::autoPreviewRequested,this,[this,partition](MeshControlSelectionPresentation* presentation){
             auto* root=m_gridNode?findDirectChildByKind(m_gridNode,QStringLiteral("GlobalMeshing")):nullptr;
@@ -9554,6 +9560,10 @@ void MeshModuleController::addSmeshPartition()
     if(!global||global->meshingDimension()!=3)return;
     auto* node=findDirectChildByKind(root,"SmeshPartition");
     if(!node) {
+        if (MeshSmeshWorkflowState::autoDecomposeConfigForPlan(root->getUuid()).strategies == 0) {
+            MeshSmeshWorkflowState::setAutoDecomposeConfigForPlan(root->getUuid(), {});
+            global->refreshDecomposeSummary();
+        }
         auto* page=new MeshSmeshPartitionWidget();bindSmeshPage(page);
         node=new ProjectNode(tr("辅助分块"),QUuid::createUuid().toString(),page);
         node->setData(0,ProjectNode::RoleUuid,node->getUuid());node->setData(0,ProjectNode::RoleKind,"SmeshPartition");
@@ -9619,9 +9629,7 @@ void MeshModuleController::autoCreateDomainSubmeshes()
     }
     const QSet<int> reservedSweeps = sweptCadVolumeIds();
     const int initialTargetFineness =
-        (snap->entities[3].Extent() >= 20 || snap->entities[2].Extent() >= 1000)
-            ? 0
-            : std::clamp(global->saveJson().value(QStringLiteral("smesh_fineness")).toInt(2), 0, 4);
+        std::clamp(global->saveJson().value(QStringLiteral("smesh_fineness")).toInt(2), 0, 4);
     MeshDomainClassificationResult classified =
         MeshDomainClassifier::classify(*snap, scopeIds, reservedSweeps, initialTargetFineness);
     if (classified.groups.isEmpty()) {
@@ -9643,11 +9651,11 @@ void MeshModuleController::autoCreateDomainSubmeshes()
     auto* densityRow = new QHBoxLayout();
     densityRow->addWidget(new QLabel(tr("目标网格粗细："), &dialog));
     auto* finenessCombo = new QComboBox(&dialog);
-    finenessCombo->addItem(tr("很粗（推荐大装配）"), 0);
+    finenessCombo->addItem(tr("极粗（推荐大装配）"), 0);
     finenessCombo->addItem(tr("粗"), 1);
-    finenessCombo->addItem(tr("中等（标准）"), 2);
+    finenessCombo->addItem(tr("标准"), 2);
     finenessCombo->addItem(tr("细"), 3);
-    finenessCombo->addItem(tr("很细"), 4);
+    finenessCombo->addItem(tr("极细"), 4);
     const int comboIdx = finenessCombo->findData(initialTargetFineness);
     if (comboIdx >= 0)
         finenessCombo->setCurrentIndex(comboIdx);
@@ -9671,9 +9679,9 @@ void MeshModuleController::autoCreateDomainSubmeshes()
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
 
-    const QStringList finenessNames{tr("很粗"), tr("粗"), tr("中等"), tr("细"), tr("很细")};
+    const QStringList finenessNames{tr("极粗"), tr("粗"), tr("标准"), tr("细"), tr("极细")};
     auto* stagedModeCheck = new QCheckBox(
-        tr("使用非共形分批快速模式（取消勾选「统一共享拓扑（Partition）」，相邻域不共节点，仅用于快速预览）"),
+        tr("使用非共形分批快速模式（取消勾选「统一共享拓扑」，相邻域不共节点，仅用于快速预览）"),
         &dialog);
     auto populatePreview = [&](int tf) {
         classified = MeshDomainClassifier::classify(*snap, scopeIds, reservedSweeps, tf);
@@ -9700,7 +9708,7 @@ void MeshModuleController::autoCreateDomainSubmeshes()
             table->setItem(i, 5, new QTableWidgetItem(finenessNames.value(std::clamp(g.recommendedFineness, 0, 4))));
             const QString curvLabel = g.recommendedSurfaceCurvature == 0
                 ? tr("关闭")
-                : (g.recommendedFineness == 0 ? tr("启用（很粗防孔爆）") : tr("启用"));
+                : (g.recommendedFineness == 0 ? tr("启用（极粗防孔爆）") : tr("启用"));
             table->setItem(i, 6, new QTableWidgetItem(curvLabel));
             table->setItem(i, 7, new QTableWidgetItem(QString::number(g.estimatedCells)));
         }
@@ -9758,13 +9766,22 @@ void MeshModuleController::autoCreateDomainSubmeshes()
         node->setData(0, ProjectNode::RoleKind, QStringLiteral("SmeshVolumeSubmesh"));
         node->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
         root->addChild(node);
-        page->applyDomainPreset(nodeName, g.solidUiIds, g.recommendedMaxSize,
-                                g.recommendedMinMode, g.recommendedMinSize,
-                                g.recommendedFineness, g.recommendedSurfaceCurvature,
-                                g.recommendedAlgorithmMode, g.recommendedOptimize);
+        page->applyAutoDomainPreset(nodeName, g.solidUiIds, g.recommendedMaxSize,
+                                    g.recommendedMinMode, g.recommendedMinSize,
+                                    g.recommendedFineness, g.recommendedSurfaceCurvature,
+                                    g.recommendedAlgorithmMode, g.recommendedOptimize,
+                                    static_cast<int>(g.domainClass));
         node->setText(0, page->settings().name);
         if (!firstCreated)
             firstCreated = node;
+    }
+
+    const int chosenFineness = finenessCombo->currentData().toInt();
+    if (auto* globalFinenessCombo = global->findChild<QComboBox*>(QStringLiteral("smeshFineness"))) {
+        const int targetTier = MeshAutoSizingFormula::densityTierFromNativeFineness(chosenFineness);
+        const int targetIdx = globalFinenessCombo->findData(targetTier);
+        if (targetIdx >= 0 && globalFinenessCombo->currentIndex() != targetIdx)
+            globalFinenessCombo->setCurrentIndex(targetIdx);
     }
 
     root->setExpanded(true);
@@ -9783,15 +9800,17 @@ void MeshModuleController::autoCreateDomainSubmeshes()
         pm->setCurrentItem(firstCreated);
     if (auto* out = ServiceRegistry::instance().getService<OutputService>()) {
         if (enabledFallbackForCurved)
-            out->outputLog(tr("检测到复杂曲面域，已自动勾选「允许四面体回退」以支持混合网格划分。"));
+            out->outputLog(tr("检测到复杂曲面域，已自动勾选「允许复杂域回退四面体」以支持混合网格划分。"));
         if (disabledPartitionForStaged)
-            out->outputLog(tr("已切换为按域独立分批调度（取消勾选「统一共享拓扑（Partition）」）；若需相邻域严格共节点，可在「整体剖分」中手动重新勾选。"));
-        out->outputLog(tr("已自动创建 %1 个体网格分域节点（总计 %2 个几何体，预估总单元 %3）：点击任意节点可调参或执行“仅生成此域（增量）”。")
+            out->outputLog(tr("已切换为按域独立分批划分；若需相邻域严格共节点，可在「整体剖分」中重新启用共享拓扑。"));
+        out->outputLog(tr("已自动创建 %1 个体网格分域节点（总计 %2 个几何体，预估总单元 %3）：可在左侧树中微调或单域增量生成。")
                            .arg(classified.groups.size()).arg(classified.solids.size()).arg(classified.totalEstimatedCells));
     }
 }
 
-void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshUntouchedAutoNodes)
+void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshUntouchedAutoNodes,
+                                               double globalSizeScale, double manualGlobalMinSize,
+                                               bool createNodes)
 {
     if (m_ensuringAutoNodes || !m_gridNode)
         return;
@@ -9808,7 +9827,11 @@ void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshU
         return;
 
     bool createdPartition = false;
-    if (!findDirectChildByKind(root, QStringLiteral("SmeshPartition"))) {
+    if (createNodes && !findDirectChildByKind(root, QStringLiteral("SmeshPartition"))) {
+        if (MeshSmeshWorkflowState::autoDecomposeConfigForPlan(root->getUuid()).strategies == 0) {
+            MeshSmeshWorkflowState::setAutoDecomposeConfigForPlan(root->getUuid(), {});
+            global->refreshDecomposeSummary();
+        }
         auto* page = new MeshSmeshPartitionWidget();
         bindSmeshPage(page);
         auto* pNode = new ProjectNode(tr("辅助分块"), QUuid::createUuid().toString(), page);
@@ -9825,18 +9848,26 @@ void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshU
         return;
 
     QList<ProjectNode*> autoNodes;
-    bool hasManualVolumeSubmesh = false;
+    QSet<int> manualVolumeIds;
+    QSet<QString> fixedUsedNames;
     for (auto* child : root->getChildren()) {
-        if (!child || child->data(0, ProjectNode::RoleKind).toString() != QStringLiteral("SmeshVolumeSubmesh"))
-            continue;
-        if (auto* subPage = dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
-            if (subPage->isAutoGenerated())
-                autoNodes.push_back(child);
-            else
-                hasManualVolumeSubmesh = true;
+        if (!child) continue;
+        const QString kind = child->data(0, ProjectNode::RoleKind).toString();
+        if (kind == QStringLiteral("SmeshVolumeSubmesh")) {
+            if (auto* subPage = dynamic_cast<MeshSmeshSubmeshWidget*>(child->getPage())) {
+                if (subPage->isAutoGenerated()) {
+                    autoNodes.push_back(child);
+                    continue;
+                }
+                for (int id : subPage->settings().entityIds)
+                    if (id > 0) manualVolumeIds.insert(id);
+            }
         }
+        fixedUsedNames.insert(child->text(0));
     }
-    if (hasManualVolumeSubmesh || !sweptCadVolumeIds().isEmpty())
+
+    const QSet<int> reservedSolids = sweptCadVolumeIds() | manualVolumeIds;
+    if (!createNodes && (autoNodes.isEmpty() || !refreshUntouchedAutoNodes))
         return;
     if (!autoNodes.isEmpty() && !refreshUntouchedAutoNodes)
         return;
@@ -9851,65 +9882,142 @@ void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshU
             if (id > 0) scopeIds.push_back(id);
     }
     const MeshDomainClassificationResult classified =
-        MeshDomainClassifier::classify(*snap, scopeIds, {}, tf);
+        MeshDomainClassifier::classify(*snap, scopeIds, reservedSolids, tf);
 
-    auto removeAutoNodes = [&]() {
-        auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
-        for (ProjectNode* oldNode : autoNodes) {
-            if (!oldNode) continue;
-            if (pm && oldNode->getPage() && oldNode->getPage()->isVisible())
-                pm->setCurrentItem(root);
-            root->removeChild(oldNode);
-            std::function<void(ProjectNode*)> destroy = [&](ProjectNode* item) {
-                const auto children = item->getChildren();
-                for (auto* ch : children) { item->removeChild(ch); destroy(ch); }
-                if (auto* page = item->getPage()) { page->beforeUnload(); item->setPage(nullptr); delete page; }
-                delete item;
-            };
-            destroy(oldNode);
-        }
-        autoNodes.clear();
+    auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
+    auto removeNode = [&](ProjectNode* oldNode) {
+        if (!oldNode) return;
+        if (pm && oldNode->getPage() && oldNode->getPage()->isVisible())
+            pm->setCurrentItem(root);
+        root->removeChild(oldNode);
+        std::function<void(ProjectNode*)> destroy = [&](ProjectNode* item) {
+            const auto children = item->getChildren();
+            for (auto* ch : children) { item->removeChild(ch); destroy(ch); }
+            if (auto* page = item->getPage()) { page->beforeUnload(); item->setPage(nullptr); delete page; }
+            delete item;
+        };
+        destroy(oldNode);
     };
 
-    if (classified.groups.size() < 2) {
-        if (refreshUntouchedAutoNodes && !autoNodes.isEmpty())
-            removeAutoNodes();
+    if (classified.groups.isEmpty() || (reservedSolids.isEmpty() && classified.groups.size() < 2)) {
+        if (refreshUntouchedAutoNodes && !autoNodes.isEmpty()) {
+            for (ProjectNode* oldNode : autoNodes)
+                removeNode(oldNode);
+            global->invalidateAutomaticPreviewCache();
+        }
         return;
     }
 
     const bool hadAutoNodes = !autoNodes.isEmpty();
-    removeAutoNodes();
+    const double clampedScale = std::clamp(globalSizeScale, 0.05, 20.0);
 
-    QSet<QString> usedNames;
-    for (auto* child : root->getChildren())
-        usedNames.insert(child->text(0));
+    QVector<bool> usedOldNode(autoNodes.size(), false);
+    QVector<int> matchedOldIndex(classified.groups.size(), -1);
+    auto overlapCount = [](const QVector<int>& a, const QVector<int>& b) {
+        const QSet<int> setB(b.cbegin(), b.cend());
+        int count = 0;
+        for (int id : a)
+            if (setB.contains(id)) ++count;
+        return count;
+    };
 
-    for (const auto& g : classified.groups) {
+    // Pass 1: match groups to existing untouched auto nodes with the same domainClass and highest entity overlap.
+    for (int gi = 0; gi < classified.groups.size(); ++gi) {
+        const auto& g = classified.groups[gi];
+        int bestIdx = -1;
+        int bestScore = -1;
+        for (int ni = 0; ni < autoNodes.size(); ++ni) {
+            if (usedOldNode[ni]) continue;
+            auto* page = dynamic_cast<MeshSmeshSubmeshWidget*>(autoNodes[ni]->getPage());
+            if (!page || page->autoDomainClass() != static_cast<int>(g.domainClass)) continue;
+            const int score = overlapCount(g.solidUiIds, page->settings().entityIds) * 100
+                + (autoNodes[ni]->text(0).startsWith(g.name) ? 1 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = ni;
+            }
+        }
+        if (bestIdx >= 0) {
+            usedOldNode[bestIdx] = true;
+            matchedOldIndex[gi] = bestIdx;
+        }
+    }
+
+    // Pass 2: reuse any remaining untouched auto node for remaining groups before creating new UUIDs.
+    for (int gi = 0; gi < classified.groups.size(); ++gi) {
+        if (matchedOldIndex[gi] >= 0) continue;
+        const auto& g = classified.groups[gi];
+        int bestIdx = -1;
+        int bestOverlap = -1;
+        for (int ni = 0; ni < autoNodes.size(); ++ni) {
+            if (usedOldNode[ni]) continue;
+            auto* page = dynamic_cast<MeshSmeshSubmeshWidget*>(autoNodes[ni]->getPage());
+            const int overlap = page ? overlapCount(g.solidUiIds, page->settings().entityIds) : 0;
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap;
+                bestIdx = ni;
+            }
+        }
+        if (bestIdx >= 0) {
+            usedOldNode[bestIdx] = true;
+            matchedOldIndex[gi] = bestIdx;
+        }
+    }
+
+    // Remove obsolete excess auto nodes only when explicitly syncing/creating full node set.
+    if (createNodes) {
+        for (int ni = 0; ni < autoNodes.size(); ++ni) {
+            if (!usedOldNode[ni])
+                removeNode(autoNodes[ni]);
+        }
+    }
+
+    QSet<QString> assignedNames = fixedUsedNames;
+    for (int gi = 0; gi < classified.groups.size(); ++gi) {
+        const auto& g = classified.groups[gi];
         QString nodeName = g.name;
         int suffix = 2;
-        while (usedNames.contains(nodeName))
+        while (assignedNames.contains(nodeName))
             nodeName = QStringLiteral("%1-%2").arg(g.name).arg(suffix++);
-        usedNames.insert(nodeName);
+        assignedNames.insert(nodeName);
 
-        auto* page = new MeshSmeshSubmeshWidget(3);
-        bindSmeshPage(page);
-        auto* node = new ProjectNode(nodeName, QUuid::createUuid().toString(), page);
-        node->setData(0, ProjectNode::RoleUuid, node->getUuid());
-        node->setData(0, ProjectNode::RoleKind, QStringLiteral("SmeshVolumeSubmesh"));
-        node->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
-        root->addChild(node);
-        page->applyDomainPreset(nodeName, g.solidUiIds, g.recommendedMaxSize,
-                                g.recommendedMinMode, g.recommendedMinSize,
-                                g.recommendedFineness, g.recommendedSurfaceCurvature,
-                                g.recommendedAlgorithmMode, g.recommendedOptimize);
-        page->setAutoGenerated(true);
+        const double scaledMax = std::max(1.0e-6, g.recommendedMaxSize * clampedScale);
+        int minMode = g.recommendedMinMode;
+        double scaledMin = g.recommendedMinSize;
+        if (manualGlobalMinSize > 0.0) {
+            minMode = 1;
+            scaledMin = std::min(manualGlobalMinSize, scaledMax);
+        } else if (minMode == 1 && scaledMin > 0.0) {
+            scaledMin = std::clamp(scaledMin * std::min(1.0, clampedScale), 1.0e-6, scaledMax * 0.5);
+        }
+
+        ProjectNode* node = (matchedOldIndex[gi] >= 0) ? autoNodes[matchedOldIndex[gi]] : nullptr;
+        MeshSmeshSubmeshWidget* page = node
+            ? dynamic_cast<MeshSmeshSubmeshWidget*>(node->getPage())
+            : nullptr;
+        if (!page) {
+            if (!createNodes)
+                continue;
+            page = new MeshSmeshSubmeshWidget(3);
+            bindSmeshPage(page);
+            node = new ProjectNode(nodeName, QUuid::createUuid().toString(), page);
+            node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+            node->setData(0, ProjectNode::RoleKind, QStringLiteral("SmeshVolumeSubmesh"));
+            node->setData(0, ProjectNode::RoleModule, QStringLiteral("Mesh"));
+            root->addChild(node);
+        }
+        page->applyAutoDomainPreset(nodeName, g.solidUiIds, scaledMax,
+                                    minMode, scaledMin,
+                                    g.recommendedFineness, g.recommendedSurfaceCurvature,
+                                    g.recommendedAlgorithmMode, g.recommendedOptimize,
+                                    static_cast<int>(g.domainClass));
         node->setText(0, page->settings().name);
     }
     root->setExpanded(true);
     global->invalidateAutomaticPreviewCache();
     if (!hadAutoNodes) {
         if (auto* out = ServiceRegistry::instance().getService<OutputService>()) {
-            out->outputLog(tr("已自动创建 %1 个特征分域节点%2（共 %3 个几何体），可在左侧树中查看或微调。")
+            out->outputLog(tr("已生成 %1 个分域节点%2（共 %3 个几何体）。")
                                .arg(classified.groups.size())
                                .arg(createdPartition ? tr("及「辅助分块」节点") : QString())
                                .arg(classified.solids.size()));
@@ -9920,22 +10028,26 @@ void MeshModuleController::ensureAutoMeshNodes(int targetFineness, bool refreshU
 void MeshModuleController::removeSmeshNode(const QString& uuid)
 {
     auto* pm=ServiceRegistry::instance().getService<ProjectManagerService>();auto* node=pm?pm->findNodeByUuid(uuid):nullptr;
-    if(!node||!node->data(0,ProjectNode::RoleKind).toString().startsWith("Smesh"))return;
+    if(!node)return;
+    const QString kind=node->data(0,ProjectNode::RoleKind).toString();
+    if(!kind.startsWith("Smesh"))return;
     auto* parent=dynamic_cast<ProjectNode*>(node->parent());if(!parent)return;
-    if(node->data(0,ProjectNode::RoleKind).toString()=="SmeshSweep") {
+    if(kind=="SmeshSweep") {
         // Each sweep node is an independent plan. Release its assignments
         // when removed so other sweep nodes can claim the same regions.
         MeshSmeshWorkflowState::replaceSweepTasksForPlan(node->getUuid(), {});
     }
-    if(node->data(0,ProjectNode::RoleKind).toString()=="SmeshPartition") {
+    if(kind=="SmeshPartition") {
         MeshSmeshWorkflowState::replacePartitionRulesForPlan(parent->getUuid(),{});
-        MeshSmeshWorkflowState::setAutoDecomposeConfigForPlan(parent->getUuid(),{});
-        if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(parent->getPage()))
+        MeshSmeshWorkflowState::setAutoDecomposeConfigForPlan(parent->getUuid(),{0,{}});
+        if(auto* global=dynamic_cast<MeshGlobalMeshingWidget*>(parent->getPage())) {
             global->refreshDecomposeSummary();
+            global->invalidateAutomaticPreviewCache();
+        }
         for(auto* sibling:parent->getChildren())if(auto* sweep=dynamic_cast<MeshSmeshSweepWidget*>(sibling->getPage()))
             sweep->invalidatePartitionTasks();
     }
-    const bool removedSweep=node->data(0,ProjectNode::RoleKind).toString()==QStringLiteral("SmeshSweep");
+    const bool removedSweep=kind==QStringLiteral("SmeshSweep");
     if(pm)pm->setCurrentItem(parent);parent->removeChild(node);
     std::function<void(ProjectNode*)> destroy=[&](ProjectNode* item){const auto children=item->getChildren();for(auto* child:children){item->removeChild(child);destroy(child);}if(auto* page=item->getPage()){page->beforeUnload();item->setPage(nullptr);delete page;}delete item;};destroy(node);
     if (removedSweep) refreshVolumeScopeOwnership();

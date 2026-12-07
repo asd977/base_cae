@@ -27,6 +27,15 @@ MeshAutomaticPlanWidget::MeshAutomaticPlanWidget(QWidget* parent)
     m_status->setWordWrap(true);
     m_status->setTextFormat(Qt::PlainText);
     layout->addWidget(m_status);
+    m_simplifiedNotice = new QLabel(this);
+    m_simplifiedNotice->setObjectName(QStringLiteral("automaticPlanSimplifiedNotice"));
+    m_simplifiedNotice->setWordWrap(true);
+    m_simplifiedNotice->setTextFormat(Qt::PlainText);
+    m_simplifiedNotice->setStyleSheet(QStringLiteral(
+        "background: #fff7e6; color: #8c5200; border: 1px solid #ffd591; "
+        "border-radius: 4px; padding: 6px 8px;"));
+    m_simplifiedNotice->hide();
+    layout->addWidget(m_simplifiedNotice);
     m_summary = new QLabel(this);
     m_summary->setWordWrap(true);
     m_summary->setTextFormat(Qt::PlainText);
@@ -87,16 +96,12 @@ MeshAutomaticPlanWidget::MeshAutomaticPlanWidget(QWidget* parent)
     auto* footer = new QHBoxLayout;
     m_adjust = new QPushButton(tr("调整所选区域"), this);
     m_adjust->setCheckable(true);
-    m_autoGroup = new QPushButton(tr("按特征自动分域…"), this);
-    m_autoGroup->setObjectName(QStringLiteral("automaticPlanAutoGroup"));
-    m_autoGroup->setToolTip(tr("按几何特征与尺度自动创建独立的「体网格设置」节点，分域配置尺寸与曲率开关。"));
     m_copy = new QPushButton(tr("复制方案"), this);
     m_cancel = new QPushButton(tr("取消"), this);
     m_generate = new QPushButton(tr("生成网格"), this);
     m_generate->setObjectName(QStringLiteral("generateAutomaticPlanMesh"));
     m_generate->setMinimumHeight(30);
     footer->addWidget(m_adjust);
-    footer->addWidget(m_autoGroup);
     footer->addWidget(m_copy);
     footer->addStretch();
     footer->addWidget(m_cancel);
@@ -108,7 +113,6 @@ MeshAutomaticPlanWidget::MeshAutomaticPlanWidget(QWidget* parent)
     connect(m_showFaces, &QCheckBox::toggled, this, &MeshAutomaticPlanWidget::facesVisibilityChanged);
     connect(m_table, &QTableWidget::currentCellChanged, this, [this] { updateSelection(); });
     connect(m_adjust, &QPushButton::toggled, this, [this] { updateActions(); });
-    connect(m_autoGroup, &QPushButton::clicked, this, &MeshAutomaticPlanWidget::autoGroupDomainsRequested);
     connect(assign, &QPushButton::clicked, this, [this] { if (selectedVolume() > 0) emit assignRequested(selectedVolume()); });
     connect(partition, &QPushButton::clicked, this, [this] { if (selectedVolume() > 0) emit partitionRequested(selectedVolume()); });
     connect(forceTet, &QPushButton::clicked, this, [this] { if (selectedVolume() > 0) emit forceTetRequested(selectedVolume()); });
@@ -119,12 +123,12 @@ MeshAutomaticPlanWidget::MeshAutomaticPlanWidget(QWidget* parent)
         emit cancelRequested();
     });
     connect(m_copy, &QPushButton::clicked, this, [this] { QApplication::clipboard()->setText(m_report); });
-    setMessage(tr("点击预览方案，查看各区域的网格方法。"));
+    setMessage(QString());
 }
 
 void MeshAutomaticPlanWidget::setBusy(bool planning)
 {
-    setMessage(planning ? tr("正在识别区域并预览分块，可在此取消。") : tr("正在生成网格，可在此取消。"));
+    setMessage(planning ? tr("正在生成分块方案…") : tr("正在生成网格…"));
     setTitle(planning ? tr("网格方案") : tr("网格生成"));
     m_busy = true;
     m_progress->show();
@@ -140,7 +144,9 @@ void MeshAutomaticPlanWidget::setMessage(const QString& message, bool error)
     m_executable = false;
     m_report = message;
     m_status->setText(message);
+    m_status->setVisible(!message.isEmpty());
     m_status->setStyleSheet(error ? QStringLiteral("color: #a4262c;") : QString());
+    m_simplifiedNotice->hide();
     m_summary->hide();
     m_progress->hide();
     m_filters->hide();
@@ -152,15 +158,18 @@ void MeshAutomaticPlanWidget::setMessage(const QString& message, bool error)
 }
 
 void MeshAutomaticPlanWidget::setPlan(const QString& summary, const QJsonArray& rows, bool executable,
-                                    bool hasEdges, bool hasFaces, bool showEdges, bool showFaces)
+                                    bool hasEdges, bool hasFaces, bool showEdges, bool showFaces,
+                                    bool simplifiedTopologyPreview)
 {
     m_hasPlan = true;
     m_busy = false;
     m_executable = executable && !rows.isEmpty();
     setTitle(tr("网格方案"));
     m_status->setStyleSheet({});
-    m_status->setText(rows.isEmpty() ? tr("未找到可规划区域，请检查几何范围。") :
-        m_executable ? tr("方案已就绪，可直接生成网格。当前仅为预览。") : tr("请先处理下表中的待调整区域，再重新预览。"));
+    const QString simplifiedText = tr("快速预览未含共享面切分，正式生成时部分区域可能回退四面体。");
+    m_simplifiedNotice->setVisible(simplifiedTopologyPreview);
+    if (simplifiedTopologyPreview)
+        m_simplifiedNotice->setText(simplifiedText);
     m_summary->setText(summary);
     m_summary->show();
     m_progress->hide();
@@ -168,7 +177,7 @@ void MeshAutomaticPlanWidget::setPlan(const QString& summary, const QJsonArray& 
     m_filters->show();
     m_table->setRowCount(rows.size());
     int blockedCount = 0;
-    QStringList report{m_status->text(), summary};
+    QStringList report;
     {
         const QSignalBlocker guard(m_table);
         for (int i = 0; i < rows.size(); ++i)
@@ -188,6 +197,19 @@ void MeshAutomaticPlanWidget::setPlan(const QString& summary, const QJsonArray& 
                 row.value("method").toString(), row.value("reason").toString());
         }
     }
+    if (m_executable && !rows.isEmpty()) {
+        m_status->clear();
+        m_status->hide();
+    } else {
+        m_status->setText(rows.isEmpty() ? tr("未找到可规划区域")
+                                         : tr("有 %1 个待处理区域").arg(blockedCount));
+        m_status->show();
+    }
+    report.prepend(summary);
+    if (simplifiedTopologyPreview)
+        report.prepend(simplifiedText);
+    if (!m_status->text().isEmpty())
+        report.prepend(m_status->text());
     m_report = report.join(QLatin1Char('\n'));
     {
         const QSignalBlocker guard(m_onlyBlocked);
@@ -229,7 +251,7 @@ void MeshAutomaticPlanWidget::applyFilter()
     }
     const bool empty = first < 0;
     m_table->setVisible(!empty);
-    m_empty->setText(m_onlyBlocked->isChecked() ? tr("没有待处理区域，取消筛选可查看完整方案。") : tr("没有可规划的区域。"));
+    m_empty->setText(m_onlyBlocked->isChecked() ? tr("无待处理区域") : tr("无可规划区域"));
     m_empty->setVisible(empty);
     m_table->setCurrentCell(firstBlocked >= 0 ? firstBlocked : first, first >= 0 ? 0 : -1);
     updateSelection();
@@ -254,10 +276,6 @@ void MeshAutomaticPlanWidget::updateActions()
     const bool selected = !m_busy && selectedVolume() > 0;
     m_adjust->setVisible(selected);
     m_regionActions->setVisible(selected && m_adjust->isChecked());
-    if (m_autoGroup) {
-        m_autoGroup->setVisible(m_hasPlan);
-        m_autoGroup->setEnabled(!m_busy);
-    }
     m_generate->setVisible(m_hasPlan);
     m_generate->setEnabled(!m_busy && m_executable);
     m_copy->setEnabled(!m_busy && !m_report.isEmpty());

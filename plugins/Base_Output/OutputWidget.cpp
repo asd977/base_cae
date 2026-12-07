@@ -5,13 +5,13 @@
 #include <QComboBox>
 #include <QEvent>
 #include <QHBoxLayout>
-#include <QLineEdit>
 #include <QMenu>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTime>
 
 #include "ui_OutputWidget.h"
 
@@ -22,7 +22,7 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
     ui->textEdit->setUndoRedoEnabled(false);
     ui->textEdit->document()->setMaximumBlockCount(kMaxStoredEntries);
 
-    // Compact filter/search toolbar at the top of the log panel
+    // Compact filter toolbar at the top of the log panel
     auto* bar = new QWidget(this);
     auto* barLayout = new QHBoxLayout(bar);
     barLayout->setContentsMargins(4, 3, 4, 3);
@@ -34,10 +34,6 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
     m_levelFilter->addItem(QStringLiteral("仅错误"), 2);
     m_levelFilter->setFixedWidth(98);
 
-    m_searchEdit = new QLineEdit(bar);
-    m_searchEdit->setPlaceholderText(QStringLiteral("搜索日志关键字..."));
-    m_searchEdit->setClearButtonEnabled(true);
-
     auto* clearBtn = new QPushButton(QStringLiteral("清空"), bar);
     clearBtn->setObjectName(QStringLiteral("floatingClearBtn"));
     clearBtn->setCursor(Qt::PointingHandCursor);
@@ -45,14 +41,13 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
     clearBtn->setFixedSize(48, 22);
 
     barLayout->addWidget(m_levelFilter, 0);
-    barLayout->addWidget(m_searchEdit, 1);
+    barLayout->addStretch(1);
     barLayout->addWidget(clearBtn, 0);
     ui->verticalLayout->insertWidget(0, bar);
 
     connect(clearBtn, &QPushButton::clicked, this, &OutputWidget::onClearClicked);
     connect(m_levelFilter, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &OutputWidget::rebuildFilteredView);
-    connect(m_searchEdit, &QLineEdit::textChanged, this, &OutputWidget::rebuildFilteredView);
 
     // Add right-click context menu to clear log
     ui->textEdit->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -88,15 +83,7 @@ OutputWidget::LogLevel OutputWidget::classifyLevel(const QString& str)
 bool OutputWidget::matchesFilter(const LogEntry& entry) const
 {
     const int minLevel = m_levelFilter ? m_levelFilter->currentData().toInt() : 0;
-    if (static_cast<int>(entry.level) < minLevel)
-        return false;
-    if (m_searchEdit)
-    {
-        const QString kw = m_searchEdit->text().trimmed();
-        if (!kw.isEmpty() && !entry.text.contains(kw, Qt::CaseInsensitive))
-            return false;
-    }
-    return true;
+    return static_cast<int>(entry.level) >= minLevel;
 }
 
 void OutputWidget::appendFormattedLine(const LogEntry& entry)
@@ -121,7 +108,19 @@ void OutputWidget::appendFormattedLine(const LogEntry& entry)
 
 void OutputWidget::outputMessage(const QString& str)
 {
-    LogEntry entry{str, classifyLevel(str)};
+    auto hasTimestampPrefix = [](const QString& s) {
+        if (s.size() >= 10 && s[0] == QLatin1Char('[') && s[3] == QLatin1Char(':') &&
+            s[6] == QLatin1Char(':') && s[9] == QLatin1Char(']'))
+            return true;
+        if (s.size() >= 21 && s[0] == QLatin1Char('[') && s[5] == QLatin1Char('-') &&
+            s[8] == QLatin1Char('-') && s[11] == QLatin1Char(' '))
+            return true;
+        return false;
+    };
+    const QString stamped = hasTimestampPrefix(str)
+        ? str
+        : (QTime::currentTime().toString(QStringLiteral("[HH:mm:ss] ")) + str);
+    LogEntry entry{stamped, classifyLevel(str)};
     if (m_entries.size() >= kMaxStoredEntries)
         m_entries.remove(0, m_entries.size() - kMaxStoredEntries + 1);
     m_entries.push_back(entry);

@@ -8,6 +8,8 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QLineEdit>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTextEdit>
 #include <QMessageBox>
@@ -48,9 +50,12 @@ int main(int argc,char** argv)
   warning.setDetailedText("required-file.dat");warning.show();
   app.processEvents();
   auto* text=frame.log->findChild<QTextEdit*>();if(!text)return 1;
+  if(!frame.log->findChildren<QLineEdit*>().isEmpty())return 8;
   const QString visible=text->toPlainText();
+  if(!visible.contains(QRegularExpression(QStringLiteral(R"(^\[\d{2}:\d{2}:\d{2}\] )"))))return 9;
   if(!visible.contains("\n  <native> &  1.0"))return 5;
   if(!visible.contains("ITER=2")||!visible.contains("D:/IIIDIR.DAT")||!visible.contains("native error")||visible.contains("required-file.dat")||visible.contains("internal-debug-not-for-users")||visible.contains("unrelated-Qt-warning")||visible.contains("unrelated-critical-error"))return 2;
+  {QEventLoop flushLoop;QTimer::singleShot(320,&flushLoop,&QEventLoop::quit);flushLoop.exec();}
   QFile file(QDir(root.path()).filePath(QStringLiteral("日志/运行日志_%1.log").arg(QDate::currentDate().toString("yyyyMMdd"))));
   if(!file.open(QIODevice::ReadOnly))return 3;
   const auto stored=QString::fromUtf8(file.readAll());

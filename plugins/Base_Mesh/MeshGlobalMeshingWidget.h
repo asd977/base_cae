@@ -21,8 +21,8 @@ class QComboBox;
 class QDoubleSpinBox;
 class QListWidget;
 class QLabel;
+class QProgressBar;
 class QPushButton;
-class QSlider;
 class QTemporaryDir;
 class QTimer;
 class QToolButton;
@@ -76,7 +76,7 @@ class MeshGlobalWorker : public QObject
     void finishedOK(const QString& vtk, const QString& nas, vtkSmartPointer<vtkUnstructuredGrid> grid);
     void finishedFail(const QString& err);
     void planReady(const QString& text, const QJsonArray& rows, const QJsonArray& blockEdges,
-                   const QJsonArray& blockFaces, bool executable);
+                   const QJsonArray& blockFaces, bool executable, bool simplifiedTopologyPreview);
 
   public slots:
     void run();
@@ -115,6 +115,7 @@ class MeshGlobalMeshingWidget : public BasePage
     void previewAutomaticPlan(QWidget* origin = nullptr, MeshControlSelectionPresentation* presentation = nullptr);
     void restoreAutomaticPreview(QWidget* origin = nullptr, MeshControlSelectionPresentation* presentation = nullptr);
     void invalidateAutomaticPreviewCache();
+    void syncAutoDomainNodes(bool refreshUntouched, bool createNodes = false);
 
   signals:
     void meshGenerated(const QString& vtkPath, const QString& nasPath);
@@ -123,7 +124,6 @@ class MeshGlobalMeshingWidget : public BasePage
     void assignRegionalMethodRequested(int volumeUiId);
     void configurePartitionForVolumeRequested(int volumeUiId);
     void markVolumeForceTetRequested(int volumeUiId);
-    void autoCreateDomainSubmeshesRequested();
 
   private slots:
     void onGenerate();
@@ -146,18 +146,20 @@ class MeshGlobalMeshingWidget : public BasePage
     void refreshElemCombo(int dim);
     void updateAlgorithmControls();
     void updateSizeModeIndicators();
-    void scheduleAutoPreview();
     void runMeshing(QWidget* previewOrigin = nullptr, MeshControlSelectionPresentation* presentation = nullptr,
                     QWidget* feedbackOrigin = nullptr);
     MeshAutomaticPlanWidget* ensurePlanPanel(QWidget* origin);
     void showPlanMessage(QWidget* origin, const QString& message, bool error = true);
     void showAutomaticPlan(const QString& text, const QJsonArray& rows, const QJsonArray& blockEdges,
                            const QJsonArray& blockFaces, bool executable,
-                           bool showEdges = true, bool showFaces = true);
+                           bool showEdges = true, bool showFaces = true,
+                           bool simplifiedTopologyPreview = false);
     void setCuttingFacesVisible(bool visible);
     void clearAutomaticPreview(bool restoreSelection = true, bool invalidateCache = false,
                                bool disconnectViewWatch = true);
+    void setGlobalTaskStatus(const QString& text, bool busy = false, bool error = false);
     QString autoPreviewFingerprint() const;
+    double currentGlobalSizeScale() const;
     Params collectParams() const;
     void updateFinenessControls();
     void updateAutomaticSize();
@@ -172,6 +174,7 @@ class MeshGlobalMeshingWidget : public BasePage
   private:
     Ui::MeshGlobalMeshingWidget* ui = nullptr;
     QThread* m_thread = nullptr;
+    QPushButton* m_createSchemeButton = nullptr;
     QPushButton* m_cancelButton = nullptr;
     std::shared_ptr<std::atomic_bool> m_cancelled;
     std::shared_ptr<QTemporaryDir> m_completedOutput;
@@ -180,15 +183,16 @@ class MeshGlobalMeshingWidget : public BasePage
     QCheckBox* m_automaticMin = nullptr;
     QCheckBox* m_automaticMax = nullptr;
     QComboBox* m_fineness = nullptr;
-    QSlider* m_finenessSlider = nullptr;
     QLabel* m_maxAutoState = nullptr;
     QLabel* m_minAutoState = nullptr;
     QPushButton* m_resetAutoSize = nullptr;
     QWidget* m_scopeDetailWidget = nullptr;
+    QProgressBar* m_taskProgressBar = nullptr;
+    QLabel* m_taskStatusLabel = nullptr;
     QToolButton* m_advancedToggle = nullptr;
     QWidget* m_advancedContainer = nullptr;
-    QTimer* m_autoPreviewDebounce = nullptr;
     bool m_updatingSizes = false;
+    bool m_loadingJson = false;
     bool m_threadIsPreview = false;
     bool m_pendingGenerate = false;
     QString m_pendingIncrementalUuid;
@@ -202,9 +206,6 @@ class MeshGlobalMeshingWidget : public BasePage
     QPushButton* m_pickGeometry = nullptr;
     QCheckBox* m_autoPartition = nullptr;
     QCheckBox* m_allowTetFallback = nullptr;
-    QPushButton* m_previewPlan = nullptr;
-    QPushButton* m_decomposeOptions = nullptr;
-    QPushButton* m_autoGroupDomains = nullptr;
     int m_decomposeStrategies = SmeshMeshOptions::All;
     QVector<int> m_decomposeExcluded;
     QPointer<QWidget> m_previewOrigin;
@@ -230,6 +231,7 @@ class MeshGlobalMeshingWidget : public BasePage
         QJsonArray blockEdges;
         QJsonArray blockFaces;
         bool executable = false;
+        bool simplifiedTopologyPreview = false;
         bool showEdges = true;
         bool showFaces = true;
     };
@@ -239,5 +241,10 @@ class MeshGlobalMeshingWidget : public BasePage
     bool m_hasSurfaceMeshingFallback = false;
     bool m_refreshingGeometry = false;
     bool m_pickingGeometry = false;
+    const void* m_cachedScaleSnap = nullptr;
+    QVector<int> m_cachedScaleSolids;
+    bool m_cachedScaleValid = false;
+    double m_cachedScaleExtent = 0.0;
+    double m_cachedScaleFeature = 0.0;
     MeshControlSelectionPresentation m_selectionPresentation;
 };

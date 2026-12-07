@@ -15,6 +15,43 @@ inline double maximumFromSpan(double span, int fineness)
     return span / divisions[std::clamp(fineness, 0, 5)];
 }
 
+constexpr int kDensityTierCount = 9;
+constexpr int kDefaultDensityTier = 4; // 标准 (L/15)
+constexpr int kCustomDensityTier = 9;  // 自定义
+
+inline double densityTierDivision(int tier)
+{
+    // 0=极粗, 1=特粗, 2=较粗, 3=粗, 4=标准, 5=较细, 6=细, 7=特细, 8=极细, 9=自定义
+    constexpr double divisions[]{6.0, 7.5, 9.0, 12.0, 15.0, 19.0, 24.0, 30.0, 38.0, 15.0};
+    return divisions[std::clamp(tier, 0, kCustomDensityTier)];
+}
+
+inline double maximumFromDensityTier(double span, int tier)
+{
+    return span / densityTierDivision(tier);
+}
+
+inline int nativeFinenessFromDensityTier(int tier)
+{
+    constexpr int mapped[]{0, 0, 1, 1, 2, 2, 3, 3, 4, 5};
+    return mapped[std::clamp(tier, 0, kCustomDensityTier)];
+}
+
+inline int densityTierFromNativeFineness(int nativeFineness)
+{
+    constexpr int mapped[]{0, 2, 4, 6, 8, 9};
+    return mapped[std::clamp(nativeFineness, 0, 5)];
+}
+
+inline double tierScaleRelativeToNative(int tier)
+{
+    const int clamped = std::clamp(tier, 0, kCustomDensityTier);
+    if (clamped == kCustomDensityTier)
+        return 1.0;
+    const int nf = nativeFinenessFromDensityTier(clamped);
+    return maximumFromDensityTier(1.0, clamped) / maximumFromSpan(1.0, nf);
+}
+
 // Geometry scale and robust short-edge size are expressed in the same OCC
 // coordinate unit. This is a reproducible initial guess, not a cell-count target.
 inline Sizes infer(double extent, double feature, Density level)

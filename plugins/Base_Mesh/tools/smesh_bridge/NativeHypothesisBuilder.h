@@ -7,7 +7,7 @@
 std::atomic<bool> g_netgenCancelRequested{false};
 // Do not take ComputeLock from the UI thread: the worker owns it for the
 // entire native Compute. Guard only the lifetime of active engine/mesh/algo handles.
-std::mutex g_activeNetgenMutex;
+std::recursive_mutex g_activeNetgenMutex;
 SMESH_Gen* g_activeGen = nullptr;
 SMESH_Mesh* g_activeMesh = nullptr;
 TopoDS_Shape g_activeShape;
@@ -38,7 +38,16 @@ protected:
 // can dereference cleared internal mesher pointers inside NETGENPlugin.
 void cancelActiveNetgenAlgorithms()
 {
-    std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+    thread_local bool inCancel = false;
+    if (inCancel)
+        return;
+    struct CancelGuard {
+        bool& flag;
+        explicit CancelGuard(bool& f) : flag(f) { flag = true; }
+        ~CancelGuard() { flag = false; }
+    } reentrancyGuard(inCancel);
+
+    std::lock_guard<std::recursive_mutex> guard(g_activeNetgenMutex);
     if (!g_computeInProgress)
         return;
     if (g_activeGen && g_activeMesh && !g_activeShape.IsNull())
@@ -53,7 +62,7 @@ public:
     NativeNetgenCancellationScope(SMESH_Gen* gen, SMESH_Mesh* mesh, const TopoDS_Shape& shape,
                                   const std::vector<std::unique_ptr<SMESH_Hypothesis>>& hypotheses)
     {
-        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+        std::lock_guard<std::recursive_mutex> guard(g_activeNetgenMutex);
         g_activeGen = gen;
         g_activeMesh = mesh;
         g_activeShape = shape;
@@ -64,7 +73,7 @@ public:
     }
     void updateShape(const TopoDS_Shape& shape)
     {
-        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+        std::lock_guard<std::recursive_mutex> guard(g_activeNetgenMutex);
         g_activeShape = shape;
         if (g_computeInProgress && g_netgenCancelRequested.load(std::memory_order_acquire)) {
             if (g_activeGen && g_activeMesh && !g_activeShape.IsNull())
@@ -75,7 +84,7 @@ public:
     }
     ~NativeNetgenCancellationScope()
     {
-        std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+        std::lock_guard<std::recursive_mutex> guard(g_activeNetgenMutex);
         g_computeInProgress = false;
         g_activeGen = nullptr;
         g_activeMesh = nullptr;
@@ -95,11 +104,11 @@ bool runCancellableCompute(SMESH_Gen* gen, SMESH_Mesh& mesh, const TopoDS_Shape&
     cancelScope.updateShape(shape);
     struct ActiveComputeGuard {
         ActiveComputeGuard() {
-            std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+            std::lock_guard<std::recursive_mutex> guard(g_activeNetgenMutex);
             g_computeInProgress = true;
         }
         ~ActiveComputeGuard() {
-            std::lock_guard<std::mutex> guard(g_activeNetgenMutex);
+            std::lock_guard<std::recursive_mutex> guard(g_activeNetgenMutex);
             g_computeInProgress = false;
         }
     } activeGuard;

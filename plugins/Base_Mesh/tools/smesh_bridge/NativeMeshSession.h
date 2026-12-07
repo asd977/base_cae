@@ -129,9 +129,13 @@ public:
     void ProcessEvent(int, int eventType, SMESH_subMesh* sub,
         SMESH_subMeshEventListenerData*, const SMESH_Hypothesis*) override
     {
-        if (g_netgenCancelRequested.load(std::memory_order_acquire))
-            cancelActiveNetgenAlgorithms();
-        if (!active_ || reported_ || eventType != SMESH_subMesh::COMPUTE_EVENT ||
+        if (!active_ || eventType != SMESH_subMesh::COMPUTE_EVENT)
+            return;
+        if (g_netgenCancelRequested.load(std::memory_order_acquire)) {
+            try { cancelActiveNetgenAlgorithms(); } catch (...) {}
+            return;
+        }
+        if (reported_ || !sub ||
             sub->GetComputeState() != SMESH_subMesh::COMPUTE_OK || !sub->IsMeshComputed()) return;
         reported_ = true;
         try { if (complete_) complete_(); } catch (...) { /* presentation must not fail Compute */ }
@@ -254,7 +258,8 @@ struct NativeTetSession
     TopoDS_Shape inputShape;
     TopoDS_Shape mainShape;
     TopTools_IndexedMapOfShape solids;
-    // Mesh must be destroyed before hypotheses (same lifetime as runNetgen v11).
+    // Mesh must be destroyed before hypotheses and progress listeners.
+    std::vector<std::unique_ptr<NativeDomainProgress>> nativeProgress;
     std::vector<std::unique_ptr<SMESH_Hypothesis>> hypotheses;
     std::unique_ptr<SMESH_Mesh> mesh;
     std::map<int, std::string> solidConfiguration;

@@ -18,7 +18,8 @@ public:
     explicit MeshAutomaticPlanWidget(QWidget* parent = nullptr);
     void setBusy(bool planning);
     void setPlan(const QString& summary, const QJsonArray& rows, bool executable,
-                 bool hasEdges, bool hasFaces, bool showEdges = true, bool showFaces = true);
+                 bool hasEdges, bool hasFaces, bool showEdges = true, bool showFaces = true,
+                 bool simplifiedTopologyPreview = false);
     void setMessage(const QString& message, bool error = false);
     bool hasPlan() const { return m_hasPlan; }
 
@@ -27,7 +28,6 @@ signals:
     void assignRequested(int volumeId);
     void partitionRequested(int volumeId);
     void forceTetRequested(int volumeId);
-    void autoGroupDomainsRequested();
     void generateRequested();
     void cancelRequested();
     void edgesVisibilityChanged(bool visible);
@@ -40,6 +40,7 @@ private:
     void updateActions();
 
     QLabel* m_status = nullptr;
+    QLabel* m_simplifiedNotice = nullptr;
     QLabel* m_summary = nullptr;
     QLabel* m_empty = nullptr;
     QWidget* m_filters = nullptr;
@@ -51,7 +52,6 @@ private:
     QPlainTextEdit* m_details = nullptr;
     QProgressBar* m_progress = nullptr;
     QPushButton* m_adjust = nullptr;
-    QPushButton* m_autoGroup = nullptr;
     QPushButton* m_generate = nullptr;
     QPushButton* m_cancel = nullptr;
     QPushButton* m_copy = nullptr;

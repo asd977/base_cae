@@ -45,12 +45,6 @@
 #include <vtkImageData.h>
 #include <QMessageBox>
 #include <QFileDialog>
-#include <vtkPlaneCollection.h>
-#include <vtkPlane.h>
-#include <vtkCellPicker.h>
-#include <vtkCallbackCommand.h>
-#include <QComboBox>
-#include <QCheckBox>
 #include <vtkActor.h>
 #include <vtkAxesActor.h>
 #include <vtkCamera.h>
@@ -338,7 +332,6 @@ void VisualizationWidget::initVtk()
     m_omw->SetOrientationMarker(m_axes);
     m_omw->SetInteractor(m_vtkWidget->renderWindow()->GetInteractor());
     m_omw->SetEnabled(1);
-    installDynamicOrbitPivot();
     m_omw->InteractiveOff();
     m_omw->SetViewport(0.0, 0.0, 0.15, 0.15);
 
@@ -600,11 +593,6 @@ void VisualizationWidget::initViewToolbar()
               [this]() { setCameraToAxis(0.0, 0.0, -1.0); });
 
     actionToolbar->addSeparator();
-    QAction* pivotAction = actionToolbar->addAction(tr("动态焦点"));
-    pivotAction->setCheckable(true);
-    pivotAction->setChecked(m_dynamicPivotEnabled);
-    pivotAction->setToolTip(tr("开启后以鼠标点中的模型位置作为旋转中心，避免放大后一转就飞"));
-    connect(pivotAction, &QAction::toggled, this, [this](bool on) { m_dynamicPivotEnabled = on; });
 
     QAction* snapAction = actionToolbar->addAction(tr("高清截图"));
     snapAction->setToolTip(tr("导出2倍高清白底报告图 (PNG)"));
@@ -625,15 +613,6 @@ void VisualizationWidget::initViewToolbar()
     m_opacityButton->setFixedSize(30, 30);
     m_opacityButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     root->addWidget(m_opacityButton, 0, Qt::AlignVCenter);
-
-    m_clipButton = new QToolButton(m_toolbar);
-    m_clipButton->setObjectName("clipPlaneButton");
-    m_clipButton->setAutoRaise(true);
-    m_clipButton->setText(tr("剖切"));
-    m_clipButton->setToolTip(tr("实时三维剖切面（可在建模/网格/材料阶段切开查看内部洞室与锚杆）"));
-    m_clipButton->setFixedHeight(28);
-    m_clipButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
-    root->addWidget(m_clipButton, 0, Qt::AlignVCenter);
     root->addStretch(1);
 
     m_opacityMenu = new QMenu(m_toolbar);
@@ -696,73 +675,6 @@ void VisualizationWidget::initViewToolbar()
                 m_opacityMenu->popup(p);
             });
 
-    // Live 3D Clipping Plane popover
-    m_liveClipPlane = vtkSmartPointer<vtkPlane>::New();
-    m_liveClipPlanes = vtkSmartPointer<vtkPlaneCollection>::New();
-    m_liveClipPlanes->AddItem(m_liveClipPlane);
-
-    m_clipMenu = new QMenu(m_toolbar);
-    m_clipMenu->setWindowFlags(m_clipMenu->windowFlags() | Qt::FramelessWindowHint);
-    auto* clipPopup = new QWidget(m_clipMenu);
-    auto* clipLayout = new QVBoxLayout(clipPopup);
-    clipLayout->setContentsMargins(10, 8, 10, 8);
-    clipLayout->setSpacing(6);
-    clipPopup->setMinimumWidth(210);
-
-    auto* clipTopRow = new QHBoxLayout();
-    m_clipEnableCheck = new QCheckBox(tr("启用实时剖切"), clipPopup);
-    m_clipInvertCheck = new QCheckBox(tr("反向"), clipPopup);
-    clipTopRow->addWidget(m_clipEnableCheck);
-    clipTopRow->addStretch();
-    clipTopRow->addWidget(m_clipInvertCheck);
-    clipLayout->addLayout(clipTopRow);
-
-    auto* clipAxisRow = new QHBoxLayout();
-    clipAxisRow->addWidget(new QLabel(tr("剖切轴"), clipPopup));
-    m_clipAxisCombo = new QComboBox(clipPopup);
-    m_clipAxisCombo->addItem(QStringLiteral("X 轴"), 0);
-    m_clipAxisCombo->addItem(QStringLiteral("Y 轴"), 1);
-    m_clipAxisCombo->addItem(QStringLiteral("Z 轴（高程）"), 2);
-    m_clipAxisCombo->setCurrentIndex(1);
-    clipAxisRow->addWidget(m_clipAxisCombo, 1);
-    clipLayout->addLayout(clipAxisRow);
-
-    m_clipValueLabel = new QLabel(tr("位置：50%"), clipPopup);
-    clipLayout->addWidget(m_clipValueLabel);
-
-    m_clipPosSlider = new QSlider(Qt::Horizontal, clipPopup);
-    m_clipPosSlider->setRange(0, 1000);
-    m_clipPosSlider->setValue(500);
-    clipLayout->addWidget(m_clipPosSlider);
-
-    auto* clipAct = new QWidgetAction(m_clipMenu);
-    clipAct->setDefaultWidget(clipPopup);
-    m_clipMenu->addAction(clipAct);
-
-    connect(m_clipEnableCheck, &QCheckBox::toggled, this, [this](bool on) {
-        m_liveClipEnabled = on;
-        if (m_clipButton)
-            m_clipButton->setText(on ? tr("剖切(开)") : tr("剖切"));
-        applyLiveClipPlane(true);
-    });
-    connect(m_clipInvertCheck, &QCheckBox::toggled, this, [this](bool) {
-        if (m_liveClipEnabled) applyLiveClipPlane(true);
-    });
-    connect(m_clipAxisCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
-        if (m_liveClipEnabled) applyLiveClipPlane(true);
-    });
-    connect(m_clipPosSlider, &QSlider::valueChanged, this, [this](int v) {
-        if (m_clipValueLabel)
-            m_clipValueLabel->setText(tr("位置：%1%").arg(v / 10.0, 0, 'f', 1));
-        if (m_liveClipEnabled)
-            applyLiveClipPlane(true);
-    });
-    connect(m_clipButton, &QToolButton::clicked, this, [this]() {
-        if (!m_clipMenu || !m_clipButton) return;
-        const QPoint p = m_clipButton->mapToGlobal(QPoint(0, m_clipButton->height() + 4));
-        m_clipMenu->popup(p);
-    });
-
     m_toolbar->setFixedHeight(36);
     m_toolbar->show();
 }
@@ -821,8 +733,6 @@ bool VisualizationWidget::addProp(const QString& id, vtkSmartPointer<vtkProp> pr
     {
         it.opacity = qBound(0.0, actor->GetProperty()->GetOpacity(), 1.0);
         actor->GetProperty()->SetOpacity(it.opacity * m_globalOpacity);
-        if (m_liveClipEnabled)
-            applyLiveClipToProp(prop.GetPointer(), id);
     }
 
     m_renderer->AddViewProp(prop.GetPointer());
@@ -1669,128 +1579,4 @@ void VisualizationWidget::exportHighResScreenshot()
 
     if (!saved)
         QMessageBox::warning(this, tr("导出高清截图"), tr("保存图片失败：%1").arg(filePath));
-}
-
-void VisualizationWidget::applyLiveClipToProp(vtkProp* prop, const QString& id)
-{
-    if (!prop) return;
-    // Skip cut-plane preview & scalar/axes helpers
-    if (id.contains(QStringLiteral("partition.cutter"), Qt::CaseInsensitive) ||
-        id.contains(QStringLiteral("axes"), Qt::CaseInsensitive))
-        return;
-    if (vtkMapper* mapper = actorMapper(prop))
-    {
-        if (m_liveClipEnabled && m_liveClipPlanes)
-            mapper->SetClippingPlanes(m_liveClipPlanes);
-        else
-            mapper->RemoveAllClippingPlanes();
-    }
-}
-
-void VisualizationWidget::applyLiveClipPlane(bool renderNow)
-{
-    if (!m_renderer || !m_liveClipPlane || !m_liveClipPlanes)
-        return;
-
-    if (m_liveClipEnabled)
-    {
-        double bounds[6]{0.0, 1.0, 0.0, 1.0, 0.0, 1.0};
-        m_renderer->ComputeVisiblePropBounds(bounds);
-        const int axis = m_clipAxisCombo ? m_clipAxisCombo->currentData().toInt() : 1;
-        const double frac = m_clipPosSlider ? (m_clipPosSlider->value() / 1000.0) : 0.5;
-        const bool invert = m_clipInvertCheck && m_clipInvertCheck->isChecked();
-
-        double origin[3] = {
-            0.5 * (bounds[0] + bounds[1]),
-            0.5 * (bounds[2] + bounds[3]),
-            0.5 * (bounds[4] + bounds[5])
-        };
-        const double lo = bounds[axis * 2];
-        const double hi = bounds[axis * 2 + 1];
-        if (hi > lo)
-            origin[axis] = lo + (hi - lo) * frac;
-
-        double normal[3] = {0.0, 0.0, 0.0};
-        normal[axis] = invert ? -1.0 : 1.0;
-
-        m_liveClipPlane->SetOrigin(origin);
-        m_liveClipPlane->SetNormal(normal);
-        if (m_clipValueLabel && hi > lo)
-            m_clipValueLabel->setText(tr("坐标：%1 (%2%)").arg(origin[axis], 0, 'f', 2).arg(frac * 100.0, 0, 'f', 1));
-    }
-
-    for (auto it = m_registry.begin(); it != m_registry.end(); ++it)
-        applyLiveClipToProp(it.value().prop.GetPointer(), it.key());
-
-    if (renderNow)
-        render();
-}
-
-void VisualizationWidget::installDynamicOrbitPivot()
-{
-    if (m_orbitPivotObserver || !m_renderWindow)
-        return;
-    auto* iren = m_renderWindow->GetInteractor();
-    if (!iren)
-        return;
-
-    m_orbitPivotPicker = vtkSmartPointer<vtkCellPicker>::New();
-    m_orbitPivotPicker->SetTolerance(0.005);
-
-    m_orbitPivotObserver = vtkSmartPointer<vtkCallbackCommand>::New();
-    m_orbitPivotObserver->SetClientData(this);
-    m_orbitPivotObserver->SetCallback(
-        [](vtkObject* caller, unsigned long eid, void* clientData, void*)
-        {
-            auto* self = static_cast<VisualizationWidget*>(clientData);
-            auto* interactor = static_cast<vtkRenderWindowInteractor*>(caller);
-            if (!self || !interactor || !self->m_dynamicPivotEnabled)
-                return;
-            // Ignore when Shift/Ctrl modifiers are held (reserved for box/multi-select)
-            if (interactor->GetShiftKey() || interactor->GetControlKey())
-                return;
-            if (eid == vtkCommand::LeftButtonPressEvent || eid == vtkCommand::MiddleButtonPressEvent)
-            {
-                int pos[2]{};
-                interactor->GetEventPosition(pos);
-                self->updateDynamicOrbitPivot(pos[0], pos[1]);
-            }
-        });
-    // Low priority (-1.0) so picking callbacks run first without interference
-    iren->AddObserver(vtkCommand::LeftButtonPressEvent, m_orbitPivotObserver, -1.0f);
-    iren->AddObserver(vtkCommand::MiddleButtonPressEvent, m_orbitPivotObserver, -1.0f);
-}
-
-void VisualizationWidget::updateDynamicOrbitPivot(int x, int y)
-{
-    if (!m_renderer || !m_orbitPivotPicker)
-        return;
-    vtkCamera* cam = m_renderer->GetActiveCamera();
-    if (!cam)
-        return;
-    if (m_orbitPivotPicker->Pick(x, y, 0.0, m_renderer) == 0)
-        return;
-
-    double pickPos[3]{};
-    m_orbitPivotPicker->GetPickPosition(pickPos);
-    if (!std::isfinite(pickPos[0]) || !std::isfinite(pickPos[1]) || !std::isfinite(pickPos[2]))
-        return;
-
-    // Shift focal point to picked 3D point while preserving view direction and distance so the frame never jumps
-    double oldPos[3]{}, oldFp[3]{};
-    cam->GetPosition(oldPos);
-    cam->GetFocalPoint(oldFp);
-    double dir[3] = {oldPos[0] - oldFp[0], oldPos[1] - oldFp[1], oldPos[2] - oldFp[2]};
-    const double oldDist = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-    if (!(oldDist > 1.0e-12))
-        return;
-    const double pickVec[3] = {oldPos[0] - pickPos[0], oldPos[1] - pickPos[1], oldPos[2] - pickPos[2]};
-    const double projDist = (pickVec[0] * dir[0] + pickVec[1] * dir[1] + pickVec[2] * dir[2]) / oldDist;
-    const double newDist = std::max(oldDist * 0.05, projDist > 1.0e-9 ? projDist : oldDist);
-    const double scale = newDist / oldDist;
-    cam->SetFocalPoint(pickPos[0], pickPos[1], pickPos[2]);
-    cam->SetPosition(pickPos[0] + dir[0] * scale,
-                     pickPos[1] + dir[1] * scale,
-                     pickPos[2] + dir[2] * scale);
-    m_renderer->ResetCameraClippingRange();
 }

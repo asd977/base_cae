@@ -121,6 +121,7 @@ struct ConformalGeometryInfo
     int outputRegionCount = 0;
     int sharedInterfaceCount = 0;
     bool processed = false;
+    bool simplifiedTopologyPreview = false;
     // For free CAD shells (terrain), several geometric faces belong to one
     // calculation surface domain. Indexed by OCC face index minus one.
     QVector<int> faceDomains;
@@ -344,17 +345,11 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     }
 
     if (!request.conformalizeRegions)
-    {
-        if (request.progress) request.progress(QStringLiteral("未启用统一共享拓扑，使用源几何已有拓扑。"));
         return true;
-    }
 
     // 单一区域没有材料界面，不需要做布尔碎片化。
     if (info.sourceRegionCount <= 1)
-    {
-        if (request.progress) request.progress(QStringLiteral("只有一个几何区域，无需执行跨区域 Partition。"));
         return true;
-    }
 
     (void)temporaryBrep;
     const double fuzzyTol = std::max(request.tolerance, Precision::Confusion());
@@ -395,18 +390,13 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             info.outputRegionCount = cache.outputRegionCount;
             info.sharedInterfaceCount = cache.sharedInterfaceCount;
             info.processed = true;
-            if (request.progress)
-                request.progress(QStringLiteral("[网格耗时][OCC Partition] 命中缓存：%1 个区域，共享界面 %2 个（0 ms）。")
-                    .arg(info.outputRegionCount).arg(info.sharedInterfaceCount));
             return true;
         }
     }
 
     if (request.previewAutomaticPlan && info.sourceRegionCount > 24)
     {
-        if (request.progress)
-            request.progress(QStringLiteral("大装配预览快速模式（%1 个实体）：跳过跨实体布尔切分以秒级预览方案；正式生成将执行完整共享拓扑。")
-                                 .arg(info.sourceRegionCount));
+        info.simplifiedTopologyPreview = true;
         return true;
     }
 
@@ -424,7 +414,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     builder.SetNonDestructive(Standard_True);
     builder.SetFuzzyValue(fuzzyTol);
     if (request.progress)
-        request.progress(QStringLiteral("执行 OCC Partition：对 %1 个几何区域建立共享拓扑（并行模式）。").arg(sourceRegions.Extent()));
+        request.progress(QStringLiteral("正在整理 %1 个区域的共享界面…").arg(sourceRegions.Extent()));
     Handle(QtCancelProgressIndicator) occCancel = new QtCancelProgressIndicator(request.cancelled);
     builder.Perform(occCancel->Start());
     if (request.cancelled && request.cancelled->load(std::memory_order_acquire))
@@ -592,17 +582,9 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     }
 
     if (request.progress) {
-        QString healthNote;
-        if (tinyEdgeCount > 0 || sliverFaceCount > 0)
-            healthNote = QStringLiteral("（检测到微小边 %1 / 狭长面 %2）").arg(tinyEdgeCount).arg(sliverFaceCount);
-        request.progress(QStringLiteral("OCC Partition 完成：%1 个区域，共享界面 %2 个%3（总计 %4 ms：BOP=%5 ms，校验=%6 ms，映射=%7 ms）。")
+        request.progress(QStringLiteral("共享界面整理完成：共 %1 个区域，%2 个共享界面。")
             .arg(info.outputRegionCount)
-            .arg(info.sharedInterfaceCount)
-            .arg(healthNote)
-            .arg(tPartition.elapsed())
-            .arg(bopMs)
-            .arg(checkMs)
-            .arg(mapMs));
+            .arg(info.sharedInterfaceCount));
     }
     return true;
 }
@@ -1609,7 +1591,7 @@ bool SmeshMeshGenerator::generateStagedByDomains(const SmeshMeshingRequest& orig
 
     if (originalRequest.progress) {
         originalRequest.progress(
-            QStringLiteral("非共形模式按域分批调度：共 %1 个计算域（总计 %2 个实体），逐域划分后自动合并。")
+            QStringLiteral("共 %1 组区域，将分批划分并自动合并（总计 %2 个体）。")
                 .arg(batches.size()).arg(activeSolidIds.size()));
     }
 
@@ -1628,7 +1610,7 @@ bool SmeshMeshGenerator::generateStagedByDomains(const SmeshMeshingRequest& orig
         const auto& batch = batches[bi];
         if (originalRequest.progress) {
             originalRequest.progress(
-                QStringLiteral("[分域调度 %1/%2] 开始划分「%3」（%4 个几何体）…")
+                QStringLiteral("正在划分第 %1/%2 组区域「%3」（含 %4 个体）…")
                     .arg(bi + 1).arg(batches.size()).arg(batch.name).arg(batch.solidIds.size()));
         }
 
@@ -1752,11 +1734,9 @@ bool SmeshMeshGenerator::generateStagedByDomains(const SmeshMeshingRequest& orig
 
         if (originalRequest.progress) {
             originalRequest.progress(
-                QStringLiteral("[分域调度 %1/%2] 完成「%3」：单元 %4（六面体 %5，棱柱 %6，四面体 %7），耗时 %8 ms。")
+                QStringLiteral("第 %1/%2 组区域「%3」完成：新增 %4 个体单元。")
                     .arg(bi + 1).arg(batches.size()).arg(batch.name)
-                    .arg(batchRes.volumeElementCount)
-                    .arg(batchRes.hexahedra).arg(batchRes.prisms).arg(batchRes.tetrahedra)
-                    .arg(batchTimer.elapsed()));
+                    .arg(batchRes.volumeElementCount));
         }
     }
 
@@ -1875,8 +1855,8 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
             break;
         if (originalRequest.progress) {
             originalRequest.progress(
-                QStringLiteral("局部结构化/扫掠区域第 %1 次失败，仅对 %2 个受影响区域逐级回退并保留其余六面体区域。原因：%3")
-                    .arg(round + 1).arg(newlyDowngraded).arg(*error));
+                QStringLiteral("有 %1 个区域第 %2 次尝试未完成结构化/扫掠，已将其回退为四面体并保留其余区域。")
+                    .arg(newlyDowngraded).arg(round + 1));
         }
     }
 
@@ -1889,9 +1869,8 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
     }
     const QString sweepError = *error;
     SmeshAutoPlan plan = output->automaticPlan.regions.isEmpty() ? baselinePlan : output->automaticPlan;
-    if (originalRequest.progress)
-        originalRequest.progress(QStringLiteral("自动扫掠未通过，将保留手动任务并对自动区域重算四面体。原因：%1")
-                                     .arg(sweepError));
+    if (originalRequest.progress && !sweepError.isEmpty())
+        originalRequest.progress(QStringLiteral("部分区域扫掠未通过，正在切回四面体重新划分…"));
     if (!generateOnce(originalRequest, output, error, nullptr, {}, {}, nullptr, false)) {
         output->automaticPlan = std::move(plan);
         *error = QStringLiteral("自动扫掠失败：%1\n四面体回退失败：%2").arg(sweepError, *error);
@@ -2214,14 +2193,10 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         const bool alreadyConformal = info.processed && request.conformalizeRegions && !autoDecomposedModified;
         const QString brepPath = work.filePath(
             alreadyConformal ? QStringLiteral("input_conformal.brep") : QStringLiteral("input.brep"));
-        QElapsedTimer tBrepWrite;
-        tBrepWrite.start();
         if (!BRepTools::Write(info.meshShape, QFile::encodeName(brepPath).constData(),
                               Standard_False, Standard_False, TopTools_FormatVersion_CURRENT)) {
             setError(errMsg, QStringLiteral("网格几何准备失败。")); return false;
         }
-        if (request.progress)
-            request.progress(QStringLiteral("[网格耗时][导出网格BREP] %1 ms").arg(tBrepWrite.elapsed()));
         const QString rawPath = work.filePath(QStringLiteral("native.vtk"));
         CaeSMESHWorkflowRequest workflowNative{};
         workflowNative.preferHex=request.workflow.preferHex?1:0;
@@ -2504,9 +2479,10 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             tPlan.start();
             automaticPlan = SmeshAutoPlanner::plan(planner, request, sweeps, &plannedEdgeSegments);
             automaticPlan.elapsedMs = preparation.elapsed();
-            if (request.progress)
-                request.progress(QStringLiteral("[网格耗时][自动分域规划] %1 ms（规划区域 %2 个）")
-                    .arg(tPlan.elapsed()).arg(automaticPlan.regions.size()));
+            automaticPlan.simplifiedTopologyPreview = info.simplifiedTopologyPreview;
+            if (!request.previewAutomaticPlan && request.progress)
+                request.progress(QStringLiteral("已完成 %1 个区域的网格方案识别。")
+                    .arg(automaticPlan.regions.size()));
             if (request.previewAutomaticPlan) {
                 TopTools_IndexedMapOfShape planSolids;
                 TopExp::MapShapes(info.meshShape, TopAbs_SOLID, planSolids);
@@ -2688,8 +2664,7 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             }),scopes.end());
         }
         if(overriddenSolidSettings>0&&request.progress)
-            request.progress(QStringLiteral("体网格设置中有 %1 个区域使用扫掠；这些区域保留扫掠层数与起始面尺寸，同时继承各自体网格设置的细化程度、最小尺寸与曲率开关。")
-                .arg(overriddenSolidSettings));
+            request.progress(QStringLiteral("%1 个扫掠区域已继承所在域的细化程度与曲率设置。").arg(overriddenSolidSettings));
         if(!request.workflow.computeSubmeshUuid.isEmpty()) {
             if(!sweeps.empty()||request.dimension!=3||request.elementOrder!=1||request.elemType!=3||scopeDimensions.value(request.workflow.computeSubmeshUuid)!=3) {
                 setError(errMsg,QStringLiteral("单体划分仅支持一阶四面体；包含扫掠网格时请生成全部网格。"));return false;
@@ -2749,20 +2724,59 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         char error[8192]{}; CaeSMESHNetgenResult nativeResult{};
         const auto progress = [](void* context, const char* message) {
             const auto* req = static_cast<const SmeshMeshingRequest*>(context);
-            if (req->progress) req->progress(QString::fromUtf8(message));
+            if (!req || !req->progress)
+                return;
+            QString msg = QString::fromUtf8(message).trimmed();
+            if (msg.isEmpty())
+                return;
+            // Filter internal technical trace diagnostics; keep concise region progress & cell counts.
+            if (msg.startsWith(QStringLiteral("[SMESH进度]"))) {
+                msg.remove(QStringLiteral("[SMESH进度]"));
+                req->progress(msg.trimmed());
+                return;
+            }
+            if (msg.startsWith(QStringLiteral("[SMESH] 正在划分几何体 "))) {
+                msg.replace(QStringLiteral("[SMESH] 正在划分几何体 "), QStringLiteral("正在划分区域 "));
+                msg += QStringLiteral("…");
+                req->progress(msg);
+                return;
+            }
+            if (msg.startsWith(QStringLiteral("[SMESH] 已完成几何体 "))) {
+                static const QRegularExpression reDone(QStringLiteral(
+                    R"(^\[SMESH\] 已完成几何体\s+(\d+/\d+)；本体新增\s+(\d+)；累计体单元\s+(\d+))"));
+                const auto m = reDone.match(msg);
+                if (m.hasMatch()) {
+                    req->progress(QStringLiteral("区域 %1 完成：新增 %2 个体单元（累计 %3 个）。")
+                                      .arg(m.captured(1), m.captured(2), m.captured(3)));
+                } else {
+                    msg.remove(QStringLiteral("[SMESH] "));
+                    req->progress(msg);
+                }
+                return;
+            }
+            if (msg.startsWith(QStringLiteral("[SMESH网格量提醒]"))) {
+                msg.remove(QStringLiteral("[SMESH网格量提醒]"));
+                req->progress(QStringLiteral("提示：") + msg.trimmed());
+                return;
+            }
+            if (msg.startsWith(QStringLiteral("[SMESH 自动放宽]"))) {
+                msg.remove(QStringLiteral("[SMESH 自动放宽]"));
+                req->progress(msg.trimmed());
+                return;
+            }
+            if (msg.startsWith(QStringLiteral("[SMESH")))
+                return;
+            msg.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
+            req->progress(msg);
         };
         int nativeStatus = 0;
-        QElapsedTimer tNative;
-        tNative.start();
         {
             NativeCancellationBinding cancellation(library, request.cancelled);
             if (cancelled()) return false;
             nativeStatus = generate(&workflowNative, &nativeResult, error, sizeof(error), progress,
                                     const_cast<SmeshMeshingRequest*>(&request));
         }
-        if (request.progress)
-            request.progress(QStringLiteral("[网格耗时][SMESH桥接计算] %1 ms（status=%2）")
-                .arg(tNative.elapsed()).arg(nativeStatus));
+        Q_UNUSED(nativeStatus);
         if (cancelled()) return false;
         if (nativeStatus != 0) {
             if (allowRetry) *retryWithTet = true;
@@ -2904,7 +2918,7 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         }
         if (materials.size() > kMaxSolverMatype-kDefaultCalculationMatype+1) {
             if (request.progress) {
-                request.progress(QStringLiteral("独立区域数量（%1）超过求解器材料编号上限 %2，已自动复用材料编号，原始实体编号仍保留在 src_part 中。")
+                request.progress(QStringLiteral("独立区域数量（%1）超过材料编号上限 %2，已自动复用部分材料编号。")
                     .arg(materials.size()).arg(kMaxSolverMatype - kDefaultCalculationMatype + 1));
             }
         }

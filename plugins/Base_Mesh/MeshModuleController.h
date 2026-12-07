@@ -117,7 +117,9 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     Q_INVOKABLE void addSmeshSubmesh(int dimension, const QString& parentUuid);
     Q_INVOKABLE void addSmeshSweep();
     Q_INVOKABLE void addSmeshPartition();
-    void ensureAutoMeshNodes(int targetFineness = -1, bool refreshUntouchedAutoNodes = false);
+    void ensureAutoMeshNodes(int targetFineness = -1, bool refreshUntouchedAutoNodes = false,
+                             double globalSizeScale = 1.0, double manualGlobalMinSize = 0.0,
+                             bool createNodes = false);
     Q_INVOKABLE void addSmeshTet();
     Q_INVOKABLE void addMeshVolumeControl();
     Q_INVOKABLE void addMeshFaceControl();
@@ -139,8 +141,8 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     void bindSmeshPage(BasePage* page);
     QStringList availableSubmeshEntities(const QString& uuid, int dimension) const;
     QSet<int> sweptCadVolumeIds() const;
-    void refreshVolumeScopeOwnership();
-    void removeSmeshNode(const QString& uuid);
+    Q_INVOKABLE void refreshVolumeScopeOwnership();
+    Q_INVOKABLE void removeSmeshNode(const QString& uuid);
     void removeBarPlacementNode(const QString& uuid);
 
     void onImportGrid();

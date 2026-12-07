@@ -79,7 +79,6 @@ private:
     void showSelectedRegion();
     void restoreCad();
     void stopPick();
-    void scheduleAutoPreview();
     void showInlineNotice(const QString& message);
     QVariantList planes() const;
 
@@ -89,7 +88,6 @@ private:
     QDoubleSpinBox* m_coordinate = nullptr;
     QSlider* m_slider = nullptr;
     QTimer* m_previewThrottleTimer = nullptr;
-    QTimer* m_autoPreviewDebounce = nullptr;
     QLabel* m_rangeLabel = nullptr;
     QPushButton* m_updateAxis = nullptr;
     QListWidget* m_rules = nullptr;

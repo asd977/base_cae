@@ -5,7 +5,6 @@
 #include <QWidget>
 
 class QComboBox;
-class QLineEdit;
 class QShowEvent;
 
 namespace Ui
@@ -51,7 +50,6 @@ class OutputWidget : public QWidget
 
     Ui::OutputWidget* ui;
     QComboBox* m_levelFilter = nullptr;
-    QLineEdit* m_searchEdit = nullptr;
     QVector<LogEntry> m_entries;
     static constexpr int kMaxStoredEntries = 5000;
 };

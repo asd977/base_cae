@@ -81,6 +81,7 @@ struct SmeshAutoPlan
     qint64 totalEstimatedCells = 0;
     int highDensityRiskCount = 0;
     bool executable = true;
+    bool simplifiedTopologyPreview = false;
     QString retryReason;
 };
 
