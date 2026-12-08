@@ -271,6 +271,20 @@ struct NativeTetSession
     std::map<int,std::vector<TopoDS_Shape>> edgeImages;
     std::map<int, std::string> edgeConfiguration;
     std::set<int> completed;
+    std::vector<std::filesystem::path> activeMszFiles;
+
+    ~NativeTetSession()
+    {
+        mesh.reset();
+        hypotheses.clear();
+        std::error_code ec;
+        for (const auto& p : activeMszFiles)
+        {
+            if (!p.empty())
+                std::filesystem::remove(p, ec);
+        }
+        activeMszFiles.clear();
+    }
 };
 
 static std::unique_ptr<NativeTetSession> g_nativeTetSession;

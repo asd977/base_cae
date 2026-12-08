@@ -222,6 +222,87 @@ double computeAutoMinSizeFloor(double maxSize, int fineness, double growthRate,
     return std::clamp(hMin, maxSize * 0.005, maxSize * 0.25);
 }
 
+struct SolidVolumeDelaunayProfile
+{
+    int faceCount = 0;
+    double characteristicThickness = 0.0; // 2 * Volume / SurfaceArea
+    double extent = 0.0;
+    bool isThinOrComplex = false;
+};
+
+SolidVolumeDelaunayProfile analyzeSolidVolumeDelaunayProfile(const TopoDS_Shape& solid)
+{
+    SolidVolumeDelaunayProfile prof;
+    if (solid.IsNull())
+        return prof;
+    try
+    {
+        TopTools_IndexedMapOfShape fMap;
+        TopExp::MapShapes(solid, TopAbs_FACE, fMap);
+        prof.faceCount = fMap.Extent();
+
+        GProp_GProps vProps, sProps;
+        BRepGProp::VolumeProperties(solid, vProps);
+        BRepGProp::SurfaceProperties(solid, sProps);
+        const double vol = std::abs(vProps.Mass());
+        const double area = std::abs(sProps.Mass());
+        if (std::isfinite(vol) && vol > 0.0 && std::isfinite(area) && area > 1.0e-12)
+            prof.characteristicThickness = (2.0 * vol) / area;
+        prof.extent = solidBoundingExtents(solid).maxDim;
+
+        const double slenderness = (prof.characteristicThickness > 0.0 && prof.extent > 0.0)
+            ? (prof.extent / prof.characteristicThickness) : 0.0;
+        const bool veryThinPerforated = (prof.faceCount >= 24 && slenderness >= 12.0);
+        const bool ultraComplexPerforated = (prof.faceCount >= 250);
+        prof.isThinOrComplex = veryThinPerforated || ultraComplexPerforated;
+    }
+    catch (...)
+    {
+    }
+    return prof;
+}
+
+bool configureDelaunayFriendly3DVolume(NETGENPlugin_Hypothesis* volHyp,
+                                      const SolidVolumeDelaunayProfile& prof,
+                                      double solidMax,
+                                      double solidMin,
+                                      int baseFineness)
+{
+    if (!volHyp || !prof.isThinOrComplex || std::getenv("CAE_SMESH_DISABLE_DELAUNAY_TUNING") != nullptr)
+        return false;
+
+    bool changed = false;
+    const double curGrowth = volHyp->GetGrowthRate();
+    if (curGrowth > 0.38 || baseFineness <= NETGENPlugin_Hypothesis::Coarse)
+    {
+        const double nbSegEdge = volHyp->GetNbSegPerEdge();
+        const double nbSegRad = volHyp->GetNbSegPerRadius();
+        const int surfSteps = volHyp->GetNbSurfOptSteps();
+        const int volSteps = volHyp->GetNbVolOptSteps();
+        volHyp->SetFineness(NETGENPlugin_Hypothesis::UserDefined);
+        volHyp->SetGrowthRate(0.35);
+        volHyp->SetNbSegPerEdge(nbSegEdge);
+        volHyp->SetNbSegPerRadius(nbSegRad);
+        volHyp->SetNbSurfOptSteps(surfSteps);
+        volHyp->SetNbVolOptSteps(volSteps);
+        changed = true;
+    }
+
+    if (std::isfinite(solidMax) && solidMax > 0.0 &&
+        prof.characteristicThickness > 0.0 && solidMax > 3.5 * prof.characteristicThickness)
+    {
+        const double safeFloor = std::max(std::max(0.0, solidMin) * 2.0, solidMax * 0.30);
+        const double matchedMax = std::clamp(prof.characteristicThickness * 3.0, safeFloor, solidMax);
+        if (matchedMax < solidMax * 0.98)
+        {
+            volHyp->SetMaxSize(matchedMax);
+            volHyp->SetMinSize(std::min(volHyp->GetMinSize(), matchedMax));
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 bool triMinSineForQuadSplit(const gp_Vec& a, const gp_Vec& b, const gp_Vec& c, const gp_Vec& refN, double& minSine)
 {
     const gp_Vec e01 = b - a;

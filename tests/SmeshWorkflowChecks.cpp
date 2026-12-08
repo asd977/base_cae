@@ -3565,6 +3565,73 @@ static void checkPhase1And2Upgrades(const QTemporaryDir& work)
                   << res.grid->GetNumberOfCells() << ", facets=" << facets->GetNumberOfTuples()
                   << ", minJac=" << res.minScaledJacobian << std::endl;
     }
+
+    // Test E: Pure-Tet Thin Perforated Plate 3D Delaunay size-matching & multi-scale .msz grading
+    {
+        TopoDS_Shape plate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 120.0, 120.0, 10.0).Shape();
+        for (int ix = 0; ix < 5; ++ix) {
+            for (int iy = 0; iy < 5; ++iy) {
+                const gp_Pnt center(16.0 + ix * 22.0, 16.0 + iy * 22.0, -2.0);
+                TopoDS_Shape cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(center, gp_Dir(0, 0, 1)), 4.0, 14.0).Shape();
+                plate = BRepAlgoAPI_Cut(plate, cyl).Shape();
+            }
+        }
+        TopoDS_Shape fineBlock = BRepPrimAPI_MakeBox(gp_Pnt(120.0, 45.0, 0.0), 30.0, 30.0, 10.0).Shape();
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, plate);
+        b.Add(comp, fineBlock);
+
+        const QString brepPath = work.filePath(QStringLiteral("puretet_thin_perforated.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+              "Write brep failed for Test E");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = false;
+        req.allowTetFallback = true;
+        req.lenMax = 25.0;
+        req.lenMin = 0.0;
+        req.fineness = 0.0;
+        req.nativeFineness = 0;
+        req.optimize = true;
+        req.surfaceCurvature = true;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("workflow");
+
+        auto fineSub = volumeScope(comp, 2, QStringLiteral("fine-block"));
+        fineSub.maxSize = 4.0;
+        fineSub.minSize = 0.0;
+        req.workflow.submeshes = {fineSub};
+
+        bool sawDelaunayTuning = false;
+        req.progress = [&](const QString& msg) {
+            if (msg.contains(QStringLiteral("Delaunay适配")) || msg.contains(QStringLiteral("VolGrowth")))
+                sawDelaunayTuning = true;
+        };
+
+        QElapsedTimer timer;
+        timer.start();
+        const auto res = generate(req);
+        const qint64 elapsedMs = timer.elapsed();
+        sharedNodes(res.grid);
+        check(res.regionCount == 2 && res.conformalized,
+              "Test E expected 2 conformal regions");
+        check(res.tetrahedra > 0 && res.minScaledJacobian > 0.0,
+              "Test E expected valid Pure-Tet elements with positive Jacobian");
+        check(elapsedMs < 15000,
+              "Test E Pure-Tet thin perforated plate exceeded 15s budget");
+        std::cout << "PASS [PureTet-ThinPerforatedDelaunay]: " << elapsedMs
+                  << " ms, tets=" << res.tetrahedra << ", minJac=" << res.minScaledJacobian
+                  << ", delaunayTuned=" << sawDelaunayTuning << std::endl;
+    }
 }
 
 static void checkImmediateNativeCancellation(const QTemporaryDir& work)

@@ -610,6 +610,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
     try
     {
         ComputeLock lock;
+        TempSizeFieldGuard tetMszCleaner;
         const auto bridgeStarted = std::chrono::steady_clock::now();
         std::mutex notifyMtx;
         const auto notify = [&](const std::string& message) {
@@ -1742,6 +1743,39 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             const int index=solids.FindIndex(target.second.shape);
             if(index>0)priorityMaximum[index]=target.second.target;
         }
+        std::vector<SolidVolumeDelaunayProfile> solidProfiles(static_cast<std::size_t>(solids.Extent() + 1));
+        std::map<int, double> solidCharSizes;
+        TopTools_IndexedMapOfShape allMainFaces;
+        TopExp::MapShapes(mainShape, TopAbs_FACE, allMainFaces);
+        for (int i = 1; i <= solids.Extent(); ++i) {
+            if (!mainSolids.empty() && !mainSolids.count(i)) continue;
+            solidProfiles[static_cast<std::size_t>(i)] = analyzeSolidVolumeDelaunayProfile(solids(i));
+            const int sId = mesh->GetMeshDS()->ShapeToIndex(solids(i));
+            const auto vtIt = volumeTargets.find(sId);
+            solidCharSizes[i] = (vtIt != volumeTargets.end()) ? vtIt->second.target : request->maxSize;
+        }
+        auto computeTetFaceNbSizes = [&](int targetSolid) {
+            std::map<int, double> nbSizes;
+            for (int fi = 1; fi <= faceOwners.Extent(); ++fi) {
+                const auto& ow = faceOwners.FindFromIndex(fi);
+                if (ow.Extent() != 2) continue;
+                int sA = 0, sB = 0;
+                for (TopTools_ListIteratorOfListOfShape it(ow); it.More(); it.Next()) {
+                    const int sIdx = solids.FindIndex(it.Value());
+                    if (sA == 0) sA = sIdx;
+                    else sB = sIdx;
+                }
+                const int other = (sA == targetSolid) ? sB : ((sB == targetSolid) ? sA : 0);
+                if (other <= 0) continue;
+                const auto csIt = solidCharSizes.find(other);
+                if (csIt != solidCharSizes.end() && csIt->second > 0.0) {
+                    const int allFid = allMainFaces.FindIndex(faceOwners.FindKey(fi));
+                    if (allFid > 0) nbSizes[allFid] = csIt->second;
+                }
+            }
+            return nbSizes;
+        };
+        std::map<int, std::string> perSolidMszPaths;
         struct DomainDefault {
             int index;
             TopoDS_Shape solid;
@@ -2249,7 +2283,28 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 solidMax, solidMin, solidFineness, solidCurvature, solidOptimize,
                 effectiveGrowth, effectiveEdgeDensity, effectiveRadiusDensity
             };
-            const bool inheritedFromParent = parentVolumeDefaults &&
+            const SolidVolumeDelaunayProfile& volProfile = solidProfiles[static_cast<std::size_t>(i)];
+            const bool needsDelaunayTuning = splitSurfaceAndVolume && volProfile.isThinOrComplex;
+            std::string solidMszPath;
+            if (splitSurfaceAndVolume && !partial && !surfaceOnly) {
+                const auto mIt = perSolidMszPaths.find(i);
+                if (mIt != perSolidMszPaths.end()) {
+                    solidMszPath = mIt->second;
+                } else {
+                    const auto nbSizes = computeTetFaceNbSizes(i);
+                    if (!nbSizes.empty()) {
+                        std::size_t mszLines = 0;
+                        double mszMinH = 0.0, mszMaxH = 0.0;
+                        solidMszPath = writeNetgenSizeFieldFile(
+                            i, solid, solidMax, solidMin, solidFineness, nbSizes, allMainFaces,
+                            mesh->GetMeshDS(), tetMszCleaner, mszLines, mszMinH, mszMaxH);
+                        if (!solidMszPath.empty())
+                            perSolidMszPaths[i] = solidMszPath;
+                    }
+                }
+            }
+            const bool needsSolid3dSubmesh = needsDelaunayTuning || !solidMszPath.empty();
+            const bool inheritedFromParent = parentVolumeDefaults && !needsSolid3dSubmesh &&
                 MeshNativeDomainPolicy::inheritsParent(solidPolicy, parentPolicy, usesCustomFineness);
             solidRetryMeta[i] = {solidMax, solidFineness, solidOptimize, solidCurvature, settings};
             if (inheritedFromParent) {
@@ -2266,7 +2321,9 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                       << request->nbSegPerRadius << ':' << request->boundaryLayerEnabled << ':'
                       << (settings ? settings->growthRate : -1.0) << ':'
                       << (settings ? settings->nbSegPerEdge : -1.0) << ':'
-                      << (settings ? settings->nbSegPerRadius : -1.0);
+                      << (settings ? settings->nbSegPerRadius : -1.0)
+                      << ":dt:" << (needsDelaunayTuning ? 1 : 0)
+                      << ":msz:" << (!solidMszPath.empty() ? 1 : 0);
             configuration << ":surface:" << surfaceSolids.count(i);
             const auto previous = session->solidConfiguration.find(i);
             if (previous != session->solidConfiguration.end()) {
@@ -2289,6 +2346,16 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             applyNetgenFineness(netgenHyp, solidFineness, settings);
             netgenHyp->SetOptimize(solidOptimize);
             netgenHyp->SetSurfaceCurvature(solidCurvature);
+            if (discreteVolumeAlgorithm) {
+                if (configureDelaunayFriendly3DVolume(netgenHyp, volProfile, solidMax, solidMin, solidFineness)) {
+                    notify(std::string(u8"[SMESH Delaunay适配] 实体 ") + std::to_string(i) +
+                           " VolMax=" + std::to_string(netgenHyp->GetMaxSize()) +
+                           " VolGrowth=" + std::to_string(netgenHyp->GetGrowthRate()) +
+                           " (charThick=" + std::to_string(volProfile.characteristicThickness) + ")");
+                }
+                if (!solidMszPath.empty())
+                    netgenHyp->SetMeshSizeFile(solidMszPath);
+            }
             if (!splitSurfaceAndVolume) {
                 netgenHyp->SetChordalErrorEnabled(chordalErrorEnabled);
                 if (chordalErrorEnabled) netgenHyp->SetChordalError(chordalError);
@@ -3047,6 +3114,11 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                         if (nextVolMin < vHyp->GetMinSize())
                                             vHyp->SetMinSize(nextVolMin);
                                         if (!vHyp->GetOptimize()) vHyp->SetOptimize(true);
+                                        if (splitSurfaceAndVolume && sid > 0 && sid < int(solidProfiles.size())) {
+                                            (void)configureDelaunayFriendly3DVolume(
+                                                vHyp, solidProfiles[static_cast<std::size_t>(sid)],
+                                                nextVolMax, nextVolMin, curVolFineness);
+                                        }
                                         relaxedAny = true;
                                     } else {
                                         auto* algo3d = splitSurfaceAndVolume
@@ -3059,6 +3131,14 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                         hyp3d->SetOptimize(true);
                                         hyp3d->SetSurfaceCurvature(meta.curvature);
                                         hyp3d->SetQuadAllowed(false);
+                                        if (splitSurfaceAndVolume && sid > 0 && sid < int(solidProfiles.size())) {
+                                            (void)configureDelaunayFriendly3DVolume(
+                                                hyp3d, solidProfiles[static_cast<std::size_t>(sid)],
+                                                nextVolMax, nextVolMin, curVolFineness);
+                                            const auto mIt = perSolidMszPaths.find(sid);
+                                            if (mIt != perSolidMszPaths.end() && !mIt->second.empty())
+                                                hyp3d->SetMeshSizeFile(mIt->second);
+                                        }
                                         requireHypothesis(*mesh, solids(sid), *algo3d, "Targeted overlap retry 3D algo");
                                         requireHypothesis(*mesh, solids(sid), *hyp3d, "Targeted overlap retry 3D params");
                                         solidVolumeHyps[sid] = hyp3d;
@@ -3202,7 +3282,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                             pass2Relaxed = true;
                                         }
                                     }
-                                    if (int(active2d->GetFineness()) < NETGENPlugin_Hypothesis::Moderate) {
+                                    if (int(active2d->GetFineness()) < NETGENPlugin_Hypothesis::Moderate ||
+                                        (active2d->GetFineness() == NETGENPlugin_Hypothesis::UserDefined &&
+                                         metaIt != solidRetryMeta.end() &&
+                                         metaIt->second.fineness < NETGENPlugin_Hypothesis::Moderate)) {
                                         applyNetgenFineness(active2d, NETGENPlugin_Hypothesis::Moderate, sSettings);
                                         active2d->SetOptimize(true);
                                         active2d->SetNbSurfOptSteps(std::max(1, active2d->GetNbSurfOptSteps()));
@@ -3752,6 +3835,11 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                     profile << "SOLID_" << slowSolids[j].first << ' '
                             << slowSolids[j].second << '\n';
             }
+        }
+        if (session && !persistentKey.empty() && !tetMszCleaner.paths.empty()) {
+            for (const auto& mp : tetMszCleaner.paths)
+                session->activeMszFiles.push_back(mp);
+            tetMszCleaner.paths.clear();
         }
         return 0;
     }
@@ -6354,10 +6442,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
 
                 const auto nbSizes = computeSolidFaceNbSizes(i, fullSolidCharSizes);
                 const int fin = effectiveTetFineness(i);
+                const double tetMin = effectiveTetMinSize(i, solidSize);
                 std::size_t mszLines = 0;
                 double mszMinH = 0.0, mszMaxH = 0.0;
                 const std::string mszPath = writeNetgenSizeFieldFile(
-                    i, solid, solidSize, effectiveTetMinSize(i, solidSize), fin,
+                    i, solid, solidSize, tetMin, fin,
                     nbSizes, faces, mesh->GetMeshDS(),
                     mszCleaner, mszLines, mszMinH, mszMaxH);
                 if (!mszPath.empty())
@@ -7062,11 +7151,13 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     fullSolidCharSizes[dsw.original] = solidSize;
                     fullSweepCharSizes.erase(dsw.original);
                     const auto nbSizes = computeSolidFaceNbSizes(dsw.original, fullSolidCharSizes);
+                    const int dswFin = effectiveTetFineness(dsw.original);
+                    const double dswMin = effectiveTetMinSize(dsw.original, solidSize);
                     std::size_t mszLines = 0;
                     double mszMinH = 0.0, mszMaxH = 0.0;
                     const std::string mszPath = writeNetgenSizeFieldFile(
-                        dsw.original, dsw.solid, solidSize, effectiveTetMinSize(dsw.original, solidSize),
-                        effectiveTetFineness(dsw.original), nbSizes, faces, mesh->GetMeshDS(),
+                        dsw.original, dsw.solid, solidSize, dswMin,
+                        dswFin, nbSizes, faces, mesh->GetMeshDS(),
                         mszCleaner, mszLines, mszMinH, mszMaxH);
                     if (!mszPath.empty())
                     {

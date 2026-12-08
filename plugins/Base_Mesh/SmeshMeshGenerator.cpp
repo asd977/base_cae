@@ -53,6 +53,7 @@
 #include <vtkDataArray.h>
 #include <vtkDoubleArray.h>
 #include <vtkFieldData.h>
+#include <vtkGenericCell.h>
 #include <vtkIdList.h>
 #include <vtkIdTypeArray.h>
 #include <vtkIntArray.h>
@@ -2995,11 +2996,13 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         QHash<int, double> automaticVolumes;
         QSet<int> badQualitySolids;
         QString firstBadCellError;
+        auto auditCell = needSweepQualityAudit ? vtkSmartPointer<vtkGenericCell>::New() : nullptr;
         for (vtkIdType cell = 0; cell < grid->GetNumberOfCells(); ++cell) {
             int region = int(source->GetTuple1(cell));
             if (needSweepQualityAudit) {
                 if ((cell % 4096 == 0) && cancelled()) return false;
-                auto* element = grid->GetCell(cell);
+                grid->GetCell(cell, auditCell);
+                auto* element = auditCell.Get();
                 using Quality = vtkMeshQuality;
                 double jacobian = 0.0, volume = 0.0;
                 switch (element->GetCellType()) {
