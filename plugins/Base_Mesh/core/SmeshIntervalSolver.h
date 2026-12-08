@@ -26,10 +26,20 @@ struct IntervalSumConstraint
     std::vector<int> partVarIds;
 };
 
+enum class IntervalStatus
+{
+    Solved = 0,
+    Infeasible,
+    TimeLimit,
+    Error
+};
+
 struct IntervalResult
 {
     bool solved = false;
     bool usedHighs = false;
+    IntervalStatus status = IntervalStatus::Error;
+    bool optimal = false;
     std::vector<int> values;
 };
 
@@ -42,7 +52,24 @@ inline IntervalResult solve(
     const int n = int(vars.size());
     if (n <= 0) {
         out.solved = true;
+        out.optimal = true;
+        out.status = IntervalStatus::Solved;
         return out;
+    }
+
+    for (const auto& v : vars) {
+        const int lb = std::max(1, v.lowerBound);
+        if (v.lowerBound > v.upperBound || lb > v.upperBound) {
+            out.status = IntervalStatus::Infeasible;
+            return out;
+        }
+        if (v.fixed) {
+            const long long rounded = std::llround(v.target);
+            if (!std::isfinite(v.target) || rounded < lb || rounded > v.upperBound) {
+                out.status = IntervalStatus::Infeasible;
+                return out;
+            }
+        }
     }
 
 #ifdef CAE_HAS_HIGHS
@@ -114,8 +141,16 @@ inline IntervalResult solve(
 
     const HighsStatus st = highs.run();
     const HighsInfo& info = highs.getInfo();
+    const HighsModelStatus ms = highs.getModelStatus();
+    out.usedHighs = true;
     if ((st != HighsStatus::kOk && st != HighsStatus::kWarning) ||
         info.primal_solution_status != SolutionStatus::kSolutionStatusFeasible) {
+        if (ms == HighsModelStatus::kInfeasible || ms == HighsModelStatus::kUnboundedOrInfeasible)
+            out.status = IntervalStatus::Infeasible;
+        else if (ms == HighsModelStatus::kTimeLimit)
+            out.status = IntervalStatus::TimeLimit;
+        else
+            out.status = IntervalStatus::Error;
         return out;
     }
 
@@ -126,8 +161,12 @@ inline IntervalResult solve(
         const int lb = std::max(1, v.lowerBound);
         const int ub = std::max(lb, v.upperBound);
         const int val = std::clamp(int(std::llround(colVals[std::size_t(intCols[std::size_t(i)])])), lb, ub);
-        if (v.fixed && val != std::clamp(int(std::llround(v.target)), lb, ub))
-            return IntervalResult{};
+        if (v.fixed && val != std::clamp(int(std::llround(v.target)), lb, ub)) {
+            IntervalResult fail;
+            fail.usedHighs = true;
+            fail.status = (ms == HighsModelStatus::kTimeLimit) ? IntervalStatus::TimeLimit : IntervalStatus::Error;
+            return fail;
+        }
         out.values[std::size_t(i)] = val;
     }
     for (const auto& sc : sumConstraints) {
@@ -138,11 +177,16 @@ inline IntervalResult solve(
             if (pid >= 0 && pid < n)
                 sum += out.values[std::size_t(pid)];
         }
-        if (sum != out.values[std::size_t(sc.totalVarId)])
-            return IntervalResult{};
+        if (sum != out.values[std::size_t(sc.totalVarId)]) {
+            IntervalResult fail;
+            fail.usedHighs = true;
+            fail.status = (ms == HighsModelStatus::kTimeLimit) ? IntervalStatus::TimeLimit : IntervalStatus::Error;
+            return fail;
+        }
     }
     out.solved = true;
-    out.usedHighs = true;
+    out.status = IntervalStatus::Solved;
+    out.optimal = (ms == HighsModelStatus::kOptimal);
     return out;
 #else
     (void)sumConstraints;

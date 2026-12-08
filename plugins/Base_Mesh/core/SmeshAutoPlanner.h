@@ -150,11 +150,11 @@ namespace detail
 {
 struct UnionFind
 {
-    std::vector<int> parent;
+    mutable std::vector<int> parent;
     explicit UnionFind(int n = 0) : parent(std::size_t(n + 1)) {
         std::iota(parent.begin(), parent.end(), 0);
     }
-    int find(int x) {
+    int find(int x) const {
         while (parent[std::size_t(x)] != x) {
             parent[std::size_t(x)] = parent[std::size_t(parent[std::size_t(x)])];
             x = parent[std::size_t(x)];
@@ -200,7 +200,9 @@ struct SweepOption
     QVector<int> verticalEdges;
     QMap<int, int> verticalEdgeDivs;
     bool hasSplitVertical = false;
-    bool hasLockedLayers = false;
+    int hardFixedLayers = 0; // Non-zero only when total layers are hard-locked (user/MappedHex/ManualSweep)
+    int minChainLayers = 1;  // Minimum feasible layers from split vertical chain structure
+    QMap<int, int> hardEdgeDivs; // Only true hard-fixed per-edge divisions
 };
 
 struct VerticalChainInfo
@@ -498,12 +500,12 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
 
     QHash<int, Choice> choices;
     QSet<int> manualSweepSolids;
-    QHash<int, int> layersByEdge;
+    QHash<int, int> manualSweepEdgeDivs;
     QSet<int> manualTargetFaces;
     const auto addChoice = [&](const Choice& choice, const QVector<int>& verticalEdges) {
         choices.insert(choice.sweep.volumeShapeIndex, choice);
         for (int edge : verticalEdges)
-            layersByEdge.insert(edge, choice.sweep.layers);
+            manualSweepEdgeDivs.insert(edge, choice.sweep.layers);
     };
     for (const auto& sweep : sweeps) {
         if (sweep.quadrangleSource == 2) {
@@ -701,7 +703,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
         else
             hardEdgeDiv.insert(it.key(), it.value().first);
     }
-    for (auto it = layersByEdge.constBegin(); it != layersByEdge.constEnd(); ++it) {
+    for (auto it = manualSweepEdgeDivs.constBegin(); it != manualSweepEdgeDivs.constEnd(); ++it) {
         if (it.value() <= 0) continue;
         if (hardEdgeDiv.contains(it.key()) && hardEdgeDiv.value(it.key()) != it.value())
             invalidBiasEdges.insert(it.key());
@@ -1151,7 +1153,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                         badBias = true;
                         break;
                     }
-                    const int manualLay = layersByEdge.value(e, 0);
+                    const int manualLay = manualSweepEdgeDivs.value(e, 0);
                     if (count > 0 && manualLay > 0 && count != manualLay) {
                         badBias = true;
                         break;
@@ -1202,12 +1204,24 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             plannedEdgeSegments->insert(it.key(), {it.value(), 1.0});
     }
 
-    // Phase 3: Global MRV + Neighbor-Consensus Prism_3D Sweep Coordination.
-    QHash<int, int> mappedOrPlannedEdgeDivs;
-    for (auto it = solvedEdgeDivs.constBegin(); it != solvedEdgeDivs.constEnd(); ++it)
-        mappedOrPlannedEdgeDivs.insert(it.key(), it.value());
-    for (auto it = layersByEdge.constBegin(); it != layersByEdge.constEnd(); ++it)
-        mappedOrPlannedEdgeDivs[it.key()] = it.value();
+    // Phase 3: Global Sweep Coordination (HiGHS MIP #1) + Global Interval Assignment (HiGHS MIP #2).
+    // Only true hard constraints (user edgeSegments, MappedHex solvedEdgeDivs, ManualSweep vertical edges)
+    // are kept immutable; heuristic splits and recommended layers stay soft for MIP #2 coordination.
+    auto hardPrescribedEdgeDiv = [&](int edge, bool& hasConflict) -> int {
+        const int userSeg = input.edgeSegments.value(edge, {0, 1.0}).first;
+        const int mappedDiv = solvedEdgeDivs.value(edge, 0);
+        const int manualDiv = manualSweepEdgeDivs.value(edge, 0);
+        int val = 0;
+        for (int d : {userSeg, mappedDiv, manualDiv}) {
+            if (d > 0) {
+                if (val > 0 && val != d)
+                    hasConflict = true;
+                else
+                    val = d;
+            }
+        }
+        return val;
+    };
 
     QList<int> sweepCandidateIds;
     for (int id = 1; id <= nSolids && !cancelled(); ++id) {
@@ -1279,6 +1293,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 int minChainLayers = 1;
                 int conflictingEdge = 0;
                 QMap<int, int> splitEdgeDivs;
+                QMap<int, int> hardEdgeDivs;
                 bool useSplitChains = false;
 
                 double srcSize = st.desiredSize;
@@ -1296,12 +1311,15 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     useSplitChains = true;
                     vertical = chainInfo.allVerticalEdges;
                     for (int edge : vertical) {
-                        const auto [count, bias] = input.edgeSegments.value(edge, {0, 1.0});
-                        const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
-                        if (std::abs(bias - 1.0) > 1.0e-12 || (count > 0 && planned > 0 && count != planned)) {
+                        const double bias = input.edgeSegments.value(edge, {0, 1.0}).second;
+                        bool edgeConflict = false;
+                        const int prescribed = hardPrescribedEdgeDiv(edge, edgeConflict);
+                        if (std::abs(bias - 1.0) > 1.0e-12 || edgeConflict) {
                             conflictingEdge = edge;
                             break;
                         }
+                        if (prescribed > 0)
+                            hardEdgeDivs.insert(edge, prescribed);
                     }
                     if (!conflictingEdge) {
                         for (int ci = 0; ci < chainInfo.chains.size(); ++ci) {
@@ -1310,9 +1328,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                             int fixedSum = 0;
                             int freeCount = 0;
                             for (int edge : ch) {
-                                const int count = input.edgeSegments.value(edge, {0, 1.0}).first;
-                                const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
-                                const int prescribed = count > 0 ? count : planned;
+                                const int prescribed = hardEdgeDivs.value(edge, 0);
                                 if (prescribed > 0) fixedSum += prescribed;
                                 else ++freeCount;
                             }
@@ -1332,16 +1348,18 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 } else {
                     vertical = layerEdges(solids(id), faces(src), faces(dst), edges);
                     for (int edge : vertical) {
-                        const auto [count, bias] = input.edgeSegments.value(edge, {0, 1.0});
-                        const int planned = mappedOrPlannedEdgeDivs.value(edge, 0);
-                        const int prescribed = count > 0 ? count : planned;
-                        if (std::abs(bias - 1.0) > 1.0e-12 ||
-                            (count > 0 && planned > 0 && count != planned) ||
+                        const double bias = input.edgeSegments.value(edge, {0, 1.0}).second;
+                        bool edgeConflict = false;
+                        const int prescribed = hardPrescribedEdgeDiv(edge, edgeConflict);
+                        if (std::abs(bias - 1.0) > 1.0e-12 || edgeConflict ||
                             (fixedLayers > 0 && prescribed > 0 && fixedLayers != prescribed)) {
                             conflictingEdge = edge;
                             break;
                         }
-                        if (prescribed > 0) fixedLayers = prescribed;
+                        if (prescribed > 0) {
+                            fixedLayers = prescribed;
+                            hardEdgeDivs.insert(edge, prescribed);
+                        }
                     }
                 }
                 if (conflictingEdge) {
@@ -1376,11 +1394,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     for (int ci = 0; ci < chainInfo.chains.size() && allocOk; ++ci) {
                         const auto& ch = chainInfo.chains[ci];
                         QVector<int> fixedVec(ch.size(), 0);
-                        for (int k = 0; k < ch.size(); ++k) {
-                            const int count = input.edgeSegments.value(ch[k], {0, 1.0}).first;
-                            const int planned = mappedOrPlannedEdgeDivs.value(ch[k], 0);
-                            fixedVec[k] = count > 0 ? count : planned;
-                        }
+                        for (int k = 0; k < ch.size(); ++k)
+                            fixedVec[k] = hardEdgeDivs.value(ch[k], 0);
                         QVector<int> allocated;
                         if (!detail::allocateChainSegments(chainInfo.chainLengths[ci], targetTotal, fixedVec, allocated)) {
                             allocOk = false;
@@ -1452,7 +1467,9 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 opt.verticalEdges = vertical;
                 opt.verticalEdgeDivs = std::move(splitEdgeDivs);
                 opt.hasSplitVertical = useSplitChains;
-                opt.hasLockedLayers = (fixedLayers > 0 || useSplitChains);
+                opt.hardFixedLayers = fixedLayers;
+                opt.minChainLayers = minChainLayers;
+                opt.hardEdgeDivs = std::move(hardEdgeDivs);
                 st.sweepOptions.push_back(std::move(opt));
             }
         }
@@ -1480,69 +1497,62 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             if (!aCap && QVector3D::dotProduct(a.direction, b.direction) < 0.70) return false;
             if (aCap && gFace == a.targetFace && gFace == b.targetFace) return false;
         }
-        // Check shared vertical layer edges only when at least one side has locked/split divisions;
-        // unconstrained sweeps sharing a vertical edge will be unified by Interval Assignment.
+        // Check shared vertical layer edges ONLY against genuine hard constraints:
+        // Fixed vs Recommended and Recommended vs Recommended stay compatible so HiGHS #2 can unify them.
+        auto hardDivOnEdge = [](const detail::SweepOption& opt, int edgeId) -> int {
+            if (opt.hardEdgeDivs.contains(edgeId))
+                return opt.hardEdgeDivs.value(edgeId);
+            if (!opt.hasSplitVertical && opt.hardFixedLayers > 0)
+                return opt.hardFixedLayers;
+            return 0;
+        };
         QSet<int> bVert(b.verticalEdges.begin(), b.verticalEdges.end());
         for (int e : a.verticalEdges) {
             if (!bVert.contains(e))
                 continue;
-            const bool eLocked = (a.hasLockedLayers || b.hasLockedLayers ||
-                                  input.edgeSegments.contains(e) || mappedOrPlannedEdgeDivs.contains(e));
-            if (!eLocked)
-                continue;
-            const int divA = a.verticalEdgeDivs.value(e, a.plannedLayers);
-            const int divB = b.verticalEdgeDivs.value(e, b.plannedLayers);
-            if (divA != divB)
-                return false;
+            const int hA = hardDivOnEdge(a, e);
+            const int hB = hardDivOnEdge(b, e);
+            if (hA > 0 && hB > 0) {
+                if (hA != hB)
+                    return false;
+            } else if (hA > 0) {
+                if (!b.hasSplitVertical && hA < b.minChainLayers)
+                    return false;
+            } else if (hB > 0) {
+                if (!a.hasSplitVertical && hB < a.minChainLayers)
+                    return false;
+            }
         }
         return true;
     };
 
-    // HiGHS 0-1 MIP Sweep Coordination (replaces greedy MRV+1-step lookahead),
-    // maximizing swept solid volume subject to shared-face, direction, and directed-cycle constraints.
+    // HiGHS 0-1 MIP Sweep Coordination (#1) + HiGHS Global Interval Assignment (#2) feedback loop.
     QHash<int, detail::SweepOption> chosenSweepOpts;
     if (!sweepCandidateIds.isEmpty() && !cancelled()) {
         std::vector<SmeshSweepMipSolver::SweepMipSolid> mipSolids;
         mipSolids.reserve(std::size_t(sweepCandidateIds.size()));
         QHash<int, int> solidIdToMipIdx;
+        QHash<int, double> solidVolumes;
         for (int id : sweepCandidateIds) {
             SmeshSweepMipSolver::SweepMipSolid ms;
             ms.solidId = id;
+            ms.required = (input.requiredMethods.value(id, SmeshMeshOptions::Inherit) == SmeshMeshOptions::AutoSweep);
             GProp_GProps vProps;
             BRepGProp::VolumeProperties(solids(id), vProps);
             const double vol = std::abs(vProps.Mass());
             ms.volume = (std::isfinite(vol) && vol > 0.0) ? vol : 1.0;
+            solidVolumes.insert(id, ms.volume);
 
             const auto& opts = states[id].sweepOptions;
-            QVector<int> validIdxList;
-            for (int k = 0; k < opts.size(); ++k) {
-                bool edgeOk = true;
-                for (int e : opts[k].verticalEdges) {
-                    const int divE = opts[k].verticalEdgeDivs.value(e, opts[k].plannedLayers);
-                    const bool eLocked = (opts[k].hasLockedLayers ||
-                                          input.edgeSegments.contains(e) || mappedOrPlannedEdgeDivs.contains(e));
-                    if (eLocked && layersByEdge.contains(e) && layersByEdge.value(e) != divE) {
-                        edgeOk = false;
-                        break;
-                    }
-                }
-                if (!edgeOk)
-                    continue;
-                validIdxList.push_back(k);
+            for (const auto& opt : opts) {
                 SmeshSweepMipSolver::SweepMipOption mo;
-                mo.sourceFace = opts[k].sourceFace;
-                mo.targetFace = opts[k].targetFace;
-                mo.baseScore = opts[k].baseScore;
-                mo.direction = opts[k].direction;
+                mo.sourceFace = opt.sourceFace;
+                mo.targetFace = opt.targetFace;
+                mo.baseScore = opt.baseScore;
+                mo.direction = opt.direction;
                 ms.options.push_back(mo);
             }
             if (!ms.options.empty()) {
-                // Remap states[id].sweepOptions to valid filtered subset so indices align 1:1 with MIP options.
-                QVector<detail::SweepOption> filteredOpts;
-                filteredOpts.reserve(validIdxList.size());
-                for (int k : validIdxList)
-                    filteredOpts.push_back(opts[k]);
-                states[id].sweepOptions = std::move(filteredOpts);
                 solidIdToMipIdx.insert(id, int(mipSolids.size()));
                 mipSolids.push_back(std::move(ms));
             }
@@ -1592,101 +1602,49 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             }
         }
 
-        const auto mipRes = SmeshSweepMipSolver::solve(mipSolids, conflicts, alignments);
-        for (const auto& kv : mipRes.chosenOptionBySolidId) {
-            const int id = kv.first;
-            const int optIdx = kv.second;
-            if (optIdx < 0 || optIdx >= states[id].sweepOptions.size())
-                continue;
-            const auto& chosen = states[id].sweepOptions[optIdx];
-            chosenSweepOpts.insert(id, chosen);
-            states[id].committedSweep = true;
-            if (chosen.hasLockedLayers) {
-                for (int e : chosen.verticalEdges)
-                    layersByEdge.insert(e, chosen.verticalEdgeDivs.value(e, chosen.plannedLayers));
-            }
-        }
-        for (const auto& ms : mipSolids) {
-            if (!chosenSweepOpts.contains(ms.solidId) && states[ms.solidId].reason.isEmpty())
-                states[ms.solidId].reason = QStringLiteral("与相邻已规划扫掠/映射体的方向、端面或层数冲突，无法兼容扫掠。");
-        }
-    }
-
-    // Unify sourceSize along connected Prism_3D sweep chains (cap-to-cap connections).
-    QList<int> sweepIds = chosenSweepOpts.keys();
-    std::sort(sweepIds.begin(), sweepIds.end());
-    {
-        detail::UnionFind chainUf(nSolids);
-        for (int idA : sweepIds) {
-            const auto& optA = chosenSweepOpts.value(idA);
-            for (int idB : sweepIds) {
-                if (idA >= idB) continue;
-                const auto& optB = chosenSweepOpts.value(idB);
-                if (optA.sourceFace == optB.targetFace || optA.targetFace == optB.sourceFace)
-                    chainUf.unite(idA, idB);
-            }
-        }
-        QHash<int, double> chainMinSize;
-        for (int id : sweepIds) {
-            const int r = chainUf.find(id);
-            const double sz = chosenSweepOpts.value(id).plannedSourceSize;
-            chainMinSize[r] = chainMinSize.contains(r) ? std::min(chainMinSize.value(r), sz) : sz;
-        }
-        for (int id : sweepIds) {
-            auto opt = chosenSweepOpts.value(id);
-            const double unifiedSize = chainMinSize.value(chainUf.find(id), opt.plannedSourceSize);
-            if (unifiedSize < opt.plannedSourceSize) {
-                opt.plannedSourceSize = unifiedSize;
-                // Only adjust layers if no hard constraint already fixed it.
-                bool hasHard = false;
-                for (int e : opt.verticalEdges) {
-                    if (input.edgeSegments.contains(e) || mappedOrPlannedEdgeDivs.contains(e)) {
-                        hasHard = true;
-                        break;
-                    }
-                }
-                if (!hasHard && !opt.hasSplitVertical) {
-                    const int newLayers = std::max(1, int(std::ceil(opt.distance / unifiedSize)));
-                    if (newLayers <= maximumLayers)
-                        opt.plannedLayers = newLayers;
-                }
-                chosenSweepOpts[id] = opt;
-            }
-        }
-    }
-
-    // Phase 2A: HiGHS Global Interval Assignment for vertical layer edges across committed sweeps.
-    if (!sweepIds.isEmpty()) {
-        std::set<int> allVertEdgeIds;
-        for (int id : sweepIds) {
-            for (int e : chosenSweepOpts.value(id).verticalEdges)
-                allVertEdgeIds.insert(e);
-        }
-        if (!allVertEdgeIds.empty()) {
+        struct IntervalBuildData
+        {
             std::map<int, int> edgeToLocal;
             std::vector<int> localToEdge;
-            for (int e : allVertEdgeIds) {
-                edgeToLocal[e] = int(localToEdge.size());
-                localToEdge.push_back(e);
+            detail::UnionFind vertUf;
+            std::map<int, int> rootToVarId;
+            std::vector<SmeshIntervalSolver::IntervalVariable> ivVars;
+            std::vector<SmeshIntervalSolver::IntervalSumConstraint> sumConstraints;
+            QHash<int, int> splitTotalVarBySolid;
+            std::set<int> conflictVarIds;
+            bool hasHardConflict = false;
+        };
+
+        auto buildIntervalProblem = [&](const QList<int>& activeIds) -> IntervalBuildData {
+            IntervalBuildData bd;
+            std::set<int> allVertEdgeIds;
+            for (int id : activeIds) {
+                for (int e : chosenSweepOpts.value(id).verticalEdges)
+                    allVertEdgeIds.insert(e);
             }
-            detail::UnionFind vertUf(int(localToEdge.size()));
-            for (int id : sweepIds) {
+            if (allVertEdgeIds.empty())
+                return bd;
+
+            for (int e : allVertEdgeIds) {
+                bd.edgeToLocal[e] = int(bd.localToEdge.size());
+                bd.localToEdge.push_back(e);
+            }
+            bd.vertUf = detail::UnionFind(int(bd.localToEdge.size()));
+            for (int id : activeIds) {
                 const auto& opt = chosenSweepOpts.value(id);
                 if (opt.hasSplitVertical || opt.verticalEdges.size() < 2)
                     continue;
-                const int r0 = edgeToLocal[opt.verticalEdges.first()];
+                const int r0 = bd.edgeToLocal[opt.verticalEdges.first()];
                 for (int k = 1; k < opt.verticalEdges.size(); ++k)
-                    vertUf.unite(r0, edgeToLocal[opt.verticalEdges[k]]);
+                    bd.vertUf.unite(r0, bd.edgeToLocal[opt.verticalEdges[k]]);
             }
 
-            std::map<int, int> rootToVarId;
-            std::vector<SmeshIntervalSolver::IntervalVariable> ivVars;
             std::map<int, std::vector<int>> rootEdges;
-            for (int li = 0; li < int(localToEdge.size()); ++li)
-                rootEdges[vertUf.find(li)].push_back(localToEdge[std::size_t(li)]);
+            for (int li = 0; li < int(bd.localToEdge.size()); ++li)
+                rootEdges[bd.vertUf.find(li)].push_back(bd.localToEdge[std::size_t(li)]);
 
             std::map<int, std::vector<int>> edgeTargetLayers;
-            for (int id : sweepIds) {
+            for (int id : activeIds) {
                 const auto& opt = chosenSweepOpts.value(id);
                 for (int e : opt.verticalEdges)
                     edgeTargetLayers[e].push_back(opt.verticalEdgeDivs.value(e, opt.plannedLayers));
@@ -1694,7 +1652,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
 
             for (const auto& kv : rootEdges) {
                 SmeshIntervalSolver::IntervalVariable var;
-                var.id = int(ivVars.size());
+                var.id = int(bd.ivVars.size());
                 var.lowerBound = 1;
                 var.upperBound = maximumLayers;
                 int fixedVal = -1;
@@ -1702,33 +1660,37 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 double sumTarget = 0.0;
                 int cntTarget = 0;
                 for (int e : kv.second) {
-                    const int seg = input.edgeSegments.value(e, {0, 1.0}).first;
-                    const int mp = mappedOrPlannedEdgeDivs.value(e, 0);
-                    const int lock = layersByEdge.value(e, 0);
-                    for (int fv : {seg, mp, lock}) {
-                        if (fv > 0) {
-                            if (fixedVal < 0) fixedVal = fv;
-                            else if (fixedVal != fv) conflictFixed = true;
-                        }
+                    bool edgeConflict = false;
+                    const int fv = hardPrescribedEdgeDiv(e, edgeConflict);
+                    if (edgeConflict)
+                        conflictFixed = true;
+                    if (fv > 0) {
+                        if (fixedVal < 0) fixedVal = fv;
+                        else if (fixedVal != fv) conflictFixed = true;
                     }
                     for (int tl : edgeTargetLayers[e]) {
                         sumTarget += double(std::max(1, tl));
                         ++cntTarget;
                     }
                 }
-                if (!conflictFixed && fixedVal > 0) {
+                if (conflictFixed) {
+                    // Never relax conflicting hard constraints! Keep hard constraint conflict flagged
+                    // so feedback cuts / fallback resolve it explicitly.
+                    bd.hasHardConflict = true;
+                    bd.conflictVarIds.insert(var.id);
+                    var.fixed = true;
+                    var.target = double(std::max(1, fixedVal));
+                } else if (fixedVal > 0) {
                     var.fixed = true;
                     var.target = double(fixedVal);
                 } else {
                     var.target = (cntTarget > 0) ? (sumTarget / double(cntTarget)) : 1.0;
                 }
-                rootToVarId[kv.first] = var.id;
-                ivVars.push_back(var);
+                bd.rootToVarId[kv.first] = var.id;
+                bd.ivVars.push_back(var);
             }
 
-            // Add chain sum constraints for split-vertical sweeps if applicable.
-            std::vector<SmeshIntervalSolver::IntervalSumConstraint> sumConstraints;
-            for (int id : sweepIds) {
+            for (int id : activeIds) {
                 const auto& opt = chosenSweepOpts.value(id);
                 if (!opt.hasSplitVertical)
                     continue;
@@ -1736,56 +1698,381 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     solids(id), faces(opt.sourceFace), faces(opt.targetFace), edges);
                 if (!chainInfo.clean || chainInfo.chains.isEmpty())
                     continue;
+                int maxChainEdges = 1;
+                for (const auto& ch : chainInfo.chains)
+                    maxChainEdges = std::max(maxChainEdges, int(ch.size()));
                 SmeshIntervalSolver::IntervalVariable totalVar;
-                totalVar.id = int(ivVars.size());
-                totalVar.lowerBound = int(chainInfo.chains.first().size());
+                totalVar.id = int(bd.ivVars.size());
+                totalVar.lowerBound = std::max(opt.minChainLayers, maxChainEdges);
                 totalVar.upperBound = maximumLayers;
-                totalVar.target = double(std::max(1, opt.plannedLayers));
-                ivVars.push_back(totalVar);
+                totalVar.target = double(std::max(totalVar.lowerBound, opt.plannedLayers));
+                if (opt.hardFixedLayers > 0) {
+                    totalVar.fixed = true;
+                    totalVar.target = double(opt.hardFixedLayers);
+                    if (opt.hardFixedLayers < totalVar.lowerBound || opt.hardFixedLayers > totalVar.upperBound) {
+                        bd.hasHardConflict = true;
+                        bd.conflictVarIds.insert(totalVar.id);
+                    }
+                }
+                bd.splitTotalVarBySolid.insert(id, totalVar.id);
+                bd.ivVars.push_back(totalVar);
                 for (const auto& ch : chainInfo.chains) {
                     SmeshIntervalSolver::IntervalSumConstraint sc;
                     sc.totalVarId = totalVar.id;
                     for (int e : ch) {
-                        const auto eIt = edgeToLocal.find(e);
-                        if (eIt != edgeToLocal.end())
-                            sc.partVarIds.push_back(rootToVarId[vertUf.find(eIt->second)]);
+                        const auto eIt = bd.edgeToLocal.find(e);
+                        if (eIt != bd.edgeToLocal.end())
+                            sc.partVarIds.push_back(bd.rootToVarId[bd.vertUf.find(eIt->second)]);
                     }
                     if (!sc.partVarIds.empty())
-                        sumConstraints.push_back(std::move(sc));
+                        bd.sumConstraints.push_back(std::move(sc));
+                }
+            }
+            return bd;
+        };
+
+        auto applyIntervalSolution = [&](const QList<int>& activeIds,
+                                           const IntervalBuildData& bd,
+                                           const SmeshIntervalSolver::IntervalResult& ivRes) {
+            if (!ivRes.solved || int(ivRes.values.size()) != int(bd.ivVars.size()))
+                return;
+            for (int id : activeIds) {
+                auto opt = chosenSweepOpts.value(id);
+                if (opt.verticalEdges.isEmpty())
+                    continue;
+                if (!opt.hasSplitVertical) {
+                    const int li = bd.edgeToLocal.at(opt.verticalEdges.first());
+                    const int varId = bd.rootToVarId.at(bd.vertUf.find(li));
+                    const int unified = ivRes.values[std::size_t(varId)];
+                    if (unified >= 1 && unified <= maximumLayers)
+                        opt.plannedLayers = unified;
+                } else {
+                    for (int e : opt.verticalEdges) {
+                        const int li = bd.edgeToLocal.at(e);
+                        const int varId = bd.rootToVarId.at(bd.vertUf.find(li));
+                        opt.verticalEdgeDivs[e] = ivRes.values[std::size_t(varId)];
+                    }
+                    if (bd.splitTotalVarBySolid.contains(id)) {
+                        const int tot = ivRes.values[std::size_t(bd.splitTotalVarBySolid.value(id))];
+                        if (tot >= 1 && tot <= maximumLayers)
+                            opt.plannedLayers = tot;
+                    }
+                }
+                chosenSweepOpts[id] = opt;
+            }
+        };
+
+        auto findConflictingSolids = [&](const QList<int>& activeIds,
+                                         const IntervalBuildData& bd) -> QList<int> {
+            const int nVars = int(bd.ivVars.size());
+            if (nVars <= 0)
+                return {};
+            detail::UnionFind varUf(nVars);
+            std::vector<bool> compHasSumOrFixed(std::size_t(nVars), false);
+            for (const auto& sc : bd.sumConstraints) {
+                if (sc.totalVarId < 0 || sc.totalVarId >= nVars)
+                    continue;
+                compHasSumOrFixed[std::size_t(sc.totalVarId)] = true;
+                for (int pid : sc.partVarIds) {
+                    if (pid >= 0 && pid < nVars) {
+                        varUf.unite(sc.totalVarId, pid);
+                        compHasSumOrFixed[std::size_t(pid)] = true;
+                    }
+                }
+            }
+            for (int v = 0; v < nVars; ++v) {
+                if (bd.ivVars[std::size_t(v)].fixed)
+                    compHasSumOrFixed[std::size_t(v)] = true;
+            }
+            std::set<int> brokenCompRoots;
+            for (int vid : bd.conflictVarIds)
+                brokenCompRoots.insert(varUf.find(vid));
+            if (brokenCompRoots.empty()) {
+                std::map<int, std::vector<int>> compVars;
+                for (int v = 0; v < nVars; ++v)
+                    compVars[varUf.find(v)].push_back(v);
+                for (const auto& kv : compVars) {
+                    bool interesting = false;
+                    for (int v : kv.second) {
+                        if (compHasSumOrFixed[std::size_t(v)]) { interesting = true; break; }
+                    }
+                    if (!interesting) continue;
+                    std::map<int, int> localVarMap;
+                    std::vector<SmeshIntervalSolver::IntervalVariable> subVars;
+                    for (int v : kv.second) {
+                        localVarMap[v] = int(subVars.size());
+                        SmeshIntervalSolver::IntervalVariable sv = bd.ivVars[std::size_t(v)];
+                        sv.id = int(subVars.size());
+                        subVars.push_back(sv);
+                    }
+                    std::vector<SmeshIntervalSolver::IntervalSumConstraint> subSum;
+                    for (const auto& sc : bd.sumConstraints) {
+                        if (!localVarMap.count(sc.totalVarId)) continue;
+                        SmeshIntervalSolver::IntervalSumConstraint ssc;
+                        ssc.totalVarId = localVarMap[sc.totalVarId];
+                        for (int pid : sc.partVarIds) {
+                            if (localVarMap.count(pid))
+                                ssc.partVarIds.push_back(localVarMap[pid]);
+                        }
+                        if (!ssc.partVarIds.empty())
+                            subSum.push_back(std::move(ssc));
+                    }
+                    if (SmeshIntervalSolver::solve(subVars, subSum, 0.10).status ==
+                        SmeshIntervalSolver::IntervalStatus::Infeasible) {
+                        brokenCompRoots.insert(kv.first);
+                    }
+                }
+            }
+            QList<int> badSolids;
+            for (int id : activeIds) {
+                bool touchesBroken = false;
+                if (bd.splitTotalVarBySolid.contains(id)) {
+                    const int tid = bd.splitTotalVarBySolid.value(id);
+                    if (brokenCompRoots.count(varUf.find(tid)))
+                        touchesBroken = true;
+                }
+                if (!touchesBroken) {
+                    const auto& opt = chosenSweepOpts.value(id);
+                    for (int e : opt.verticalEdges) {
+                        const auto eIt = bd.edgeToLocal.find(e);
+                        if (eIt == bd.edgeToLocal.end()) continue;
+                        const int vid = bd.rootToVarId.at(bd.vertUf.find(eIt->second));
+                        if (brokenCompRoots.count(varUf.find(vid))) {
+                            touchesBroken = true;
+                            break;
+                        }
+                    }
+                }
+                if (touchesBroken)
+                    badSolids.push_back(id);
+            }
+            return badSolids;
+        };
+
+        auto currentIntervalsValid = [&](const QList<int>& activeIds) -> bool {
+            QHash<int, int> assignedEdgeDiv;
+            for (int id : activeIds) {
+                const auto& opt = chosenSweepOpts.value(id);
+                if (opt.hardFixedLayers > 0 && opt.plannedLayers != opt.hardFixedLayers)
+                    return false;
+                if (!opt.hasSplitVertical) {
+                    if (opt.plannedLayers < 1 || opt.plannedLayers > maximumLayers)
+                        return false;
+                    for (int e : opt.verticalEdges) {
+                        const int hd = opt.hardEdgeDivs.value(e, 0);
+                        if (hd > 0 && hd != opt.plannedLayers)
+                            return false;
+                        if (assignedEdgeDiv.contains(e) && assignedEdgeDiv.value(e) != opt.plannedLayers)
+                            return false;
+                        assignedEdgeDiv.insert(e, opt.plannedLayers);
+                    }
+                } else {
+                    const auto chainInfo = detail::extractVerticalChains(
+                        solids(id), faces(opt.sourceFace), faces(opt.targetFace), edges);
+                    if (!chainInfo.clean || chainInfo.chains.isEmpty())
+                        continue;
+                    for (const auto& ch : chainInfo.chains) {
+                        int sum = 0;
+                        for (int e : ch) {
+                            const int d = opt.verticalEdgeDivs.value(e, 0);
+                            const int hd = opt.hardEdgeDivs.value(e, 0);
+                            if (d < 1 || (hd > 0 && hd != d))
+                                return false;
+                            if (assignedEdgeDiv.contains(e) && assignedEdgeDiv.value(e) != d)
+                                return false;
+                            assignedEdgeDiv.insert(e, d);
+                            sum += d;
+                        }
+                        if (sum != opt.plannedLayers)
+                            return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        constexpr int kMaxCoordRounds = 4;
+        std::vector<SmeshSweepMipSolver::SweepMipNoGoodCut> extraNoGoodCuts;
+        std::set<SmeshSweepMipSolver::SweepMipNoGoodCut> seenNoGoodCuts;
+        QHash<int, QString> initialReasons;
+        for (int id : sweepCandidateIds)
+            initialReasons.insert(id, states[id].reason);
+
+        for (int round = 0; round < kMaxCoordRounds && !cancelled(); ++round) {
+            chosenSweepOpts.clear();
+            for (int id : sweepCandidateIds) {
+                states[id].committedSweep = false;
+                states[id].reason = initialReasons.value(id);
+            }
+
+            const double remBudgetSec = std::max(0.25, double(planBudgetMs - elapsed.elapsed()) * 0.001);
+            const auto mipRes = SmeshSweepMipSolver::solve(
+                mipSolids, conflicts, alignments, 0.25, std::min(2.0, remBudgetSec), extraNoGoodCuts);
+            report.sweepMipComponentsSolved = mipRes.componentsSolved;
+            report.sweepMipHighsComponents = mipRes.mipComponents;
+            report.sweepMipOptimalComponents = mipRes.optimalComponents;
+            report.sweepMipTimeLimitComponents = mipRes.timeLimitComponents;
+            report.sweepMipGreedyFallbackComponents = mipRes.greedyFallbackComponents;
+            report.sweepMipCycleCutsAdded += mipRes.cycleCutsAdded;
+            report.sweepMipUsedHighs |= mipRes.usedHighs;
+            report.intervalCoordinationRounds = round + 1;
+
+            QHash<int, int> chosenOptIdxBySolid;
+            for (const auto& kv : mipRes.chosenOptionBySolidId) {
+                const int id = kv.first;
+                const int optIdx = kv.second;
+                if (optIdx < 0 || optIdx >= states[id].sweepOptions.size())
+                    continue;
+                chosenOptIdxBySolid.insert(id, optIdx);
+                chosenSweepOpts.insert(id, states[id].sweepOptions[optIdx]);
+                states[id].committedSweep = true;
+            }
+
+            QList<int> sweepIds = chosenSweepOpts.keys();
+            std::sort(sweepIds.begin(), sweepIds.end());
+
+            // Unify sourceSize along connected Prism_3D sweep chains (cap-to-cap connections).
+            if (!sweepIds.isEmpty()) {
+                detail::UnionFind chainUf(nSolids);
+                for (int idA : sweepIds) {
+                    const auto& optA = chosenSweepOpts.value(idA);
+                    for (int idB : sweepIds) {
+                        if (idA >= idB) continue;
+                        const auto& optB = chosenSweepOpts.value(idB);
+                        if (optA.sourceFace == optB.targetFace || optA.targetFace == optB.sourceFace)
+                            chainUf.unite(idA, idB);
+                    }
+                }
+                QHash<int, double> chainMinSize;
+                for (int id : sweepIds) {
+                    const int r = chainUf.find(id);
+                    const double sz = chosenSweepOpts.value(id).plannedSourceSize;
+                    chainMinSize[r] = chainMinSize.contains(r) ? std::min(chainMinSize.value(r), sz) : sz;
+                }
+                for (int id : sweepIds) {
+                    auto opt = chosenSweepOpts.value(id);
+                    const double unifiedSize = chainMinSize.value(chainUf.find(id), opt.plannedSourceSize);
+                    if (unifiedSize < opt.plannedSourceSize) {
+                        opt.plannedSourceSize = unifiedSize;
+                        // Adjust target layers ONLY if no hard edge/layer constraint exists.
+                        if (opt.hardFixedLayers <= 0 && opt.hardEdgeDivs.isEmpty() && !opt.hasSplitVertical) {
+                            const int newLayers = std::max(1, int(std::ceil(opt.distance / unifiedSize)));
+                            if (newLayers <= maximumLayers)
+                                opt.plannedLayers = newLayers;
+                        }
+                        chosenSweepOpts[id] = opt;
+                    }
                 }
             }
 
-            const auto ivRes = SmeshIntervalSolver::solve(ivVars, sumConstraints);
-            if (ivRes.solved && int(ivRes.values.size()) == int(ivVars.size())) {
-                for (int id : sweepIds) {
-                    auto opt = chosenSweepOpts.value(id);
-                    if (opt.verticalEdges.isEmpty())
-                        continue;
-                    if (!opt.hasSplitVertical) {
-                        const int li = edgeToLocal[opt.verticalEdges.first()];
-                        const int varId = rootToVarId[vertUf.find(li)];
-                        const int unified = ivRes.values[std::size_t(varId)];
-                        if (unified >= 1 && unified <= maximumLayers)
-                            opt.plannedLayers = unified;
-                    } else {
-                        int total = 0;
-                        for (int e : opt.verticalEdges) {
-                            const int li = edgeToLocal[e];
-                            const int varId = rootToVarId[vertUf.find(li)];
-                            opt.verticalEdgeDivs[e] = ivRes.values[std::size_t(varId)];
-                        }
-                        const auto chainInfo = detail::extractVerticalChains(
-                            solids(id), faces(opt.sourceFace), faces(opt.targetFace), edges);
-                        if (chainInfo.clean && !chainInfo.chains.isEmpty()) {
-                            for (int e : chainInfo.chains.first())
-                                total += opt.verticalEdgeDivs.value(e, 1);
-                            if (total >= 1 && total <= maximumLayers)
-                                opt.plannedLayers = total;
-                        }
-                    }
-                    chosenSweepOpts[id] = opt;
+            if (sweepIds.isEmpty()) {
+                report.intervalSolverUsedHighs = true;
+                report.intervalSolverOptimal = true;
+                break;
+            }
+
+            IntervalBuildData bd = buildIntervalProblem(sweepIds);
+            SmeshIntervalSolver::IntervalResult ivRes;
+            if (bd.hasHardConflict) {
+                ivRes.status = SmeshIntervalSolver::IntervalStatus::Infeasible;
+            } else {
+                ivRes = SmeshIntervalSolver::solve(bd.ivVars, bd.sumConstraints, 0.20);
+                if (ivRes.status == SmeshIntervalSolver::IntervalStatus::TimeLimit &&
+                    elapsed.elapsed() + 900 < planBudgetMs) {
+                    ivRes = SmeshIntervalSolver::solve(bd.ivVars, bd.sumConstraints, 0.80);
                 }
             }
+
+            if (!bd.hasHardConflict && ivRes.solved) {
+                report.intervalSolverUsedHighs = ivRes.usedHighs;
+                report.intervalSolverOptimal = ivRes.optimal;
+                applyIntervalSolution(sweepIds, bd, ivRes);
+                break;
+            }
+
+            if (!bd.hasHardConflict && ivRes.status == SmeshIntervalSolver::IntervalStatus::TimeLimit) {
+                report.intervalSolverUsedHighs = ivRes.usedHighs;
+                report.intervalSolverOptimal = false;
+                if (currentIntervalsValid(sweepIds))
+                    break;
+                // TimeLimit without a valid initial assignment: drop smallest non-required coupled sweep solid(s).
+                QList<int> dropOrder = sweepIds;
+                std::sort(dropOrder.begin(), dropOrder.end(), [&](int a, int b) {
+                    const bool ra = (input.requiredMethods.value(a, SmeshMeshOptions::Inherit) == SmeshMeshOptions::AutoSweep);
+                    const bool rb = (input.requiredMethods.value(b, SmeshMeshOptions::Inherit) == SmeshMeshOptions::AutoSweep);
+                    if (ra != rb) return !ra && rb;
+                    return solidVolumes.value(a, 1.0) < solidVolumes.value(b, 1.0);
+                });
+                QList<int> surviving = sweepIds;
+                for (int dropId : dropOrder) {
+                    surviving.removeOne(dropId);
+                    chosenSweepOpts.remove(dropId);
+                    states[dropId].committedSweep = false;
+                    states[dropId].reason = QStringLiteral("边分段整数协调超时且初始分段不兼容，已局部降级为四面体。");
+                    IntervalBuildData sbd = buildIntervalProblem(surviving);
+                    if (!sbd.hasHardConflict) {
+                        const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, 0.30);
+                        if (sres.solved) {
+                            report.intervalSolverUsedHighs = sres.usedHighs;
+                            report.intervalSolverOptimal = sres.optimal;
+                            applyIntervalSolution(surviving, sbd, sres);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+
+            // Hard conflict or mathematical infeasibility in Interval Assignment.
+            ++report.intervalHardConflictsResolved;
+            QList<int> conflictSolids = findConflictingSolids(sweepIds, bd);
+            SmeshSweepMipSolver::SweepMipNoGoodCut cut;
+            for (int sid : conflictSolids) {
+                if (solidIdToMipIdx.contains(sid) && chosenOptIdxBySolid.contains(sid))
+                    cut.emplace_back(solidIdToMipIdx.value(sid), chosenOptIdxBySolid.value(sid));
+            }
+            std::sort(cut.begin(), cut.end());
+
+            if (round + 1 < kMaxCoordRounds && !cut.empty() && seenNoGoodCuts.insert(cut).second) {
+                extraNoGoodCuts.push_back(std::move(cut));
+                continue;
+            }
+
+            // Final fallback: drop conflicting sweep solid(s) lowest-priority first until surviving sweeps solve cleanly.
+            QList<int> dropOrder = conflictSolids.isEmpty() ? sweepIds : conflictSolids;
+            std::sort(dropOrder.begin(), dropOrder.end(), [&](int a, int b) {
+                const bool ra = (input.requiredMethods.value(a, SmeshMeshOptions::Inherit) == SmeshMeshOptions::AutoSweep);
+                const bool rb = (input.requiredMethods.value(b, SmeshMeshOptions::Inherit) == SmeshMeshOptions::AutoSweep);
+                if (ra != rb) return !ra && rb;
+                const double va = solidVolumes.value(a, 1.0);
+                const double vb = solidVolumes.value(b, 1.0);
+                if (std::abs(va - vb) > 1.0e-12) return va < vb;
+                return a > b;
+            });
+
+            QList<int> surviving = sweepIds;
+            for (int dropId : dropOrder) {
+                surviving.removeOne(dropId);
+                chosenSweepOpts.remove(dropId);
+                states[dropId].committedSweep = false;
+                states[dropId].reason = QStringLiteral("共享边固定分段硬约束冲突，无法协调一致扫掠层数，已降级为四面体。");
+                IntervalBuildData sbd = buildIntervalProblem(surviving);
+                if (sbd.hasHardConflict)
+                    continue;
+                const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, 0.25);
+                if (sres.solved) {
+                    report.intervalSolverUsedHighs = sres.usedHighs;
+                    report.intervalSolverOptimal = sres.optimal;
+                    applyIntervalSolution(surviving, sbd, sres);
+                    break;
+                }
+            }
+            break;
+        }
+
+        for (const auto& ms : mipSolids) {
+            if (!chosenSweepOpts.contains(ms.solidId) && states[ms.solidId].reason.isEmpty())
+                states[ms.solidId].reason = QStringLiteral("与相邻已规划扫掠/映射体的方向、端面或层数冲突，无法兼容扫掠。");
         }
     }
 

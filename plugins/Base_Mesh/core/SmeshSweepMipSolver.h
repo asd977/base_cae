@@ -3,6 +3,7 @@
 #include <QVector3D>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -30,6 +31,7 @@ struct SweepMipSolid
 {
     int solidId = 0;
     double volume = 1.0;
+    bool required = false;
     std::vector<SweepMipOption> options;
 };
 
@@ -50,11 +52,16 @@ struct SweepMipAlignment
     double dot = 0.0;
 };
 
+using SweepMipNoGoodCut = std::vector<std::pair<int, int>>;
+
 struct SweepMipResult
 {
     std::map<int, int> chosenOptionBySolidId; // solidId -> option index
     int componentsSolved = 0;
     int mipComponents = 0;
+    int optimalComponents = 0;
+    int timeLimitComponents = 0;
+    int greedyFallbackComponents = 0;
     int cycleCutsAdded = 0;
     bool usedHighs = false;
 };
@@ -86,11 +93,18 @@ struct UnionFind
     }
 };
 
+inline std::vector<std::vector<int>> findAnyDirectedSweepCycle(
+    const std::vector<int>& chosenSolidCols,
+    const std::vector<int>& chosenSrcFaces,
+    const std::vector<int>& chosenDstFaces);
+
 inline void solveComponentGreedyFallback(
     const std::vector<SweepMipSolid>& solids,
     const std::vector<int>& compMembers,
     const std::vector<std::set<std::pair<int, int>>>& conflictAdj,
     const std::vector<std::vector<SweepMipAlignment>>& alignAdj,
+    const std::set<std::pair<int, int>>& bannedOptions,
+    const std::vector<SweepMipNoGoodCut>& extraNoGoodCuts,
     std::map<int, int>& outChoices)
 {
     std::vector<int> globalToLocal(solids.size(), -1);
@@ -98,6 +112,9 @@ inline void solveComponentGreedyFallback(
         globalToLocal[std::size_t(compMembers[std::size_t(li)])] = li;
 
     std::vector<int> chosenOpt(compMembers.size(), -1);
+    std::vector<int> chosenCols(compMembers.size(), -1);
+    std::vector<int> chosenSrc(compMembers.size(), 0);
+    std::vector<int> chosenDst(compMembers.size(), 0);
     std::set<int> undecided;
     for (int li = 0; li < int(compMembers.size()); ++li)
         undecided.insert(li);
@@ -108,8 +125,36 @@ inline void solveComponentGreedyFallback(
         return conflictAdj[std::size_t(gA)].count({(gB << 10) | oB, oA}) > 0;
     };
 
+    auto wouldViolateNoGood = [&](int gA, int oA) -> bool {
+        for (const auto& cut : extraNoGoodCuts) {
+            if (cut.empty())
+                continue;
+            bool inCut = false;
+            bool allChosen = true;
+            for (const auto& [cg, co] : cut) {
+                if (cg == gA && co == oA) {
+                    inCut = true;
+                    continue;
+                }
+                if (cg < 0 || cg >= int(solids.size())) {
+                    allChosen = false;
+                    break;
+                }
+                const int lj = globalToLocal[std::size_t(cg)];
+                if (lj < 0 || chosenOpt[std::size_t(lj)] != co) {
+                    allChosen = false;
+                    break;
+                }
+            }
+            if (inCut && allChosen)
+                return true;
+        }
+        return false;
+    };
+
     while (!undecided.empty()) {
         int pickLi = -1;
+        bool pickReq = false;
         std::vector<int> pickValid;
         std::vector<int> exhausted;
         for (int li : undecided) {
@@ -117,6 +162,8 @@ inline void solveComponentGreedyFallback(
             const auto& opts = solids[std::size_t(gIdx)].options;
             std::vector<int> valid;
             for (int k = 0; k < int(opts.size()); ++k) {
+                if (bannedOptions.count({gIdx, k}))
+                    continue;
                 bool ok = true;
                 for (int lj = 0; lj < int(compMembers.size()); ++lj) {
                     if (chosenOpt[std::size_t(lj)] < 0)
@@ -126,6 +173,18 @@ inline void solveComponentGreedyFallback(
                         break;
                     }
                 }
+                if (ok && wouldViolateNoGood(gIdx, k))
+                    ok = false;
+                if (ok) {
+                    chosenCols[std::size_t(li)] = k;
+                    chosenSrc[std::size_t(li)] = opts[std::size_t(k)].sourceFace;
+                    chosenDst[std::size_t(li)] = opts[std::size_t(k)].targetFace;
+                    if (!findAnyDirectedSweepCycle(chosenCols, chosenSrc, chosenDst).empty())
+                        ok = false;
+                    chosenCols[std::size_t(li)] = -1;
+                    chosenSrc[std::size_t(li)] = 0;
+                    chosenDst[std::size_t(li)] = 0;
+                }
                 if (ok)
                     valid.push_back(k);
             }
@@ -133,8 +192,11 @@ inline void solveComponentGreedyFallback(
                 exhausted.push_back(li);
                 continue;
             }
-            if (pickLi < 0 || valid.size() < pickValid.size()) {
+            const bool isReq = solids[std::size_t(gIdx)].required;
+            if (pickLi < 0 || (isReq && !pickReq) ||
+                (isReq == pickReq && valid.size() < pickValid.size())) {
                 pickLi = li;
+                pickReq = isReq;
                 pickValid = std::move(valid);
             }
         }
@@ -164,8 +226,21 @@ inline void solveComponentGreedyFallback(
             }
         }
         chosenOpt[std::size_t(pickLi)] = bestK;
+        chosenCols[std::size_t(pickLi)] = bestK;
+        chosenSrc[std::size_t(pickLi)] = solids[std::size_t(gPick)].options[std::size_t(bestK)].sourceFace;
+        chosenDst[std::size_t(pickLi)] = solids[std::size_t(gPick)].options[std::size_t(bestK)].targetFace;
         outChoices[solids[std::size_t(gPick)].solidId] = bestK;
     }
+}
+
+inline void solveComponentGreedyFallback(
+    const std::vector<SweepMipSolid>& solids,
+    const std::vector<int>& compMembers,
+    const std::vector<std::set<std::pair<int, int>>>& conflictAdj,
+    const std::vector<std::vector<SweepMipAlignment>>& alignAdj,
+    std::map<int, int>& outChoices)
+{
+    solveComponentGreedyFallback(solids, compMembers, conflictAdj, alignAdj, {}, {}, outChoices);
 }
 
 inline std::vector<std::vector<int>> findAnyDirectedSweepCycle(
@@ -232,12 +307,17 @@ inline SweepMipResult solve(
     const std::vector<SweepMipSolid>& solids,
     const std::vector<SweepMipConflict>& conflicts,
     const std::vector<SweepMipAlignment>& alignments,
-    double timeLimitSec = 0.25)
+    double timeLimitSec = 0.25,
+    double totalTimeBudgetSec = 2.0,
+    const std::vector<SweepMipNoGoodCut>& extraNoGoodCuts = {})
 {
     SweepMipResult result;
     const int n = int(solids.size());
     if (n <= 0)
         return result;
+
+    const auto startTime = std::chrono::steady_clock::now();
+    const double totalBudget = std::max(0.05, totalTimeBudgetSec);
 
     detail::UnionFind uf(n);
     std::vector<std::set<std::pair<int, int>>> conflictPairLookup(static_cast<std::size_t>(n));
@@ -257,6 +337,26 @@ inline SweepMipResult solve(
         alignAdj[std::size_t(al.solidIdxB)].push_back(al);
     }
 
+    std::set<std::pair<int, int>> bannedOptions;
+    std::vector<SweepMipNoGoodCut> multiNoGoodCuts;
+    for (const auto& cut : extraNoGoodCuts) {
+        std::vector<std::pair<int, int>> clean;
+        for (const auto& p : cut) {
+            if (p.first >= 0 && p.first < n && p.second >= 0 &&
+                p.second < int(solids[std::size_t(p.first)].options.size()))
+                clean.push_back(p);
+        }
+        if (clean.empty())
+            continue;
+        if (clean.size() == 1) {
+            bannedOptions.insert(clean.front());
+            continue;
+        }
+        for (std::size_t k = 1; k < clean.size(); ++k)
+            uf.unite(clean.front().first, clean[k].first);
+        multiNoGoodCuts.push_back(std::move(clean));
+    }
+
     std::map<int, std::vector<int>> components;
     for (int i = 0; i < n; ++i)
         components[uf.find(i)].push_back(i);
@@ -271,16 +371,29 @@ inline SweepMipResult solve(
             const auto& opts = solids[std::size_t(g)].options;
             if (opts.empty())
                 continue;
-            int bestK = 0;
-            for (int k = 1; k < int(opts.size()); ++k) {
-                if (opts[std::size_t(k)].baseScore > opts[std::size_t(bestK)].baseScore)
+            int bestK = -1;
+            for (int k = 0; k < int(opts.size()); ++k) {
+                if (bannedOptions.count({g, k}))
+                    continue;
+                if (bestK < 0 || opts[std::size_t(k)].baseScore > opts[std::size_t(bestK)].baseScore)
                     bestK = k;
             }
-            result.chosenOptionBySolidId[solids[std::size_t(g)].solidId] = bestK;
+            if (bestK >= 0)
+                result.chosenOptionBySolidId[solids[std::size_t(g)].solidId] = bestK;
             continue;
         }
 
 #ifdef CAE_HAS_HIGHS
+        const double compElapsedSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - startTime).count();
+        if (compElapsedSec >= totalBudget - 0.01) {
+            ++result.greedyFallbackComponents;
+            detail::solveComponentGreedyFallback(
+                solids, members, conflictPairLookup, alignAdj, bannedOptions, multiNoGoodCuts,
+                result.chosenOptionBySolidId);
+            continue;
+        }
+
         ++result.mipComponents;
         const int compSize = int(members.size());
         std::vector<double> vols;
@@ -302,7 +415,6 @@ inline SweepMipResult solve(
         Highs highs;
         highs.setOptionValue("output_flag", false);
         highs.setOptionValue("threads", 1);
-        highs.setOptionValue("time_limit", std::max(0.02, timeLimitSec));
         highs.changeObjectiveSense(ObjSense::kMaximize);
 
         std::vector<std::vector<int>> colOf(static_cast<std::size_t>(compSize));
@@ -314,11 +426,13 @@ inline SweepMipResult solve(
             const double volW = (std::isfinite(s.volume) && s.volume > 0.0)
                 ? std::clamp(s.volume / medianVol, 0.25, 40.0)
                 : 1.0;
+            const double priorityBoost = s.required ? 1.0e5 : 0.0;
             colOf[std::size_t(li)].resize(s.options.size(), -1);
             for (int k = 0; k < int(s.options.size()); ++k) {
                 const int col = int(colMeta.size());
-                const double obj = volW * (100.0 + 0.05 * s.options[std::size_t(k)].baseScore);
-                highs.addCol(obj, 0.0, 1.0, 0, nullptr, nullptr);
+                const double obj = priorityBoost + volW * (100.0 + 0.05 * s.options[std::size_t(k)].baseScore);
+                const double ub = bannedOptions.count({g, k}) ? 0.0 : 1.0;
+                highs.addCol(obj, 0.0, ub, 0, nullptr, nullptr);
                 highs.changeColIntegrality(col, HighsVarType::kInteger);
                 colOf[std::size_t(li)][std::size_t(k)] = col;
                 colMeta.emplace_back(li, k);
@@ -358,6 +472,26 @@ inline SweepMipResult solve(
             highs.addRow(-kHighsInf, 1.0, 2, idx, val);
         }
 
+        // Multi-solid no-good cuts (e.g. from IntervalSolver infeasibility feedback)
+        for (const auto& cut : multiNoGoodCuts) {
+            bool allInComp = true;
+            std::vector<HighsInt> cIdx;
+            cIdx.reserve(cut.size());
+            for (const auto& [g, k] : cut) {
+                const int li = globalToLocal[std::size_t(g)];
+                if (li < 0 || k < 0 || k >= int(colOf[std::size_t(li)].size())) {
+                    allInComp = false;
+                    break;
+                }
+                cIdx.push_back(static_cast<HighsInt>(colOf[std::size_t(li)][std::size_t(k)]));
+            }
+            if (!allInComp || cIdx.size() < 2)
+                continue;
+            std::vector<double> cVal(cIdx.size(), 1.0);
+            highs.addRow(-kHighsInf, double(cIdx.size() - 1),
+                         static_cast<HighsInt>(cIdx.size()), cIdx.data(), cVal.data());
+        }
+
         // Alignment tie-breakers for moderate components (avoid variable bloat on huge graphs)
         if (compSize <= 64) {
             std::set<std::pair<int, int>> seenAlign;
@@ -394,12 +528,23 @@ inline SweepMipResult solve(
         }
 
         bool mipSolved = false;
+        HighsModelStatus lastModelStatus = HighsModelStatus::kNotset;
         std::vector<int> chosenOptForComp(static_cast<std::size_t>(compSize), -1);
 
         // Solve + lazy directed sweep-dependency cycle cut loop
         for (int iter = 0; iter < 16; ++iter) {
+            const double usedSec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - startTime).count();
+            const double remSec = totalBudget - usedSec;
+            if (remSec <= 0.01) {
+                mipSolved = false;
+                break;
+            }
+            highs.setOptionValue("time_limit", std::max(0.02, std::min(timeLimitSec, remSec)));
+
             const HighsStatus st = highs.run();
             const HighsInfo& info = highs.getInfo();
+            lastModelStatus = highs.getModelStatus();
             if ((st != HighsStatus::kOk && st != HighsStatus::kWarning) ||
                 info.primal_solution_status != SolutionStatus::kSolutionStatusFeasible) {
                 mipSolved = false;
@@ -439,6 +584,10 @@ inline SweepMipResult solve(
 
         if (mipSolved) {
             result.usedHighs = true;
+            if (lastModelStatus == HighsModelStatus::kOptimal)
+                ++result.optimalComponents;
+            else if (lastModelStatus == HighsModelStatus::kTimeLimit)
+                ++result.timeLimitComponents;
             for (int li = 0; li < compSize; ++li) {
                 if (chosenOptForComp[std::size_t(li)] >= 0) {
                     const int g = members[std::size_t(li)];
@@ -446,13 +595,19 @@ inline SweepMipResult solve(
                 }
             }
         } else {
-            detail::solveComponentGreedyFallback(solids, members, conflictPairLookup, alignAdj, result.chosenOptionBySolidId);
+            ++result.greedyFallbackComponents;
+            detail::solveComponentGreedyFallback(
+                solids, members, conflictPairLookup, alignAdj, bannedOptions, multiNoGoodCuts,
+                result.chosenOptionBySolidId);
         }
 
         for (int g : members)
             globalToLocal[std::size_t(g)] = -1;
 #else
-        detail::solveComponentGreedyFallback(solids, members, conflictPairLookup, alignAdj, result.chosenOptionBySolidId);
+        ++result.greedyFallbackComponents;
+        detail::solveComponentGreedyFallback(
+            solids, members, conflictPairLookup, alignAdj, bannedOptions, multiNoGoodCuts,
+            result.chosenOptionBySolidId);
 #endif
     }
 

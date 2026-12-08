@@ -83,6 +83,18 @@ struct SmeshAutoPlan
     bool executable = true;
     bool simplifiedTopologyPreview = false;
     QString retryReason;
+
+    int sweepMipComponentsSolved = 0;
+    int sweepMipHighsComponents = 0;
+    int sweepMipOptimalComponents = 0;
+    int sweepMipTimeLimitComponents = 0;
+    int sweepMipGreedyFallbackComponents = 0;
+    int sweepMipCycleCutsAdded = 0;
+    bool sweepMipUsedHighs = false;
+    bool intervalSolverUsedHighs = false;
+    bool intervalSolverOptimal = false;
+    int intervalCoordinationRounds = 0;
+    int intervalHardConflictsResolved = 0;
 };
 
 struct SmeshMeshingResult

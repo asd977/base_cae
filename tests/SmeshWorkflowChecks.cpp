@@ -3634,6 +3634,354 @@ static void checkPhase1And2Upgrades(const QTemporaryDir& work)
     }
 }
 
+static void checkHighsCoordinationEdgeCases(const QTemporaryDir& work)
+{
+    auto makePentagonPrism = [](const std::vector<gp_Pnt>& pts, double dz) -> TopoDS_Shape {
+        BRepBuilderAPI_MakePolygon poly;
+        for (const gp_Pnt& p : pts)
+            poly.Add(p);
+        poly.Close();
+        TopoDS_Face face = BRepBuilderAPI_MakeFace(poly.Wire()).Face();
+        return BRepPrimAPI_MakePrism(face, gp_Vec(0.0, 0.0, dz)).Shape();
+    };
+
+    auto countCellTypes = [](vtkUnstructuredGrid* grid, int& hex, int& prism, int& tet, int& pyr) {
+        hex = prism = tet = pyr = 0;
+        for (vtkIdType ci = 0; ci < grid->GetNumberOfCells(); ++ci) {
+            const auto t = grid->GetCellType(ci);
+            if (t == VTK_HEXAHEDRON) ++hex;
+            else if (t == VTK_WEDGE) ++prism;
+            else if (t == VTK_TETRA) ++tet;
+            else if (t == VTK_PYRAMID) ++pyr;
+        }
+    };
+
+    const std::vector<gp_Pnt> leftPent = {
+        {0.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {-8.0, 12.0, 0.0}, {-14.0, 5.0, 0.0}, {-8.0, -2.0, 0.0}
+    };
+    const std::vector<gp_Pnt> midPent = {
+        {0.0, 0.0, 0.0}, {8.0, -2.0, 0.0}, {12.0, 5.0, 0.0}, {8.0, 12.0, 0.0}, {0.0, 10.0, 0.0}
+    };
+
+    // Test F.1: Fixed non-shared vertical edge (10 layers) on Solid 1 vs Recommended (3 layers) on Solid 2.
+    // HiGHS #1 must keep both compatible; HiGHS #2 must lift Solid 2 from 3 to 10 layers.
+    {
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, makePentagonPrism(leftPent, 30.0));
+        b.Add(comp, makePentagonPrism(midPent, 30.0));
+
+        const QString brepPath = work.filePath(QStringLiteral("test_f1_fixed_vs_rec.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()), "Write brep failed for Test F.1");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 10.0;
+        req.lenMin = 0.5;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("workflow");
+
+        SmeshSubmeshSettings edgeFix;
+        edgeFix.uuid = QStringLiteral("f1-edge-fix");
+        edgeFix.parentUuid = req.workflow.meshUuid;
+        edgeFix.name = QStringLiteral("f1-edge-fix");
+        edgeFix.dimension = 1;
+        const int leftVertEdge = edgeAt(comp, -14.0, 5.0, 15.0);
+        edgeFix.entityIds = {leftVertEdge};
+        edgeFix.entities = {reference(comp, 1, leftVertEdge)};
+        edgeFix.edgeSegments = 10;
+        edgeFix.edgeBias = 1.0;
+        req.workflow.submeshes = {edgeFix};
+
+        const auto res = generate(req);
+        int hex = 0, prism = 0, tet = 0, pyr = 0;
+        countCellTypes(res.grid, hex, prism, tet, pyr);
+        sharedNodes(res.grid);
+        check(res.regionCount == 2 && res.conformalized, "Test F.1 expected 2 conformal regions");
+        check(tet == 0 && pyr == 0 && prism > 0,
+              "Test F.1 expected both prisms swept conformally (tet==0, pyr==0)");
+        check(res.automaticPlan.sweepMipUsedHighs && res.automaticPlan.intervalSolverUsedHighs,
+              "Test F.1 expected both HiGHS solvers active");
+        check(res.automaticPlan.regions.size() == 2, "Test F.1 expected 2 planned regions");
+        for (const auto& reg : res.automaticPlan.regions) {
+            check(reg.method == SmeshAutoMethod::Sweep, "Test F.1 expected both regions swept");
+            check(reg.reason.contains(QStringLiteral("10 层")),
+                  "Test F.1 expected recommended region adjusted to match fixed 10 layers");
+        }
+        std::cout << "PASS [Test F.1 - Fixed vs Recommended]: both swept at 10 layers, prism="
+                  << prism << ", optimal=" << res.automaticPlan.intervalSolverOptimal << std::endl;
+    }
+
+    // Test F.2: Indirect 3-solid hard conflict (Solid 1 fixed=8 -- Solid 2 free -- Solid 3 fixed=12).
+    // Hard constraints MUST NEVER relax to average 10; conflict must be flagged & resolved cleanly.
+    {
+        BRepBuilderAPI_MakePolygon midHexPoly;
+        // Build 3 side-by-side pentagonal prisms in X so A touches B (at x=0) and B touches C (at x=14), A & C disjoint.
+        const std::vector<gp_Pnt> p1 = {
+            {0.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {-10.0, 14.0, 0.0}, {-18.0, 5.0, 0.0}, {-10.0, -4.0, 0.0}
+        };
+        const std::vector<gp_Pnt> p2 = {
+            {0.0, 0.0, 0.0}, {10.0, -2.0, 0.0}, {16.0, 2.0, 0.0}, {16.0, 8.0, 0.0}, {0.0, 10.0, 0.0}
+        };
+        const std::vector<gp_Pnt> p3 = {
+            {16.0, 2.0, 0.0}, {22.0, 1.0, 0.0}, {25.0, 5.0, 0.0}, {22.0, 9.0, 0.0}, {16.0, 8.0, 0.0}
+        };
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, makePentagonPrism(p1, 24.0));
+        b.Add(comp, makePentagonPrism(p2, 24.0));
+        b.Add(comp, makePentagonPrism(p3, 24.0));
+
+        const QString brepPath = work.filePath(QStringLiteral("test_f2_hard_conflict.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()), "Write brep failed for Test F.2");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 8.0;
+        req.lenMin = 0.4;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("workflow");
+
+        const int eA = edgeAt(comp, -18.0, 5.0, 12.0);
+        const int eC = edgeAt(comp, 25.0, 5.0, 12.0);
+        SmeshSubmeshSettings fixA;
+        fixA.uuid = QStringLiteral("f2-fixA");
+        fixA.parentUuid = req.workflow.meshUuid;
+        fixA.name = QStringLiteral("f2-fixA");
+        fixA.dimension = 1;
+        fixA.entityIds = {eA};
+        fixA.entities = {reference(comp, 1, eA)};
+        fixA.edgeSegments = 8;
+        fixA.edgeBias = 1.0;
+
+        SmeshSubmeshSettings fixC;
+        fixC.uuid = QStringLiteral("f2-fixC");
+        fixC.parentUuid = req.workflow.meshUuid;
+        fixC.name = QStringLiteral("f2-fixC");
+        fixC.dimension = 1;
+        fixC.entityIds = {eC};
+        fixC.entities = {reference(comp, 1, eC)};
+        fixC.edgeSegments = 12;
+        fixC.edgeBias = 1.0;
+
+        req.workflow.submeshes = {fixA, fixC};
+
+        const auto res = generate(req);
+        sharedNodes(res.grid);
+        check(res.regionCount == 3 && res.conformalized, "Test F.2 expected 3 conformal regions");
+        check(res.minScaledJacobian > 0.0, "Test F.2 expected positive Jacobian");
+        check(res.automaticPlan.intervalHardConflictsResolved >= 1,
+              "Test F.2 expected intervalHardConflictsResolved >= 1");
+        check(plannedMethod(res.automaticPlan, 1) == SmeshAutoMethod::Sweep,
+              "Test F.2 expected largest Solid 1 to remain swept");
+        for (const auto& reg : res.automaticPlan.regions) {
+            check(!reg.reason.contains(QStringLiteral("10 层")),
+                  "Test F.2 hard conflict 8 vs 12 MUST NEVER relax to average 10");
+            if (reg.regionId == 1) {
+                check(reg.reason.contains(QStringLiteral("8 层")),
+                      "Test F.2 Solid 1 must preserve exact hard constraint of 8 layers");
+            }
+        }
+        std::cout << "PASS [Test F.2 - Hard Conflict 8 vs 12]: hardConflictsResolved="
+                  << res.automaticPlan.intervalHardConflictsResolved
+                  << ", rounds=" << res.automaticPlan.intervalCoordinationRounds
+                  << ", tets=" << res.tetrahedra << ", prisms=" << res.prisms << std::endl;
+    }
+
+    // Test F.3: Split vertical chains are NOT prematurely locked.
+    // Solid 1 (tall prism x<=0, z=0..40) shares x=0 face with stacked Solid 2 (z=0..20) & Solid 3 (z=20..40).
+    // Fixing Solid 2 non-shared edge to 5 layers must let HiGHS #2 adjust Solid 1's lower split edge to 5!
+    {
+        const std::vector<gp_Pnt> tallPts = {
+            {0.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {-8.0, 12.0, 0.0}, {-12.0, 5.0, 0.0}, {-8.0, -2.0, 0.0}
+        };
+        const std::vector<gp_Pnt> lowPts = {
+            {0.0, 0.0, 0.0}, {8.0, -2.0, 0.0}, {12.0, 5.0, 0.0}, {8.0, 12.0, 0.0}, {0.0, 10.0, 0.0}
+        };
+        const std::vector<gp_Pnt> highPts = {
+            {0.0, 0.0, 20.0}, {8.0, -2.0, 20.0}, {12.0, 5.0, 20.0}, {8.0, 12.0, 20.0}, {0.0, 10.0, 20.0}
+        };
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, makePentagonPrism(tallPts, 40.0));
+        b.Add(comp, makePentagonPrism(lowPts, 20.0));
+        b.Add(comp, makePentagonPrism(highPts, 20.0));
+
+        const QString brepPath = work.filePath(QStringLiteral("test_f3_split_chain_free.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()), "Write brep failed for Test F.3");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 7.0;
+        req.lenMin = 0.5;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("workflow");
+
+        SmeshSubmeshSettings lowEdgeFix;
+        lowEdgeFix.uuid = QStringLiteral("f3-low-fix");
+        lowEdgeFix.parentUuid = req.workflow.meshUuid;
+        lowEdgeFix.name = QStringLiteral("f3-low-fix");
+        lowEdgeFix.dimension = 1;
+        const int lowRightEdge = edgeAt(comp, 12.0, 5.0, 10.0);
+        lowEdgeFix.entityIds = {lowRightEdge};
+        lowEdgeFix.entities = {reference(comp, 1, lowRightEdge)};
+        lowEdgeFix.edgeSegments = 5;
+        lowEdgeFix.edgeBias = 1.0;
+        req.workflow.submeshes = {lowEdgeFix};
+
+        const auto res = generate(req);
+        int hex = 0, prism = 0, tet = 0, pyr = 0;
+        countCellTypes(res.grid, hex, prism, tet, pyr);
+        sharedNodes(res.grid);
+        check(res.regionCount == 3 && res.conformalized, "Test F.3 expected 3 conformal regions");
+        check(tet == 0 && pyr == 0 && prism > 0,
+              "Test F.3 expected split-vertical chain unlocked so all 3 prisms sweep conformally (tet==0)");
+        check(plannedMethod(res.automaticPlan, 1) == SmeshAutoMethod::Sweep &&
+                  plannedMethod(res.automaticPlan, 2) == SmeshAutoMethod::Sweep &&
+                  plannedMethod(res.automaticPlan, 3) == SmeshAutoMethod::Sweep,
+              "Test F.3 expected all 3 regions swept");
+        std::cout << "PASS [Test F.3 - Split Chain Unlocked]: prism=" << prism
+                  << ", tet=" << tet << ", minJac=" << res.minScaledJacobian << std::endl;
+    }
+
+    // Test F.4: Solver unit tests (required priority, greedy cycle avoidance, IntervalStatus::Infeasible).
+    {
+        using namespace SmeshSweepMipSolver;
+        std::vector<SweepMipSolid> reqSolids(2);
+        reqSolids[0].solidId = 1;
+        reqSolids[0].volume = 1000.0;
+        reqSolids[0].required = false;
+        reqSolids[0].options.push_back({1, 2, 10.0, QVector3D(0, 0, 1)});
+        reqSolids[1].solidId = 2;
+        reqSolids[1].volume = 10.0;
+        reqSolids[1].required = true;
+        reqSolids[1].options.push_back({3, 4, 1.0, QVector3D(1, 0, 0)});
+        const auto resReq = solve(reqSolids, {{0, 0, 1, 0}}, {});
+        check(resReq.usedHighs && resReq.chosenOptionBySolidId.count(2) == 1 &&
+                  resReq.chosenOptionBySolidId.count(1) == 0,
+              "Test F.4.1 expected required=true solid to beat larger optional solid");
+
+        // Greedy fallback directly on a 3-solid directed cycle must remain acyclic.
+        std::vector<SweepMipSolid> cycSolids(3);
+        cycSolids[0] = {1, 100.0, false, {{10, 20, 10.0, QVector3D(1, 0, 0)}}};
+        cycSolids[1] = {2, 80.0, false, {{20, 30, 10.0, QVector3D(0, 1, 0)}}};
+        cycSolids[2] = {3, 15.0, false, {{30, 10, 10.0, QVector3D(0, 0, 1)}}};
+        std::vector<std::set<std::pair<int, int>>> emptyConf(3);
+        std::vector<std::vector<SweepMipAlignment>> emptyAlign(3);
+        std::map<int, int> greedyOut;
+        SmeshSweepMipSolver::detail::solveComponentGreedyFallback(cycSolids, {0, 1, 2}, emptyConf, emptyAlign, {}, {}, greedyOut);
+        check(greedyOut.size() == 2,
+              "Test F.4.2 expected greedy fallback on 3-cycle to break cycle by dropping 1 solid");
+
+        // IntervalSolver infeasible fixed sum constraints: x=4 (fixed), y=4 (fixed), x+y=z (fixed 5).
+        using namespace SmeshIntervalSolver;
+        std::vector<IntervalVariable> badVars(3);
+        badVars[0] = {0, 4.0, 1, 100, true};
+        badVars[1] = {1, 4.0, 1, 100, true};
+        badVars[2] = {2, 5.0, 1, 100, true};
+        const auto badRes = solve(badVars, {{2, {0, 1}}});
+        check(!badRes.solved && badRes.status == IntervalStatus::Infeasible,
+              "Test F.4.3 expected IntervalStatus::Infeasible on conflicting sum constraint");
+
+        std::vector<IntervalVariable> okVars(3);
+        okVars[0] = {0, 4.0, 1, 100, true};
+        okVars[1] = {1, 3.0, 1, 100, false};
+        okVars[2] = {2, 9.0, 2, 100, false};
+        const auto okRes = solve(okVars, {{2, {0, 1}}});
+        check(okRes.solved && okRes.optimal && okRes.status == IntervalStatus::Solved &&
+                  okRes.values[0] + okRes.values[1] == okRes.values[2],
+              "Test F.4.4 expected IntervalStatus::Solved & optimal on feasible sum constraint");
+
+        std::cout << "PASS [Test F.4 - Solver Unit Contracts]: requiredPriority=ok, greedyCycleCut=ok, intervalStatus=ok"
+                  << std::endl;
+    }
+
+    // Test F.5: >90-degree (120-deg) bent pentagonal duct cap-to-cap sweep (alignment cos(60)=0.50 < 0.70).
+    // Planner and SMESHBridge must agree that cap-to-cap connections are valid without arbitrary 0.70 angle limit.
+    {
+        constexpr double kPi = 3.14159265358979323846;
+        BRepBuilderAPI_MakePolygon basePoly;
+        for (int i = 0; i < 5; ++i) {
+            const double ang = 2.0 * kPi * double(i) / 5.0;
+            basePoly.Add(gp_Pnt(15.0 + 3.0 * std::cos(ang), 3.0 * std::sin(ang), 0.0));
+        }
+        basePoly.Close();
+        const TopoDS_Face baseFace = BRepBuilderAPI_MakeFace(basePoly.Wire()).Face();
+        const TopoDS_Shape leg1 = BRepPrimAPI_MakePrism(baseFace, gp_Vec(0.0, 0.0, 20.0)).Shape();
+
+        gp_Trsf lift;
+        lift.SetTranslation(gp_Vec(0.0, 0.0, 20.0));
+        const TopoDS_Face elbowStart = TopoDS::Face(baseFace.Moved(TopLoc_Location(lift)));
+        const gp_Ax1 revolAxis(gp_Pnt(0.0, 0.0, 20.0), gp_Dir(0.0, -1.0, 0.0));
+        const double bendAngle = 120.0 * kPi / 180.0;
+        const TopoDS_Shape elbow = BRepPrimAPI_MakeRevol(elbowStart, revolAxis, bendAngle).Shape();
+
+        gp_Trsf rotEnd;
+        rotEnd.SetRotation(revolAxis, bendAngle);
+        const TopoDS_Face elbowEnd = TopoDS::Face(elbowStart.Moved(TopLoc_Location(rotEnd)));
+        // With axis (0,-1,0), +Z revolves to (-sin(bendAngle), 0, cos(bendAngle)).
+        const gp_Vec outDir(-20.0 * std::sin(bendAngle), 0.0, 20.0 * std::cos(bendAngle));
+        const TopoDS_Shape leg2 = BRepPrimAPI_MakePrism(elbowEnd, outDir).Shape();
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, leg1);
+        b.Add(comp, elbow);
+        b.Add(comp, leg2);
+
+        const QString brepPath = work.filePath(QStringLiteral("test_f5_bend120_duct.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()), "Write brep failed for Test F.5");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = false;
+        req.lenMax = 3.0;
+        req.lenMin = 0.2;
+        req.exportVtk = false;
+        req.exportNas = false;
+
+        const auto res = generate(req);
+        int hex = 0, prism = 0, tet = 0, pyr = 0;
+        countCellTypes(res.grid, hex, prism, tet, pyr);
+        sharedNodes(res.grid);
+        check(res.regionCount == 3 && res.conformalized, "Test F.5 expected 3 conformal regions");
+        check(tet == 0 && pyr == 0 && prism > 0 && res.minScaledJacobian > 0.0,
+              "Test F.5 expected 120-deg bent pentagonal duct to sweep all 3 regions cleanly (tet==0, pyr==0)");
+        std::cout << "PASS [Test F.5 - 120-deg Cap-to-Cap Bend]: prism=" << prism
+                  << ", tet=" << tet << ", minJac=" << res.minScaledJacobian << std::endl;
+    }
+}
+
 static void checkImmediateNativeCancellation(const QTemporaryDir& work)
 {
     TopoDS_Shape plate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 120.0, 120.0, 12.0).Shape();
@@ -4017,6 +4365,7 @@ int main(int argc,char** argv)
         checkDomainClassifierAndIncrementalScheduling(work);
         checkConformalMultiDomainSmallCases(work);
         checkPhase1And2Upgrades(work);
+        checkHighsCoordinationEdgeCases(work);
         checkAagFeatureClassification();
         checkImmediateNativeCancellation(work);
         return 0;

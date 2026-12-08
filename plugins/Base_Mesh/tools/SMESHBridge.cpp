@@ -4942,6 +4942,21 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             }
             const bool aCap = interfaceFace.IsSame(a.source) || interfaceFace.IsSame(a.target);
             const bool bCap = interfaceFace.IsSame(b.source) || interfaceFace.IsSame(b.target);
+            if (aCap != bCap)
+                throw std::runtime_error("Adjacent sweep volumes V" + std::to_string(a.label) +
+                    " [original solid=" + std::to_string(a.original) + "] and V" +
+                    std::to_string(b.label) + " [original solid=" + std::to_string(b.original) +
+                    "] mix cap and side faces across their shared face; "
+                    "orient the sweep consistently or mesh one as Tet");
+            if (aCap)
+            {
+                if (interfaceFace.IsSame(a.target) && interfaceFace.IsSame(b.target))
+                    throw std::runtime_error("Adjacent sweep volumes V" + std::to_string(a.label) +
+                        " [original solid=" + std::to_string(a.original) + "] and V" +
+                        std::to_string(b.label) + " [original solid=" + std::to_string(b.original) +
+                        "] both end on the same shared cap; reverse one sweep or mesh one as Tet");
+                continue;
+            }
             const gp_Vec aDir = sweepDisplacement(a);
             const gp_Vec bDir = sweepDisplacement(b);
             const double lengths = aDir.Magnitude() * bDir.Magnitude();
@@ -4950,11 +4965,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                          std::to_string(a.label) + " [original solid=" + std::to_string(a.original) + "] and V" +
                                          std::to_string(b.label) + " [original solid=" + std::to_string(b.original) + "]");
             const double alignment = std::abs(aDir.Dot(bDir)) / lengths;
-            if (alignment < 0.70 || aCap != bCap)
+            if (alignment < 0.70)
                 throw std::runtime_error("Adjacent sweep volumes V" + std::to_string(a.label) +
                     " [original solid=" + std::to_string(a.original) + "] and V" +
                     std::to_string(b.label) + " [original solid=" + std::to_string(b.original) +
-                    "] have incompatible directions across their shared face; "
+                    "] have incompatible directions across their shared side face; "
                     "use the same sweep axis for connected volumes or mesh one as Tet");
         }
         // Use only the CAD topology returned by the native OCC Partition.

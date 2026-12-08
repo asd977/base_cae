@@ -2502,9 +2502,26 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             automaticPlan = SmeshAutoPlanner::plan(planner, request, sweeps, &plannedEdgeSegments);
             automaticPlan.elapsedMs = preparation.elapsed();
             automaticPlan.simplifiedTopologyPreview = info.simplifiedTopologyPreview;
-            if (!request.previewAutomaticPlan && request.progress)
+            if (!request.previewAutomaticPlan && request.progress) {
                 request.progress(QStringLiteral("已完成 %1 个区域的网格方案识别。")
                     .arg(automaticPlan.regions.size()));
+                if (automaticPlan.sweepMipHighsComponents > 0 ||
+                    automaticPlan.sweepMipGreedyFallbackComponents > 0 ||
+                    automaticPlan.intervalHardConflictsResolved > 0) {
+                    request.progress(QStringLiteral(
+                        "HiGHS 规划诊断：扫掠分量 %1（MIP %2，最优 %3，超时 %4，贪心回退 %5，破环约束 %6），"
+                        "分段协调轮次 %7（%8），硬约束冲突消解 %9。")
+                        .arg(automaticPlan.sweepMipComponentsSolved)
+                        .arg(automaticPlan.sweepMipHighsComponents)
+                        .arg(automaticPlan.sweepMipOptimalComponents)
+                        .arg(automaticPlan.sweepMipTimeLimitComponents)
+                        .arg(automaticPlan.sweepMipGreedyFallbackComponents)
+                        .arg(automaticPlan.sweepMipCycleCutsAdded)
+                        .arg(automaticPlan.intervalCoordinationRounds)
+                        .arg(automaticPlan.intervalSolverOptimal ? QStringLiteral("最优") : QStringLiteral("可行/回退"))
+                        .arg(automaticPlan.intervalHardConflictsResolved));
+                }
+            }
             if (request.previewAutomaticPlan) {
                 TopTools_IndexedMapOfShape planSolids;
                 TopExp::MapShapes(info.meshShape, TopAbs_SOLID, planSolids);
