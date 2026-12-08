@@ -1845,6 +1845,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             for (int v = 0; v < nVars; ++v)
                 compVars[varUf.find(v)].push_back(v);
             for (const auto& kv : compVars) {
+                if (cancelled() || elapsed.elapsed() >= planBudgetMs)
+                    break;
                 if (brokenCompRoots.count(kv.first))
                     continue;
                 bool interesting = false;
@@ -1872,7 +1874,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     if (!ssc.partVarIds.empty())
                         subSum.push_back(std::move(ssc));
                 }
-                const auto subRes = SmeshIntervalSolver::solve(subVars, subSum, 0.10);
+                const double subSec = std::max(0.02, std::min(0.10, double(planBudgetMs - elapsed.elapsed()) * 0.001));
+                const auto subRes = SmeshIntervalSolver::solve(subVars, subSum, subSec);
                 if (!subRes.solved && subRes.status == SmeshIntervalSolver::IntervalStatus::Infeasible)
                     brokenCompRoots.insert(kv.first);
             }
@@ -1972,7 +1975,7 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
 
             const double remBudgetSec = std::max(0.25, double(planBudgetMs - elapsed.elapsed()) * 0.001);
             const auto mipRes = SmeshSweepMipSolver::solve(
-                mipSolids, conflicts, alignments, 0.25, std::min(2.0, remBudgetSec), extraNoGoodCuts);
+                mipSolids, conflicts, alignments, 0.25, std::min(2.0, remBudgetSec), extraNoGoodCuts, cancelled);
             report.sweepMipComponentsSolved = mipRes.componentsSolved;
             report.sweepMipHighsComponents = mipRes.mipComponents;
             report.sweepMipOptimalComponents = mipRes.optimalComponents;
@@ -2065,13 +2068,16 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 std::sort(dropOrder.begin(), dropOrder.end(), lowestPriorityFirst);
                 QList<int> surviving = sweepIds;
                 for (int dropId : dropOrder) {
+                    if (cancelled() || elapsed.elapsed() >= planBudgetMs)
+                        break;
                     surviving.removeOne(dropId);
                     chosenSweepOpts.remove(dropId);
                     states[dropId].committedSweep = false;
                     states[dropId].reason = QStringLiteral("边分段整数协调超时且初始分段不兼容，已局部降级为四面体。");
                     IntervalBuildData sbd = buildIntervalProblem(surviving);
                     if (!sbd.hasHardConflict) {
-                        const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, 0.30);
+                        const double subSec = std::max(0.02, std::min(0.30, double(planBudgetMs - elapsed.elapsed()) * 0.001));
+                        const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, subSec);
                         if (sres.solved) {
                             report.intervalSolverUsedHighs = sres.usedHighs;
                             report.intervalSolverOptimal = sres.optimal;
@@ -2088,7 +2094,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 ++report.intervalHardConflictsResolved;
 
             const QVector<QList<int>> conflictGroups = findConflictingSolidGroups(sweepIds, bd);
-            if (round + 1 < kMaxCoordRounds && !conflictGroups.isEmpty()) {
+            if (round + 1 < kMaxCoordRounds && !conflictGroups.isEmpty() &&
+                !cancelled() && elapsed.elapsed() < planBudgetMs) {
                 bool addedCut = false;
                 for (const QList<int>& grp : conflictGroups) {
                     SmeshSweepMipSolver::SweepMipNoGoodCut cut;
@@ -2109,10 +2116,11 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             // Final fallback: independently degrade lowest-priority solid from EVERY broken group
             // until all remaining sweeps solve cleanly and pass invariant validation.
             QList<int> surviving = sweepIds;
-            while (!surviving.isEmpty()) {
+            while (!surviving.isEmpty() && !cancelled()) {
                 IntervalBuildData sbd = buildIntervalProblem(surviving);
                 if (!sbd.hasHardConflict) {
-                    const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, 0.25);
+                    const double subSec = std::max(0.02, std::min(0.25, double(planBudgetMs - elapsed.elapsed()) * 0.001));
+                    const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, subSec);
                     if (sres.solved) {
                         report.intervalSolverUsedHighs = sres.usedHighs;
                         report.intervalSolverOptimal = sres.optimal;
@@ -2121,6 +2129,8 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                             break;
                     }
                 }
+                if (elapsed.elapsed() >= planBudgetMs)
+                    break;
                 QVector<QList<int>> groups = findConflictingSolidGroups(surviving, sbd);
                 if (groups.isEmpty())
                     groups.push_back(surviving);
@@ -2148,9 +2158,18 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
         QList<int> finalSweepIds = chosenSweepOpts.keys();
         std::sort(finalSweepIds.begin(), finalSweepIds.end());
         while (!finalSweepIds.isEmpty() && !currentIntervalsValid(finalSweepIds)) {
+            if (cancelled()) {
+                for (int sid : finalSweepIds) {
+                    chosenSweepOpts.remove(sid);
+                    states[sid].committedSweep = false;
+                    states[sid].reason = QStringLiteral("网格规划已取消。");
+                }
+                break;
+            }
             IntervalBuildData gbd = buildIntervalProblem(finalSweepIds);
             if (!gbd.hasHardConflict) {
-                const auto gres = SmeshIntervalSolver::solve(gbd.ivVars, gbd.sumConstraints, 0.25);
+                const double subSec = std::max(0.02, std::min(0.25, double(planBudgetMs - elapsed.elapsed()) * 0.001));
+                const auto gres = SmeshIntervalSolver::solve(gbd.ivVars, gbd.sumConstraints, subSec);
                 if (gres.solved) {
                     report.intervalSolverUsedHighs = gres.usedHighs;
                     report.intervalSolverOptimal = gres.optimal;
@@ -2179,10 +2198,11 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
             }
             if (!droppedAny)
                 break;
-            if (!finalSweepIds.isEmpty()) {
+            if (!finalSweepIds.isEmpty() && !cancelled()) {
                 IntervalBuildData sbd = buildIntervalProblem(finalSweepIds);
                 if (!sbd.hasHardConflict) {
-                    const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, 0.25);
+                    const double subSec = std::max(0.02, std::min(0.25, double(planBudgetMs - elapsed.elapsed()) * 0.001));
+                    const auto sres = SmeshIntervalSolver::solve(sbd.ivVars, sbd.sumConstraints, subSec);
                     if (sres.solved) {
                         report.intervalSolverUsedHighs = sres.usedHighs;
                         report.intervalSolverOptimal = sres.optimal;

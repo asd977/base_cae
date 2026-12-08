@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -309,7 +310,8 @@ inline SweepMipResult solve(
     const std::vector<SweepMipAlignment>& alignments,
     double timeLimitSec = 0.25,
     double totalTimeBudgetSec = 2.0,
-    const std::vector<SweepMipNoGoodCut>& extraNoGoodCuts = {})
+    const std::vector<SweepMipNoGoodCut>& extraNoGoodCuts = {},
+    const std::function<bool()>& cancelled = {})
 {
     SweepMipResult result;
     const int n = int(solids.size());
@@ -364,6 +366,8 @@ inline SweepMipResult solve(
     std::vector<int> globalToLocal(std::size_t(n), -1);
 
     for (const auto& kv : components) {
+        if (cancelled && cancelled())
+            break;
         const auto& members = kv.second;
         ++result.componentsSolved;
         if (members.size() == 1) {
@@ -412,12 +416,10 @@ inline SweepMipResult solve(
         for (int li = 0; li < compSize; ++li)
             globalToLocal[std::size_t(members[std::size_t(li)])] = li;
 
-        double maxNonReqSum = 0.0;
+        double maxBaseSum = 0.0;
         for (int li = 0; li < compSize; ++li) {
             const int g = members[std::size_t(li)];
             const auto& s = solids[std::size_t(g)];
-            if (s.required)
-                continue;
             const double volW = (std::isfinite(s.volume) && s.volume > 0.0)
                 ? std::clamp(s.volume / medianVol, 0.25, 40.0)
                 : 1.0;
@@ -426,7 +428,7 @@ inline SweepMipResult solve(
                 const double clampedScore = std::clamp(s.options[std::size_t(k)].baseScore, -1000.0, 1000.0);
                 bestOptScore = std::max(bestOptScore, volW * (100.0 + 0.05 * clampedScore));
             }
-            maxNonReqSum += bestOptScore;
+            maxBaseSum += bestOptScore;
         }
         double maxAlignSum = 0.0;
         if (compSize <= 64) {
@@ -450,7 +452,7 @@ inline SweepMipResult solve(
                 maxAlignSum += 0.02 * std::min(wA, wB) * al.dot;
             }
         }
-        const double reqPriorityBoost = maxNonReqSum + maxAlignSum + 1000.0;
+        const double reqPriorityBoost = maxBaseSum + maxAlignSum + 1000.0;
 
         Highs highs;
         highs.setOptionValue("output_flag", false);
@@ -574,6 +576,10 @@ inline SweepMipResult solve(
 
         // Solve + lazy directed sweep-dependency cycle cut loop
         for (int iter = 0; iter < 16; ++iter) {
+            if (cancelled && cancelled()) {
+                mipSolved = false;
+                break;
+            }
             const double usedSec = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - startTime).count();
             const double remSec = totalBudget - usedSec;

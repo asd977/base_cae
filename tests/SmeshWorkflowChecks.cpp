@@ -4119,11 +4119,14 @@ static void checkHighsCoordinationEdgeCases(const QTemporaryDir& work)
                   << res.prisms << ", minJac=" << res.minScaledJacobian << std::endl;
     }
 
-    // Test F.8: Strict dynamic priority for required=true solid against 30 large conflicting ordinary solids.
+    // Test F.8a & F.8b: Mathematically strict lexicographic required priority
+    // (a) beats >1.0e5 cumulative ordinary score; (b) 2 small required solids beat 1 large required solid.
     {
         using namespace SmeshSweepMipSolver;
-        std::vector<SweepMipSolid> solids(31);
+        // F.8a: medianVol = 1.0 so 30 large ordinary solids get volW = 40.0 and total ~126,000 > 1.0e5.
+        std::vector<SweepMipSolid> solids(62);
         std::vector<SweepMipConflict> conflicts;
+        std::vector<SweepMipAlignment> links;
         solids[0].solidId = 100;
         solids[0].volume = 1.0;
         solids[0].required = true;
@@ -4135,11 +4138,34 @@ static void checkHighsCoordinationEdgeCases(const QTemporaryDir& work)
             solids[std::size_t(i)].options.push_back({10 + 2 * i, 11 + 2 * i, 100.0, QVector3D(1, 0, 0)});
             conflicts.push_back({0, 0, i, 0});
         }
-        const auto res = solve(solids, conflicts, {});
-        check(res.usedHighs && res.chosenOptionBySolidId.count(100) == 1 &&
-                  res.chosenOptionBySolidId.size() == 1,
-              "Test F.8 expected required small solid to strictly dominate 30 large conflicting solids");
-        std::cout << "PASS [Test F.8 - Strict Dynamic Required Priority]: chosen=1 (required small solid)"
+        for (int a = 31; a < 62; ++a) {
+            solids[std::size_t(a)].solidId = 1000 + a;
+            solids[std::size_t(a)].volume = 1.0;
+            solids[std::size_t(a)].required = false;
+            solids[std::size_t(a)].options.push_back({200 + 2 * a, 201 + 2 * a, 1.0, QVector3D(0, 1, 0)});
+            links.push_back({1, 0, a, 0, 0.5});
+        }
+        const auto resA = solve(solids, conflicts, links);
+        check(resA.usedHighs && resA.chosenOptionBySolidId.count(100) == 1,
+              "Test F.8a expected required small solid to beat >1.0e5 total ordinary score");
+        for (int i = 1; i <= 30; ++i) {
+            check(resA.chosenOptionBySolidId.count(i) == 0,
+                  "Test F.8a conflicting large ordinary solids must not displace required solid");
+        }
+
+        // F.8b: 3 mutually conflicting required solids (1 large R1 vs 2 small R2 & R3) -> must keep 2 over 1.
+        std::vector<SweepMipSolid> req3(3);
+        req3[0] = {1, 1000.0, true, {{1, 2, 100.0, QVector3D(0, 0, 1)}}};
+        req3[1] = {2, 1.0, true, {{3, 4, 1.0, QVector3D(1, 0, 0)}}};
+        req3[2] = {3, 1.0, true, {{5, 6, 1.0, QVector3D(0, 1, 0)}}};
+        const auto resB = solve(req3, {{0, 0, 1, 0}, {0, 0, 2, 0}}, {});
+        check(resB.usedHighs && resB.chosenOptionBySolidId.size() == 2 &&
+                  resB.chosenOptionBySolidId.count(2) == 1 &&
+                  resB.chosenOptionBySolidId.count(3) == 1 &&
+                  resB.chosenOptionBySolidId.count(1) == 0,
+              "Test F.8b expected 2 small required solids to strictly dominate 1 large required solid");
+
+        std::cout << "PASS [Test F.8 - Strict Lexicographic Required Priority]: F8a(>126k)=ok, F8b(2_vs_1)=ok"
                   << std::endl;
     }
 }
