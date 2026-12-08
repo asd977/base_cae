@@ -3980,6 +3980,168 @@ static void checkHighsCoordinationEdgeCases(const QTemporaryDir& work)
         std::cout << "PASS [Test F.5 - 120-deg Cap-to-Cap Bend]: prism=" << prism
                   << ", tet=" << tet << ", minJac=" << res.minScaledJacobian << std::endl;
     }
+
+    // Test F.6: Two independent simultaneous conflict components in one assembly.
+    // Component 1 (y=0): explicit hard conflict (A1 fixed=8 -- B1 free -- C1 fixed=12).
+    // Component 2 (y=60): pure sumConstraint infeasibility (A2 z=0..40 fixed=8 touching B2 z=0..20 fixed=6 & C2 z=20..40 fixed=6).
+    // Both components must be resolved cleanly with valid invariants and zero relaxation.
+    {
+        const std::vector<gp_Pnt> c1p1 = {
+            {0.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {-10.0, 14.0, 0.0}, {-18.0, 5.0, 0.0}, {-10.0, -4.0, 0.0}
+        };
+        const std::vector<gp_Pnt> c1p2 = {
+            {0.0, 0.0, 0.0}, {10.0, -2.0, 0.0}, {16.0, 2.0, 0.0}, {16.0, 8.0, 0.0}, {0.0, 10.0, 0.0}
+        };
+        const std::vector<gp_Pnt> c1p3 = {
+            {16.0, 2.0, 0.0}, {22.0, 1.0, 0.0}, {25.0, 5.0, 0.0}, {22.0, 9.0, 0.0}, {16.0, 8.0, 0.0}
+        };
+
+        const std::vector<gp_Pnt> c2a = {
+            {0.0, 60.0, 0.0}, {0.0, 70.0, 0.0}, {-10.0, 74.0, 0.0}, {-18.0, 65.0, 0.0}, {-10.0, 56.0, 0.0}
+        };
+        const std::vector<gp_Pnt> c2bLow = {
+            {0.0, 60.0, 0.0}, {8.0, 58.0, 0.0}, {12.0, 65.0, 0.0}, {8.0, 72.0, 0.0}, {0.0, 70.0, 0.0}
+        };
+        const std::vector<gp_Pnt> c2bHigh = {
+            {0.0, 60.0, 20.0}, {8.0, 58.0, 20.0}, {12.0, 65.0, 20.0}, {8.0, 72.0, 20.0}, {0.0, 70.0, 20.0}
+        };
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, makePentagonPrism(c1p1, 24.0));
+        b.Add(comp, makePentagonPrism(c1p2, 24.0));
+        b.Add(comp, makePentagonPrism(c1p3, 24.0));
+        b.Add(comp, makePentagonPrism(c2a, 40.0));
+        b.Add(comp, makePentagonPrism(c2bLow, 20.0));
+        b.Add(comp, makePentagonPrism(c2bHigh, 20.0));
+
+        const QString brepPath = work.filePath(QStringLiteral("test_f6_dual_conflict_comps.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()), "Write brep failed for Test F.6");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 8.0;
+        req.lenMin = 0.4;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("workflow");
+
+        auto addEdgeFix = [&](const QString& uid, int eid, int segs) {
+            SmeshSubmeshSettings es;
+            es.uuid = uid;
+            es.parentUuid = req.workflow.meshUuid;
+            es.name = uid;
+            es.dimension = 1;
+            es.entityIds = {eid};
+            es.entities = {reference(comp, 1, eid)};
+            es.edgeSegments = segs;
+            es.edgeBias = 1.0;
+            req.workflow.submeshes.push_back(es);
+        };
+        addEdgeFix(QStringLiteral("f6-eA1"), edgeAt(comp, -18.0, 5.0, 12.0), 8);
+        addEdgeFix(QStringLiteral("f6-eC1"), edgeAt(comp, 25.0, 5.0, 12.0), 12);
+        addEdgeFix(QStringLiteral("f6-eA2"), edgeAt(comp, -18.0, 65.0, 20.0), 8);
+        addEdgeFix(QStringLiteral("f6-eB2"), edgeAt(comp, 12.0, 65.0, 10.0), 6);
+        addEdgeFix(QStringLiteral("f6-eC2"), edgeAt(comp, 12.0, 65.0, 30.0), 6);
+
+        const auto res = generate(req);
+        check(res.regionCount == 6 && res.conformalized && res.minScaledJacobian > 0.0,
+              "Test F.6 expected all 6 regions conformally meshed with positive Jacobian");
+        check(res.automaticPlan.intervalHardConflictsResolved >= 1,
+              "Test F.6 expected dual conflict detection & resolution");
+        check(plannedMethod(res.automaticPlan, 1) == SmeshAutoMethod::Sweep &&
+                  plannedMethod(res.automaticPlan, 4) == SmeshAutoMethod::Sweep,
+              "Test F.6 expected largest solids in both components (1 and 4) to stay swept");
+        for (const auto& reg : res.automaticPlan.regions) {
+            if (reg.regionId == 1 || reg.regionId == 4) {
+                check(reg.reason.contains(QStringLiteral("8 层")),
+                      "Test F.6 largest solids must keep exact 8 layers");
+            }
+            check(!reg.reason.contains(QStringLiteral("10 层")),
+                  "Test F.6 hard conflict 8 vs 12 must never relax to 10");
+        }
+        std::cout << "PASS [Test F.6 - Dual Independent Conflict Components]: rounds="
+                  << res.automaticPlan.intervalCoordinationRounds
+                  << ", hardConflicts=" << res.automaticPlan.intervalHardConflictsResolved
+                  << ", prisms=" << res.prisms << ", tets=" << res.tetrahedra << std::endl;
+    }
+
+    // Test F.7: Split-vertical chain size-field recommendation sums along each logical chain (no halving).
+    {
+        const std::vector<gp_Pnt> tallPts = {
+            {0.0, 0.0, 0.0}, {0.0, 10.0, 0.0}, {-8.0, 12.0, 0.0}, {-12.0, 5.0, 0.0}, {-8.0, -2.0, 0.0}
+        };
+        const std::vector<gp_Pnt> lowPts = {
+            {0.0, 0.0, 0.0}, {8.0, -2.0, 0.0}, {12.0, 5.0, 0.0}, {8.0, 12.0, 0.0}, {0.0, 10.0, 0.0}
+        };
+        const std::vector<gp_Pnt> highPts = {
+            {0.0, 0.0, 20.0}, {8.0, -2.0, 20.0}, {12.0, 5.0, 20.0}, {8.0, 12.0, 20.0}, {0.0, 10.0, 20.0}
+        };
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, makePentagonPrism(tallPts, 40.0));
+        b.Add(comp, makePentagonPrism(lowPts, 20.0));
+        b.Add(comp, makePentagonPrism(highPts, 20.0));
+
+        const QString brepPath = work.filePath(QStringLiteral("test_f7_split_chain_sum.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()), "Write brep failed for Test F.7");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = false;
+        req.lenMax = 5.0;
+        req.lenMin = 0.5;
+        req.exportVtk = false;
+        req.exportNas = false;
+
+        const auto res = generate(req);
+        sharedNodes(res.grid);
+        check(res.regionCount == 3 && res.conformalized && res.tetrahedra == 0 && res.pyramids == 0,
+              "Test F.7 expected all 3 prisms swept conformally (tet==0)");
+        check(res.automaticPlan.regions.size() == 3 &&
+                  res.automaticPlan.regions[0].regionId == 1 &&
+                  res.automaticPlan.regions[0].reason.contains(QStringLiteral("8 层")),
+              "Test F.7 expected split vertical chains to sum to 8 layers (40/5=8), not averaged to ~6");
+        std::cout << "PASS [Test F.7 - Split Chain SizeField Sum]: tallSolid=8 layers, prism="
+                  << res.prisms << ", minJac=" << res.minScaledJacobian << std::endl;
+    }
+
+    // Test F.8: Strict dynamic priority for required=true solid against 30 large conflicting ordinary solids.
+    {
+        using namespace SmeshSweepMipSolver;
+        std::vector<SweepMipSolid> solids(31);
+        std::vector<SweepMipConflict> conflicts;
+        solids[0].solidId = 100;
+        solids[0].volume = 1.0;
+        solids[0].required = true;
+        solids[0].options.push_back({1, 2, 1.0, QVector3D(0, 0, 1)});
+        for (int i = 1; i <= 30; ++i) {
+            solids[std::size_t(i)].solidId = i;
+            solids[std::size_t(i)].volume = 1000.0;
+            solids[std::size_t(i)].required = false;
+            solids[std::size_t(i)].options.push_back({10 + 2 * i, 11 + 2 * i, 100.0, QVector3D(1, 0, 0)});
+            conflicts.push_back({0, 0, i, 0});
+        }
+        const auto res = solve(solids, conflicts, {});
+        check(res.usedHighs && res.chosenOptionBySolidId.count(100) == 1 &&
+                  res.chosenOptionBySolidId.size() == 1,
+              "Test F.8 expected required small solid to strictly dominate 30 large conflicting solids");
+        std::cout << "PASS [Test F.8 - Strict Dynamic Required Priority]: chosen=1 (required small solid)"
+                  << std::endl;
+    }
 }
 
 static void checkImmediateNativeCancellation(const QTemporaryDir& work)

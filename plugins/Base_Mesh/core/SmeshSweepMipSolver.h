@@ -412,6 +412,46 @@ inline SweepMipResult solve(
         for (int li = 0; li < compSize; ++li)
             globalToLocal[std::size_t(members[std::size_t(li)])] = li;
 
+        double maxNonReqSum = 0.0;
+        for (int li = 0; li < compSize; ++li) {
+            const int g = members[std::size_t(li)];
+            const auto& s = solids[std::size_t(g)];
+            if (s.required)
+                continue;
+            const double volW = (std::isfinite(s.volume) && s.volume > 0.0)
+                ? std::clamp(s.volume / medianVol, 0.25, 40.0)
+                : 1.0;
+            double bestOptScore = 0.0;
+            for (int k = 0; k < int(s.options.size()); ++k) {
+                const double clampedScore = std::clamp(s.options[std::size_t(k)].baseScore, -1000.0, 1000.0);
+                bestOptScore = std::max(bestOptScore, volW * (100.0 + 0.05 * clampedScore));
+            }
+            maxNonReqSum += bestOptScore;
+        }
+        double maxAlignSum = 0.0;
+        if (compSize <= 64) {
+            std::set<std::pair<int, int>> seenAlignSum;
+            for (const auto& al : alignments) {
+                if (al.dot < 0.90)
+                    continue;
+                if (al.solidIdxA < 0 || al.solidIdxA >= n || al.solidIdxB < 0 || al.solidIdxB >= n)
+                    continue;
+                const int lA = globalToLocal[std::size_t(al.solidIdxA)];
+                const int lB = globalToLocal[std::size_t(al.solidIdxB)];
+                if (lA < 0 || lB < 0 || lA == lB)
+                    continue;
+                const int lo = std::min(lA, lB), hi = std::max(lA, lB);
+                if (!seenAlignSum.insert({lo, hi}).second)
+                    continue;
+                const double wA = (solids[std::size_t(al.solidIdxA)].volume > 0.0)
+                    ? std::clamp(solids[std::size_t(al.solidIdxA)].volume / medianVol, 0.25, 40.0) : 1.0;
+                const double wB = (solids[std::size_t(al.solidIdxB)].volume > 0.0)
+                    ? std::clamp(solids[std::size_t(al.solidIdxB)].volume / medianVol, 0.25, 40.0) : 1.0;
+                maxAlignSum += 0.02 * std::min(wA, wB) * al.dot;
+            }
+        }
+        const double reqPriorityBoost = maxNonReqSum + maxAlignSum + 1000.0;
+
         Highs highs;
         highs.setOptionValue("output_flag", false);
         highs.setOptionValue("threads", 1);
@@ -426,11 +466,12 @@ inline SweepMipResult solve(
             const double volW = (std::isfinite(s.volume) && s.volume > 0.0)
                 ? std::clamp(s.volume / medianVol, 0.25, 40.0)
                 : 1.0;
-            const double priorityBoost = s.required ? 1.0e5 : 0.0;
+            const double priorityBoost = s.required ? reqPriorityBoost : 0.0;
             colOf[std::size_t(li)].resize(s.options.size(), -1);
             for (int k = 0; k < int(s.options.size()); ++k) {
                 const int col = int(colMeta.size());
-                const double obj = priorityBoost + volW * (100.0 + 0.05 * s.options[std::size_t(k)].baseScore);
+                const double clampedScore = std::clamp(s.options[std::size_t(k)].baseScore, -1000.0, 1000.0);
+                const double obj = priorityBoost + volW * (100.0 + 0.05 * clampedScore);
                 const double ub = bannedOptions.count({g, k}) ? 0.0 : 1.0;
                 highs.addCol(obj, 0.0, ub, 0, nullptr, nullptr);
                 highs.changeColIntegrality(col, HighsVarType::kInteger);

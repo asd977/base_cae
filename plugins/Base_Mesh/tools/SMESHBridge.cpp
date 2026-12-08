@@ -5418,6 +5418,80 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     std::to_string(sweeps[j].label) + "; no independent 2D remesh.");
             }
         }
+        if (preferHex)
+        {
+            struct SeamGeomCache
+            {
+                TopTools_IndexedMapOfShape sourceEdges;
+                TopTools_IndexedMapOfShape interiorSeamEdges;
+            };
+            std::vector<SeamGeomCache> seamCache(sweeps.size());
+            for (int k = 0; k < int(sweeps.size()); ++k)
+            {
+                if (sweeps[k].mappedHex || sweeps[k].radialPrism)
+                    continue;
+                TopExp::MapShapes(sweeps[k].source, TopAbs_EDGE, seamCache[k].sourceEdges);
+                TopTools_IndexedMapOfShape capEdges, capVerts, allEdges;
+                TopExp::MapShapes(sweeps[k].source, TopAbs_EDGE, capEdges);
+                TopExp::MapShapes(sweeps[k].target, TopAbs_EDGE, capEdges);
+                TopExp::MapShapes(sweeps[k].source, TopAbs_VERTEX, capVerts);
+                TopExp::MapShapes(sweeps[k].target, TopAbs_VERTEX, capVerts);
+                TopExp::MapShapes(sweeps[k].solid, TopAbs_EDGE, allEdges);
+                for (int e = 1; e <= allEdges.Extent(); ++e)
+                {
+                    const TopoDS_Edge edge = TopoDS::Edge(allEdges(e));
+                    if (BRep_Tool::Degenerated(edge) || capEdges.Contains(edge))
+                        continue;
+                    TopoDS_Vertex v1, v2;
+                    TopExp::Vertices(edge, v1, v2, true);
+                    if (v1.IsNull() || v2.IsNull())
+                        continue;
+                    if (!capVerts.Contains(v1) && !capVerts.Contains(v2))
+                        seamCache[k].interiorSeamEdges.Add(edge);
+                }
+            }
+            auto hasPath = [&](int start, int target) -> bool {
+                if (start == target) return true;
+                std::vector<bool> vis(sweeps.size(), false);
+                std::vector<int> q{start};
+                vis[start] = true;
+                for (std::size_t qi = 0; qi < q.size(); ++qi)
+                {
+                    for (int nxt : successors[q[qi]])
+                    {
+                        if (nxt == target) return true;
+                        if (!vis[nxt]) { vis[nxt] = true; q.push_back(nxt); }
+                    }
+                }
+                return false;
+            };
+            for (int j = 0; j < int(sweeps.size()); ++j)
+            {
+                if (sweeps[j].mappedHex || sweeps[j].radialPrism || seamCache[j].interiorSeamEdges.IsEmpty())
+                    continue;
+                for (int i = 0; i < int(sweeps.size()); ++i)
+                {
+                    if (i == j || sweeps[i].mappedHex || sweeps[i].radialPrism || inheritedSource[i])
+                        continue;
+                    if (std::find(successors[j].begin(), successors[j].end(), i) != successors[j].end())
+                        continue;
+                    bool sharesInteriorSeam = false;
+                    for (int e = 1; e <= seamCache[j].interiorSeamEdges.Extent(); ++e)
+                    {
+                        if (seamCache[i].sourceEdges.Contains(seamCache[j].interiorSeamEdges(e)))
+                        {
+                            sharesInteriorSeam = true;
+                            break;
+                        }
+                    }
+                    if (sharesInteriorSeam && !hasPath(i, j))
+                    {
+                        ++dependencies[i];
+                        successors[j].push_back(i);
+                    }
+                }
+            }
+        }
         for (int i = 0; i < int(sweeps.size()); ++i)
             if (!dependencies[i]) sweepOrder.push_back(i);
         for (std::size_t k = 0; k < sweepOrder.size(); ++k)
@@ -6906,59 +6980,57 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             log("[网格耗时][SMESH-MappedHex预计算] " + std::to_string(
                 std::chrono::duration_cast<std::chrono::milliseconds>(tSourceStart - tMappedStart).count()) + " ms");
             TopTools_IndexedMapOfShape repairedSourceFaces;
-            for (int sweepIndex : sweepOrder)
-            {
-                const auto& s = sweeps[sweepIndex];
-                if (s.mappedHex || s.radialPrism || s.settings.quadrangleSource != 1 ||
-                    inheritedSource[sweepIndex] || downgradedSweeps[sweepIndex] ||
-                    repairedSourceFaces.Contains(s.source))
-                {
-                    continue;
-                }
-                repairedSourceFaces.Add(s.source);
-                const bool srcComputed = runCancellableCompute(gen, *mesh, s.source, activeCancellation);
-                checkNativeCancel("cancelled during Sweep source 2D pre-compute");
-                const int srcShapeId = mesh->GetMeshDS()->ShapeToIndex(s.source);
-                const auto nsIt = nativeStructuredSources.find(srcShapeId);
-                auto* srcSub = mesh->GetSubMesh(s.source);
-                auto* srcDS = srcSub ? srcSub->GetSubMeshDS() : nullptr;
-                if (nsIt != nativeStructuredSources.end() &&
-                    (!srcComputed || !srcSub || !srcSub->IsMeshComputed() || !srcDS || srcDS->NbElements() == 0))
-                {
-                    if (srcSub)
-                        srcSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
-                    for (int hypId : nsIt->second.hypIds)
-                        (void)mesh->RemoveHypothesis(s.source, hypId);
-                    auto* fb2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
-                    auto* fbParams = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
-                    configureSweepSource(fbParams, nsIt->second.sourceSize, nsIt->second.ownerOrig);
-                    fbParams->SetQuadAllowed(true);
-                    requireHypothesis(*mesh, s.source, *fb2d, "Fallback NETGEN_1D2D on sweep source");
-                    requireHypothesis(*mesh, s.source, *fbParams, "Fallback NETGEN 2D params on sweep source");
-                    recordSweepHyp(sweepIndex, s.source, fb2d);
-                    recordSweepHyp(sweepIndex, s.source, fbParams);
-                    log("[SMESH SweepSource Fallback] V" + std::to_string(nsIt->second.label) + " " +
-                        nsIt->second.algoTag + " failed -> fell back in-place to NETGEN_2D QuadAllowed.");
-                    (void)runCancellableCompute(gen, *mesh, s.source, activeCancellation);
-                    checkNativeCancel("cancelled during fallback Sweep source 2D pre-compute");
-                }
-                const int repaired = repairConcaveSweepSourceQuads(
-                    mesh.get(), s.source, viscousSourceFaces.Contains(s.source) ? 0.01 : 0.20);
-                if (repaired > 0)
-                {
-                    log("[SMESH SweepSource Repair] Solid=" + std::to_string(s.label) +
-                        " split " + std::to_string(repaired) +
-                        " concave/degenerate 2D quads into conformal triangles before Prism_3D.");
-                }
-            }
-            const auto tPrismStart = std::chrono::steady_clock::now();
-            log("[网格耗时][SMESH-扫掠起始面与修复] " + std::to_string(
-                std::chrono::duration_cast<std::chrono::milliseconds>(tPrismStart - tSourceStart).count()) + " ms");
+            long long sourceComputeMs = 0;
+            long long prismComputeMs = 0;
             for (int sweepIndex : sweepOrder)
             {
                 const auto& s = sweeps[sweepIndex];
                 if (s.mappedHex || s.radialPrism || dependsOnTetSeed[sweepIndex] || downgradedSweeps[sweepIndex])
                     continue;
+                if (s.settings.quadrangleSource == 1 && !inheritedSource[sweepIndex] &&
+                    !repairedSourceFaces.Contains(s.source))
+                {
+                    const auto tS0 = std::chrono::steady_clock::now();
+                    repairedSourceFaces.Add(s.source);
+                    const bool srcComputed = runCancellableCompute(gen, *mesh, s.source, activeCancellation);
+                    checkNativeCancel("cancelled during Sweep source 2D pre-compute");
+                    const int srcShapeId = mesh->GetMeshDS()->ShapeToIndex(s.source);
+                    const auto nsIt = nativeStructuredSources.find(srcShapeId);
+                    auto* srcSub = mesh->GetSubMesh(s.source);
+                    auto* srcDS = srcSub ? srcSub->GetSubMeshDS() : nullptr;
+                    if (nsIt != nativeStructuredSources.end() &&
+                        (!srcComputed || !srcSub || !srcSub->IsMeshComputed() || !srcDS || srcDS->NbElements() == 0))
+                    {
+                        if (srcSub)
+                            srcSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                        for (int hypId : nsIt->second.hypIds)
+                            (void)mesh->RemoveHypothesis(s.source, hypId);
+                        auto* fb2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
+                        auto* fbParams = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
+                        configureSweepSource(fbParams, nsIt->second.sourceSize, nsIt->second.ownerOrig);
+                        fbParams->SetQuadAllowed(true);
+                        requireHypothesis(*mesh, s.source, *fb2d, "Fallback NETGEN_1D2D on sweep source");
+                        requireHypothesis(*mesh, s.source, *fbParams, "Fallback NETGEN 2D params on sweep source");
+                        recordSweepHyp(sweepIndex, s.source, fb2d);
+                        recordSweepHyp(sweepIndex, s.source, fbParams);
+                        log("[SMESH SweepSource Fallback] V" + std::to_string(nsIt->second.label) + " " +
+                            nsIt->second.algoTag + " failed -> fell back in-place to NETGEN_2D QuadAllowed.");
+                        (void)runCancellableCompute(gen, *mesh, s.source, activeCancellation);
+                        checkNativeCancel("cancelled during fallback Sweep source 2D pre-compute");
+                    }
+                    const int repaired = repairConcaveSweepSourceQuads(
+                        mesh.get(), s.source, viscousSourceFaces.Contains(s.source) ? 0.01 : 0.20);
+                    if (repaired > 0)
+                    {
+                        log("[SMESH SweepSource Repair] Solid=" + std::to_string(s.label) +
+                            " split " + std::to_string(repaired) +
+                            " concave/degenerate 2D quads into conformal triangles before Prism_3D.");
+                    }
+                    sourceComputeMs += std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - tS0).count();
+                }
+
+                const auto tP0 = std::chrono::steady_clock::now();
                 const bool computed = runCancellableCompute(gen, *mesh, s.solid, activeCancellation);
                 checkNativeCancel("cancelled during Prism_3D pre-compute");
                 auto* solidSub = mesh->GetSubMesh(s.solid);
@@ -6967,9 +7039,17 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     !solidSub->IsMeshComputed())
                 {
                     if (allowInPlaceFallback && tetSurf && tetVol)
-                        downgradeSweepInPlace(sweepIndex, "Prism_3D compute failed");
+                    {
+                        const std::string detail = "Prism_3D compute failed" + computeError(*mesh, s.solid);
+                        downgradeSweepInPlace(sweepIndex, detail.c_str());
+                    }
                 }
+                prismComputeMs += std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - tP0).count();
             }
+            log("[网格耗时][SMESH-扫掠起始面与修复] " + std::to_string(sourceComputeMs) + " ms");
+            const auto tPrismStart = std::chrono::steady_clock::now();
+            (void)prismComputeMs;
             for (int repairPass = 0; repairPass < 3; ++repairPass)
             {
                 std::set<int> sweepsToRecompute;
