@@ -235,7 +235,9 @@ static void finalizeAndExportConformalMesh(
     bool preferHex,
     std::int64_t sweptVolumesCount,
     std::int64_t tetVolumesCount,
-    const std::function<void(const std::string&)>& log)
+    const std::function<void(const std::string&)>& log,
+    CaeSMESHMeshCallback meshCallback = nullptr,
+    void* meshCallbackContext = nullptr)
 {
     result->sweptVolumes = sweptVolumesCount;
     result->tetVolumes = tetVolumesCount;
@@ -473,8 +475,10 @@ static void finalizeAndExportConformalMesh(
     logMeshVolumeQuality(mesh, labelForShape, log);
     logPerSolidFinalStats(mesh, solids, included, solidInfoByShapeId, log);
     checkNativeCancel("cancelled before conformal VTK export");
-    writeLegacyVtk(mesh, utf8Path(request->vtkPathUtf8), regions,
-                   false, uiFaceMap, true);
+    if (meshCallback)
+        exportMeshToMemory(mesh, regions, 3, meshCallback, meshCallbackContext);
+    if (request->vtkPathUtf8 && *request->vtkPathUtf8)
+        writeLegacyVtk(mesh, utf8Path(request->vtkPathUtf8), regions, false, uiFaceMap, true);
     log("SUCCESS: mixed mesh published; sweep=" + std::to_string(result->sweptVolumes) +
         ", remaining=" + std::to_string(result->tetVolumes) + ", hex=" + std::to_string(result->elements.hexahedra) +
         ", prism=" + std::to_string(result->elements.prisms) + ", tet=" + std::to_string(result->elements.tetrahedra) +

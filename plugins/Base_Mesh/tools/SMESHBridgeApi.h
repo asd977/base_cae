@@ -508,6 +508,22 @@ struct CaeSMESHApplicationFaceSettings {
     std::int32_t curvature;
     std::int32_t curvatureSegments;
 };
+// Zero-disk-I/O in-memory mesh payload streamed directly from SMESHBridge to host.
+struct CaeSMESHMemoryMesh
+{
+    const double* points;               // 3 * nodeCount coordinates
+    std::int64_t nodeCount;
+    const std::int32_t* cellTypes;      // VTK cell type per cell (cellCount)
+    const std::int64_t* cellOffsets;    // cellCount + 1 offsets into cellConn
+    const std::int64_t* cellConn;       // flat 0-based node indices
+    std::int64_t cellCount;
+    const std::int32_t* cellRegions;    // matype per cell (cellCount)
+    const std::int32_t* boundaryFacets; // 23 * boundaryFacetCount (SmeshBoundaryFacets layout)
+    std::int64_t boundaryFacetCount;
+    std::int32_t dimension;             // 2 or 3
+};
+typedef void (*CaeSMESHMeshCallback)(void* context, const CaeSMESHMemoryMesh* mesh);
+
 struct CaeSMESHWorkflowRequest {
     CaeSMESHGenerateRequest mesh;
     const CaeSMESHScopedNetgenControl* scopes;
@@ -528,6 +544,8 @@ struct CaeSMESHWorkflowRequest {
     const char* sessionUtf8;
     std::int32_t resetSession;
     std::int32_t preferHex; // Workflow ABI v15; 0=strict native sweep, 1=hex preferred.
+    CaeSMESHMeshCallback meshCallback;      // ABI v17: optional in-memory export callback
+    void* meshCallbackContext;
 };
 extern "C" CAE_SMESH_API int cae_smesh_generate_workflow(const CaeSMESHWorkflowRequest*,
     CaeSMESHNetgenResult*, char*, std::size_t, CaeSMESHProgress, void*);

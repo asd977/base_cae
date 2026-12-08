@@ -154,6 +154,10 @@ function(cae_add_base_plugin plugin_dir)
             CAE::VTK
     )
 
+    if(plugin_dir STREQUAL "Base_Mesh" AND TARGET CAE::HiGHS)
+        target_link_libraries(${plugin_dir} PRIVATE CAE::HiGHS)
+    endif()
+
     if(_forms)
         set(_uic_search_paths "")
         foreach(_form IN LISTS _forms)

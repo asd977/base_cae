@@ -11,7 +11,7 @@ target_include_directories(GeometryProjectStorageChecks PRIVATE "${CMAKE_SOURCE_
 target_link_libraries(GeometryProjectStorageChecks PRIVATE Qt6::Core CAE::OCC)
 add_test(NAME GeometryProjectStorageChecks COMMAND GeometryProjectStorageChecks)
 target_include_directories(SmeshMeshingChecks PRIVATE "${CMAKE_SOURCE_DIR}/interfaces")
-target_link_libraries(SmeshMeshingChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK)
+target_link_libraries(SmeshMeshingChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK CAE::HiGHS)
 add_dependencies(SmeshMeshingChecks CAE_SMESHBridge)
 cae_vtk_autoinit(SmeshMeshingChecks)
 add_test(NAME SmeshMeshingChecks COMMAND SmeshMeshingChecks)
@@ -22,7 +22,7 @@ set_tests_properties(SmeshMeshingChecks PROPERTIES TIMEOUT 180
 
 add_executable(SmeshWorkflowChecks SmeshWorkflowChecks.cpp ../plugins/Base_Mesh/SmeshMeshGenerator.cpp)
 target_include_directories(SmeshWorkflowChecks PRIVATE "${CMAKE_SOURCE_DIR}/interfaces")
-target_link_libraries(SmeshWorkflowChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK)
+target_link_libraries(SmeshWorkflowChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK CAE::HiGHS)
 add_dependencies(SmeshWorkflowChecks CAE_SMESHBridge)
 cae_vtk_autoinit(SmeshWorkflowChecks)
 add_test(NAME SmeshWorkflowChecks COMMAND SmeshWorkflowChecks)
@@ -31,7 +31,7 @@ set_tests_properties(SmeshWorkflowChecks PROPERTIES TIMEOUT 180
 
 add_executable(SmeshGeometryScopeChecks SmeshGeometryScopeChecks.cpp ../plugins/Base_Mesh/SmeshMeshGenerator.cpp)
 target_include_directories(SmeshGeometryScopeChecks PRIVATE "${CMAKE_SOURCE_DIR}/interfaces")
-target_link_libraries(SmeshGeometryScopeChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK)
+target_link_libraries(SmeshGeometryScopeChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK CAE::HiGHS)
 add_dependencies(SmeshGeometryScopeChecks CAE_SMESHBridge)
 cae_vtk_autoinit(SmeshGeometryScopeChecks)
 add_test(NAME SmeshGeometryScopeChecks COMMAND SmeshGeometryScopeChecks)

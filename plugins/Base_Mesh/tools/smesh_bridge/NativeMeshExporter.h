@@ -147,7 +147,7 @@ void writeLegacyVtk(const SMESH_Mesh& mesh, const std::filesystem::path& path,
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("Cannot create VTK output file");
 
-    const SMDS_Mesh* data = mesh.GetMeshDS();
+    const SMESHDS_Mesh* data = mesh.GetMeshDS();
     if (!data) throw std::runtime_error("SMESH returned no mesh data");
 
     std::vector<const SMDS_MeshNode*> nodes;
@@ -368,7 +368,7 @@ void writeNetgenBinaryVtk(const SMESH_Mesh& mesh, const std::filesystem::path& p
 {
     if (path.empty()) return;
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-    const SMDS_Mesh* data = mesh.GetMeshDS();
+    const SMESHDS_Mesh* data = mesh.GetMeshDS();
     if (!data) throw std::runtime_error("SMESH returned no mesh data");
 
     std::vector<const SMDS_MeshNode*> nodes;
@@ -548,7 +548,7 @@ void writeBodyFittedVtk(const SMESH_Mesh& mesh, const std::filesystem::path& pat
     if (path.empty()) return;
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
 
-    const SMDS_Mesh* data = mesh.GetMeshDS();
+    const SMESHDS_Mesh* data = mesh.GetMeshDS();
     if (!data) throw std::runtime_error("SMESH returned no mesh data");
 
     auto points = vtkSmartPointer<vtkPoints>::New();
@@ -652,4 +652,182 @@ void countElements(const SMESH_Mesh& mesh, CaeSMESHSweepResult& result)
 {
     result = {mesh.NbNodes(), mesh.NbTriangles(), mesh.NbQuadrangles(),
               mesh.NbTetras(), mesh.NbPyramids(), mesh.NbPrisms(), mesh.NbHexas()};
+}
+
+void exportMeshToMemory(const SMESH_Mesh& mesh,
+                        const std::map<int, int>& regions,
+                        int dimension,
+                        CaeSMESHMeshCallback cb,
+                        void* ctx)
+{
+    if (!cb)
+        return;
+    const SMESHDS_Mesh* data = mesh.GetMeshDS();
+    if (!data)
+        throw std::runtime_error("SMESH returned no mesh data");
+
+    std::vector<double> pointsBuf;
+    pointsBuf.reserve(static_cast<std::size_t>(mesh.NbNodes()) * 3);
+    std::unordered_map<const SMDS_MeshNode*, std::int64_t> nodeIds;
+    nodeIds.reserve(static_cast<std::size_t>(mesh.NbNodes()));
+
+    std::int64_t nextNodeId = 0;
+    SMDS_NodeIteratorPtr nodeIt = data->nodesIterator();
+    while (nodeIt->more())
+    {
+        const SMDS_MeshNode* node = nodeIt->next();
+        nodeIds.emplace(node, nextNodeId++);
+        pointsBuf.push_back(node->X());
+        pointsBuf.push_back(node->Y());
+        pointsBuf.push_back(node->Z());
+    }
+
+    std::vector<std::int32_t> cellTypes;
+    std::vector<std::int64_t> cellOffsets;
+    std::vector<std::int64_t> cellConn;
+    std::vector<std::int32_t> cellRegions;
+
+    if (dimension == 3)
+    {
+        cellTypes.reserve(static_cast<std::size_t>(mesh.NbVolumes()));
+        cellOffsets.reserve(static_cast<std::size_t>(mesh.NbVolumes()) + 1);
+        cellRegions.reserve(static_cast<std::size_t>(mesh.NbVolumes()));
+        cellConn.reserve(static_cast<std::size_t>(mesh.NbVolumes()) * 5);
+        cellOffsets.push_back(0);
+
+        SMDS_VolumeIteratorPtr volumeIt = data->volumesIterator();
+        while (volumeIt->more())
+        {
+            const SMDS_MeshElement* cell = volumeIt->next();
+            if (!cell)
+                continue;
+            if (cell->IsPoly())
+                throw std::runtime_error("Polyhedral memory export is not supported");
+            const std::vector<vtkIdType> ids = resolveVtkCellNodeIds(cell, nodeIds);
+            cellTypes.push_back(static_cast<std::int32_t>(cell->GetVtkType()));
+            for (const vtkIdType id : ids)
+                cellConn.push_back(static_cast<std::int64_t>(id));
+            cellOffsets.push_back(static_cast<std::int64_t>(cellConn.size()));
+            const auto it = regions.find(cell->GetShapeID());
+            cellRegions.push_back(it == regions.end() ? 0 : static_cast<std::int32_t>(it->second));
+        }
+    }
+    else
+    {
+        cellTypes.reserve(static_cast<std::size_t>(mesh.NbFaces()));
+        cellOffsets.reserve(static_cast<std::size_t>(mesh.NbFaces()) + 1);
+        cellRegions.reserve(static_cast<std::size_t>(mesh.NbFaces()));
+        cellConn.reserve(static_cast<std::size_t>(mesh.NbFaces()) * 4);
+        cellOffsets.push_back(0);
+
+        SMDS_FaceIteratorPtr faceIt = data->facesIterator();
+        while (faceIt->more())
+        {
+            const SMDS_MeshElement* cell = faceIt->next();
+            if (!cell)
+                continue;
+            const auto& vtkOrder = SMDS_MeshCell::toVtkOrder(cell->GetVtkType());
+            const int count = cell->NbNodes();
+            cellTypes.push_back(static_cast<std::int32_t>(cell->GetVtkType()));
+            for (int i = 0; i < count; ++i)
+            {
+                const int smdsIndex = vtkOrder.empty() ? i : vtkOrder.at(i);
+                const auto found = nodeIds.find(cell->GetNode(smdsIndex));
+                if (found == nodeIds.end())
+                    throw std::runtime_error("Invalid SMESH surface cell connectivity");
+                cellConn.push_back(found->second);
+            }
+            cellOffsets.push_back(static_cast<std::int64_t>(cellConn.size()));
+            const auto it = regions.find(cell->GetShapeID());
+            const int region = (it == regions.end()) ? 0 : it->second;
+            if (!region)
+                throw std::runtime_error("SMESH surface element has no owning CAD Face");
+            cellRegions.push_back(static_cast<std::int32_t>(region));
+        }
+    }
+
+    if (cellTypes.empty())
+        throw std::runtime_error(dimension == 3 ? "SMESH produced no volume elements" : "SMESH produced no surface elements");
+
+    std::vector<std::int32_t> facetsBuf;
+    auto appendFacet = [&](const SMDS_MeshElement* element, int dim, int region) {
+        if (!element || region <= 0 || element->NbNodes() > 20)
+            return;
+        std::int32_t row[23];
+        std::fill(std::begin(row), std::end(row), -1);
+        row[0] = dim;
+        row[1] = region;
+        row[2] = element->NbNodes();
+        for (int n = 0; n < element->NbNodes(); ++n)
+        {
+            const auto found = nodeIds.find(element->GetNode(n));
+            if (found == nodeIds.end())
+                return;
+            row[n + 3] = static_cast<std::int32_t>(found->second);
+        }
+        facetsBuf.insert(facetsBuf.end(), std::begin(row), std::end(row));
+    };
+
+    for (int dim = 0; dim < dimension; ++dim)
+    {
+        TopTools_IndexedMapOfShape shapes;
+        TopExp::MapShapes(mesh.GetShapeToMesh(),
+                          dim == 0 ? TopAbs_VERTEX : (dim == 1 ? TopAbs_EDGE : TopAbs_FACE),
+                          shapes);
+        std::map<int, int> indices;
+        for (int i = 1; i <= shapes.Extent(); ++i)
+            indices[data->ShapeToIndex(shapes(i))] = i;
+        if (dim == 0)
+        {
+            auto it = data->nodesIterator();
+            while (it->more())
+            {
+                const auto* node = it->next();
+                const auto found = indices.find(node->GetShapeID());
+                if (found == indices.end())
+                    continue;
+                const auto idIt = nodeIds.find(node);
+                if (idIt == nodeIds.end())
+                    continue;
+                std::int32_t row[23];
+                std::fill(std::begin(row), std::end(row), -1);
+                row[0] = 0;
+                row[1] = found->second;
+                row[2] = 1;
+                row[3] = static_cast<std::int32_t>(idIt->second);
+                facetsBuf.insert(facetsBuf.end(), std::begin(row), std::end(row));
+            }
+        }
+        else if (dim == 1)
+        {
+            auto it = data->edgesIterator();
+            while (it->more())
+            {
+                const auto* e = it->next();
+                appendFacet(e, dim, indices[e->GetShapeID()]);
+            }
+        }
+        else
+        {
+            auto it = data->facesIterator();
+            while (it->more())
+            {
+                const auto* e = it->next();
+                appendFacet(e, dim, indices[e->GetShapeID()]);
+            }
+        }
+    }
+
+    CaeSMESHMemoryMesh mm{};
+    mm.points = pointsBuf.data();
+    mm.nodeCount = nextNodeId;
+    mm.cellTypes = cellTypes.data();
+    mm.cellOffsets = cellOffsets.data();
+    mm.cellConn = cellConn.data();
+    mm.cellCount = static_cast<std::int64_t>(cellTypes.size());
+    mm.cellRegions = cellRegions.data();
+    mm.boundaryFacets = facetsBuf.data();
+    mm.boundaryFacetCount = static_cast<std::int64_t>(facetsBuf.size() / 23);
+    mm.dimension = dimension;
+    cb(ctx, &mm);
 }

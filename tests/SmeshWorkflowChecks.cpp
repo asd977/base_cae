@@ -1,7 +1,10 @@
 #include "../plugins/Base_Mesh/SmeshMeshGenerator.h"
 #include "../plugins/Base_Mesh/tools/SMESHBridgeApi.h"
 #include "../plugins/Base_Mesh/core/MeshDomainClassifier.h"
+#include "../plugins/Base_Mesh/core/MeshSizeField.h"
 #include "../plugins/Base_Mesh/core/SmeshAutoPlanner.h"
+#include "../plugins/Base_Mesh/core/SmeshIntervalSolver.h"
+#include "../plugins/Base_Mesh/core/SmeshSweepMipSolver.h"
 #include "../plugins/Base_Mesh/core/SmeshGridMerger.h"
 #include "../plugins/Base_Mesh/core/SmeshOccPartitioner.h"
 #include <PartitionFaceOrder.h>
@@ -3341,6 +3344,229 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
     }
 }
 
+static void checkPhase1And2Upgrades(const QTemporaryDir& work)
+{
+    // Test A: HiGHS 0-1 Sweep Coordination MIP (volume weighting + lazy directed-cycle cuts)
+    {
+        using namespace SmeshSweepMipSolver;
+        // Part 1: Pairwise conflict prefers larger-volume solid
+        std::vector<SweepMipSolid> conflictSolids(2);
+        conflictSolids[0].solidId = 1;
+        conflictSolids[0].volume = 120.0;
+        conflictSolids[0].options.push_back({1, 2, 10.0, QVector3D(0, 0, 1)});
+        conflictSolids[1].solidId = 2;
+        conflictSolids[1].volume = 12.0;
+        conflictSolids[1].options.push_back({3, 4, 10.0, QVector3D(1, 0, 0)});
+        const std::vector<SweepMipConflict> conflicts{{0, 0, 1, 0}};
+        const auto resConflict = solve(conflictSolids, conflicts, {});
+        check(resConflict.usedHighs, "Test A.1 expected HiGHS MIP solver to be active");
+        check(resConflict.chosenOptionBySolidId.count(1) == 1 &&
+                  resConflict.chosenOptionBySolidId.count(2) == 0,
+              "Test A.1 expected HiGHS MIP to keep larger-volume Solid 1 over Solid 2");
+
+        // Part 2: Forced 3-solid directed sweep dependency cycle -> lazy cut breaks weakest link
+        std::vector<SweepMipSolid> cycleSolids(3);
+        cycleSolids[0].solidId = 1;
+        cycleSolids[0].volume = 100.0;
+        cycleSolids[0].options.push_back({10, 20, 10.0, QVector3D(1, 0, 0)});
+        cycleSolids[1].solidId = 2;
+        cycleSolids[1].volume = 80.0;
+        cycleSolids[1].options.push_back({20, 30, 10.0, QVector3D(0, 1, 0)});
+        cycleSolids[2].solidId = 3;
+        cycleSolids[2].volume = 15.0;
+        cycleSolids[2].options.push_back({30, 10, 10.0, QVector3D(0, 0, 1)});
+        // Connect all 3 into one component with weak alignment (dot < 0.90 adds no penalty, ensures same component)
+        const std::vector<SweepMipAlignment> links{
+            {0, 0, 1, 0, 0.5},
+            {1, 0, 2, 0, 0.5},
+            {2, 0, 0, 0, 0.5}
+        };
+        const auto resCycle = solve(cycleSolids, {}, links);
+        check(resCycle.usedHighs, "Test A.2 expected HiGHS MIP solver to be active");
+        check(resCycle.cycleCutsAdded >= 1, "Test A.2 expected at least 1 lazy directed-cycle cut");
+        check(resCycle.chosenOptionBySolidId.size() == 2 &&
+                  resCycle.chosenOptionBySolidId.count(1) == 1 &&
+                  resCycle.chosenOptionBySolidId.count(2) == 1 &&
+                  resCycle.chosenOptionBySolidId.count(3) == 0,
+              "Test A.2 expected cycle broken by dropping smallest-volume Solid 3");
+
+        std::cout << "PASS [Phase 1A - HiGHS-SweepMIP]: conflict=optimal, cycleCuts="
+                  << resCycle.cycleCutsAdded << std::endl;
+    }
+
+    // Test B: HiGHS Global Interval Assignment across two side-by-side non-MappedHex prisms with differing sizes
+    {
+        BRepBuilderAPI_MakePolygon poly1;
+        poly1.Add(gp_Pnt(0.0, 0.0, 0.0));
+        poly1.Add(gp_Pnt(0.0, 10.0, 0.0));
+        poly1.Add(gp_Pnt(-8.0, 12.0, 0.0));
+        poly1.Add(gp_Pnt(-12.0, 5.0, 0.0));
+        poly1.Add(gp_Pnt(-8.0, -2.0, 0.0));
+        poly1.Close();
+        TopoDS_Face face1 = BRepBuilderAPI_MakeFace(poly1.Wire()).Face();
+        TopoDS_Shape prism1 = BRepPrimAPI_MakePrism(face1, gp_Vec(0.0, 0.0, 30.0)).Shape();
+
+        BRepBuilderAPI_MakePolygon poly2;
+        poly2.Add(gp_Pnt(0.0, 0.0, 0.0));
+        poly2.Add(gp_Pnt(8.0, -2.0, 0.0));
+        poly2.Add(gp_Pnt(12.0, 5.0, 0.0));
+        poly2.Add(gp_Pnt(8.0, 12.0, 0.0));
+        poly2.Add(gp_Pnt(0.0, 10.0, 0.0));
+        poly2.Close();
+        TopoDS_Face face2 = BRepBuilderAPI_MakeFace(poly2.Wire()).Face();
+        TopoDS_Shape prism2 = BRepPrimAPI_MakePrism(face2, gp_Vec(0.0, 0.0, 30.0)).Shape();
+
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, prism1);
+        b.Add(comp, prism2);
+
+        const QString brepPath = work.filePath(QStringLiteral("phase2a_interval_prisms.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+              "Write brep failed for Test B (IntervalAssignment)");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 10.0;
+        req.lenMin = 0.5;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("workflow");
+
+        auto sub1 = volumeScope(comp, 1, QStringLiteral("fine-pentagon"));
+        sub1.maxSize = 3.0;
+        sub1.minSize = 0.5;
+        auto sub2 = volumeScope(comp, 2, QStringLiteral("coarse-pentagon"));
+        sub2.maxSize = 10.0;
+        sub2.minSize = 0.5;
+        req.workflow.submeshes = {sub1, sub2};
+
+        QElapsedTimer timer;
+        timer.start();
+        const auto res = generate(req);
+        int hexCells = 0, prismCells = 0, tetCells = 0, pyrCells = 0;
+        for (vtkIdType ci = 0; ci < res.grid->GetNumberOfCells(); ++ci) {
+            const auto t = res.grid->GetCellType(ci);
+            if (t == VTK_HEXAHEDRON) ++hexCells;
+            else if (t == VTK_WEDGE) ++prismCells;
+            else if (t == VTK_TETRA) ++tetCells;
+            else if (t == VTK_PYRAMID) ++pyrCells;
+        }
+        sharedNodes(res.grid);
+        check(res.regionCount == 2 && res.conformalized,
+              "Test B expected 2 conformal regions");
+        check(tetCells == 0,
+              "Test B expected shared-edge HiGHS Interval Assignment to keep BOTH prisms as swept Prism_3D (tet==0)");
+        check(prismCells + hexCells > 0 && res.minScaledJacobian > 0.0,
+              "Test B expected valid conformal Hex/Prism cells with positive Jacobian");
+
+        std::cout << "PASS [Phase 2A - HiGHS-IntervalAssignment]: " << timer.elapsed()
+                  << " ms, conformalized=" << res.conformalized
+                  << ", minJac=" << res.minScaledJacobian
+                  << ", cells (hex=" << hexCells << ", prism=" << prismCells
+                  << ", tet=" << tetCells << ", pyr=" << pyrCells << ")" << std::endl;
+    }
+
+    // Test C: Unified 3D Continuous Lipschitz MeshSizeField
+    {
+        TopoDS_Shape plate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 100.0, 100.0, 20.0).Shape();
+        TopoDS_Shape hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(20.0, 20.0, -2.0), gp_Dir(0, 0, 1)), 2.0, 24.0).Shape();
+        TopoDS_Shape part = BRepAlgoAPI_Cut(plate, hole).Shape();
+
+        MeshSizeField field;
+        const MeshSizeFieldConfig cfg{15.0, 0.5, 2, 0.35};
+        check(field.build(part, cfg), "Test C MeshSizeField build failed");
+        check(field.valid() && field.sourceCount() > 0, "Test C MeshSizeField must have valid sources");
+
+        std::vector<gp_Pnt> samples;
+        for (int i = 0; i <= 10; ++i) {
+            const double t = double(i) / 10.0;
+            samples.emplace_back(22.0 + t * 75.0, 20.0 + t * 75.0, 10.0);
+        }
+        std::vector<double> vals;
+        vals.reserve(samples.size());
+        for (const auto& p : samples) {
+            const double h = field.evaluate(p);
+            check(std::isfinite(h) && h >= field.globalMinSize() - 1.0e-9 &&
+                      h <= field.globalMaxSize() + 1.0e-9,
+                  "Test C MeshSizeField evaluate out of bounds");
+            vals.push_back(h);
+        }
+        check(vals.front() < vals.back(),
+              "Test C MeshSizeField expected finer size near R=2 hole than far box corner");
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            for (std::size_t j = i + 1; j < samples.size(); ++j) {
+                const double dist = samples[i].Distance(samples[j]);
+                const double diff = std::abs(vals[i] - vals[j]);
+                check(diff <= cfg.growthRate * dist + 1.0e-5,
+                      "Test C MeshSizeField violated 3D Lipschitz grading bound");
+            }
+        }
+        TopTools_IndexedMapOfShape edges;
+        TopExp::MapShapes(part, TopAbs_EDGE, edges);
+        check(edges.Extent() > 0, "Test C missing edges");
+        for (int ei = 1; ei <= edges.Extent(); ++ei) {
+            const int divs = field.edgeTargetDivisions(TopoDS::Edge(edges(ei)));
+            check(divs >= 1, "Test C edgeTargetDivisions returned invalid count");
+        }
+        std::cout << "PASS [Phase 2B - Unified-MeshSizeField]: sources=" << field.sourceCount()
+                  << ", h(hole)=" << vals.front() << " -> h(far)=" << vals.back() << std::endl;
+    }
+
+    // Test D: ABI v17 In-Memory Zero-Disk-I/O Transfer
+    {
+        TopoDS_Shape b1 = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+        TopoDS_Shape b2 = BRepPrimAPI_MakeBox(gp_Pnt(10.0, 0.0, 0.0), 10.0, 10.0, 10.0).Shape();
+        BRep_Builder b;
+        TopoDS_Compound comp;
+        b.MakeCompound(comp);
+        b.Add(comp, b1);
+        b.Add(comp, b2);
+
+        const QString brepPath = work.filePath(QStringLiteral("phase1b_inmemory.brep"));
+        check(BRepTools::Write(comp, QFile::encodeName(brepPath).constData()),
+              "Write brep failed for Test D");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = brepPath;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.lenMax = 4.0;
+        req.lenMin = 0.4;
+        req.exportVtk = false;
+        req.exportNas = false;
+
+        const auto res = generate(req);
+        check(res.grid && res.grid->GetNumberOfPoints() > 0 && res.grid->GetNumberOfCells() > 0,
+              "Test D expected non-empty in-memory VTK grid");
+        auto* srcPart = res.grid->GetCellData()->GetArray("src_part");
+        auto* matype = res.grid->GetCellData()->GetArray("MATYPE");
+        auto* facets = res.grid->GetFieldData()->GetArray("SmeshBoundaryFacets");
+        check(srcPart && srcPart->GetNumberOfTuples() == res.grid->GetNumberOfCells(),
+              "Test D missing src_part cell data");
+        check(matype && matype->GetNumberOfTuples() == res.grid->GetNumberOfCells(),
+              "Test D missing MATYPE cell data");
+        check(facets && facets->GetNumberOfTuples() > 0 && facets->GetNumberOfComponents() == 23,
+              "Test D missing 23-component SmeshBoundaryFacets");
+        check(res.regionCount == 2 && res.minScaledJacobian > 0.0,
+              "Test D expected 2 valid regions and positive minScaledJacobian");
+        sharedNodes(res.grid);
+        std::cout << "PASS [Phase 1B - InMemory-ZeroDiskTransfer]: cells="
+                  << res.grid->GetNumberOfCells() << ", facets=" << facets->GetNumberOfTuples()
+                  << ", minJac=" << res.minScaledJacobian << std::endl;
+    }
+}
+
 static void checkImmediateNativeCancellation(const QTemporaryDir& work)
 {
     TopoDS_Shape plate = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 120.0, 120.0, 12.0).Shape();
@@ -3723,6 +3949,7 @@ int main(int argc,char** argv)
         checkLargePerforatedSteppedParts(work);
         checkDomainClassifierAndIncrementalScheduling(work);
         checkConformalMultiDomainSmallCases(work);
+        checkPhase1And2Upgrades(work);
         checkAagFeatureClassification();
         checkImmediateNativeCancellation(work);
         return 0;

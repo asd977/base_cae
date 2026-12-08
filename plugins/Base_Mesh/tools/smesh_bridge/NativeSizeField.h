@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../core/MeshSizeField.h"
+
 // Internal module included by SMESHBridge.cpp inside its anonymous namespace.
 // Encapsulates NETGEN native .msz background mesh size field generation and temp file guard.
 
@@ -146,6 +148,33 @@ static std::string writeNetgenSizeFieldFile(
 
     if (candidates.empty())
         return {};
+
+    // Smooth candidate target sizes along 3D Euclidean Lipschitz gradient before export.
+    if (candidates.size() >= 2)
+    {
+        std::vector<MeshSizeField::Sample> midSamples;
+        midSamples.reserve(candidates.size());
+        for (const auto& seg : candidates)
+        {
+            midSamples.push_back({gp_Pnt(0.5 * (seg.x1 + seg.x2), 0.5 * (seg.y1 + seg.y2), 0.5 * (seg.z1 + seg.z2)), seg.h});
+        }
+        const double growth = isVeryCoarse ? 0.50 : 0.35;
+        MeshSizeField::smoothSamples(midSamples, growth, effMinFloor, upperCap);
+        for (auto& seg : candidates)
+        {
+            const gp_Pnt mid(0.5 * (seg.x1 + seg.x2), 0.5 * (seg.y1 + seg.y2), 0.5 * (seg.z1 + seg.z2));
+            double smoothed = seg.h;
+            for (const auto& s : midSamples)
+            {
+                if (s.h >= smoothed) break;
+                const double d2 = mid.SquareDistance(s.pt);
+                const double slack = (smoothed - s.h) / growth;
+                if (d2 < slack * slack)
+                    smoothed = std::min(smoothed, s.h + growth * std::sqrt(d2));
+            }
+            seg.h = std::clamp(smoothed, effMinFloor, upperCap);
+        }
+    }
 
     // Prioritize smallest target sizes (critical fine features/interfaces) before capping line count.
     std::vector<MszLine> chosen;

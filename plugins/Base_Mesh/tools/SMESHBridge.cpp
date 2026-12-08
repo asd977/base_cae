@@ -80,11 +80,13 @@
 
 #include <vtkCellData.h>
 #include <vtkFieldData.h>
+#include <vtkGenericCell.h>
 #include <vtkIdTypeArray.h>
 #include <vtkDoubleArray.h>
 #include <vtkCellType.h>
 #include <vtkIdList.h>
 #include <vtkIntArray.h>
+#include <vtkMeshQuality.h>
 #include <vtkPoints.h>
 #include <vtkPointData.h>
 #include <vtkSmartPointer.h>
@@ -140,7 +142,7 @@ extern "C" CAE_SMESH_API void cae_smesh_request_cancel()
 
 extern "C" CAE_SMESH_API std::uint32_t cae_smesh_abi_version()
 {
-    return 16;
+    return 17;
 }
 
 extern "C" CAE_SMESH_API int cae_smesh_sweep(const CaeSMESHSweepRequest* request,
@@ -595,7 +597,9 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                                 std::int64_t* surfaceElements = nullptr,
                                                 const CaeSMESHScopedSurfacePrecision* scopedPrecision = nullptr,
                                                 int scopedPrecisionCount = 0,
-                                                int elementOrder = 1)
+                                                int elementOrder = 1,
+                                                CaeSMESHMeshCallback meshCallback = nullptr,
+                                                void* meshCallbackContext = nullptr)
 {
     if (result) *result = {};
     if (surfaceElements) *surfaceElements = 0;
@@ -2522,7 +2526,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
         // Solid SHAPE_ONLY calls fragment a group-owned 1D-2D surface collection.
         // SMESH supports groups as SubMesh shapes; it schedules their dependencies.
         auto recordFailedSolid=[&](int index) {
-            const auto path=utf8Path(request->vtkPathUtf8).parent_path()/
+            const auto baseDir = (request->vtkPathUtf8 && *request->vtkPathUtf8)
+                ? utf8Path(request->vtkPathUtf8).parent_path()
+                : std::filesystem::temp_directory_path();
+            const auto path=baseDir/
                 ("failed_solid_"+std::to_string(index)+".brep");
             std::ofstream output(path);if(output)BRepTools::Write(solids(index),output);
             try{dumpFailedSurface(*mesh,solids(index),path.parent_path()/
@@ -3339,7 +3346,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             requireNotCancelled();
             if (!solidComputed)
             {
-                const auto diagnostic = utf8Path(request->vtkPathUtf8).parent_path() /
+                const auto baseDir = (request->vtkPathUtf8 && *request->vtkPathUtf8)
+                    ? utf8Path(request->vtkPathUtf8).parent_path()
+                    : std::filesystem::temp_directory_path();
+                const auto diagnostic = baseDir /
                     ("failed_solid_" + std::to_string(i) + ".brep");
                 std::ofstream failed(diagnostic); if (failed) BRepTools::Write(solid, failed);
                 try {
@@ -3621,7 +3631,10 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                     ++invalidCells;
                     if(invalidCells<=20) {
                         if(!invalidReport.is_open()) {
-                            auto path=utf8Path(request->vtkPathUtf8);path += ".invalid-cells.txt";
+                            auto path = (request->vtkPathUtf8 && *request->vtkPathUtf8)
+                                ? utf8Path(request->vtkPathUtf8)
+                                : (std::filesystem::temp_directory_path() / "cae_netgen");
+                            path += ".invalid-cells.txt";
                             invalidReport.open(path);invalidReport<<std::setprecision(17);
                         }
                         const int solid=regionToSolid.at(cell->GetShapeID());
@@ -3690,23 +3703,28 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
             SMESH_MeshEditor(mesh).ConvertToQuadratic(false, false);
             result->nodes = mesh->NbNodes();
         }
-        const std::filesystem::path finalVtk = utf8Path(request->vtkPathUtf8);
-        std::filesystem::path pendingVtk = finalVtk;
-        pendingVtk += ".pending";
-        std::vector<std::pair<int,int>> faceBrepMap;
-        for(const auto& entry:session->faceImages)for(const auto& image:entry.second) {
-            const int id=mesh->GetMeshDS()->ShapeToIndex(image);if(id>0)faceBrepMap.emplace_back(id,entry.first);
+        if (meshCallback != nullptr) {
+            exportMeshToMemory(*mesh, regions, 3, meshCallback, meshCallbackContext);
         }
-        writeNetgenBinaryVtk(*mesh, pendingVtk, regions,
-                             /*markPrismsAsBoundaryLayer=*/request->boundaryLayerEnabled != 0,faceBrepMap);
-        // The official/preview result must never be truncated by an unfinished
-        // batch. Replace it only after a complete, validated VTK was written.
+        if (request->vtkPathUtf8 && *request->vtkPathUtf8) {
+            const std::filesystem::path finalVtk = utf8Path(request->vtkPathUtf8);
+            std::filesystem::path pendingVtk = finalVtk;
+            pendingVtk += ".pending";
+            std::vector<std::pair<int,int>> faceBrepMap;
+            for(const auto& entry:session->faceImages)for(const auto& image:entry.second) {
+                const int id=mesh->GetMeshDS()->ShapeToIndex(image);if(id>0)faceBrepMap.emplace_back(id,entry.first);
+            }
+            writeNetgenBinaryVtk(*mesh, pendingVtk, regions,
+                                 /*markPrismsAsBoundaryLayer=*/request->boundaryLayerEnabled != 0,faceBrepMap);
+            // The official/preview result must never be truncated by an unfinished
+            // batch. Replace it only after a complete, validated VTK was written.
 #ifdef _WIN32
-        if (!MoveFileExW(pendingVtk.c_str(), finalVtk.c_str(), MOVEFILE_REPLACE_EXISTING))
-            throw std::runtime_error("Cannot commit cumulative NETGEN VTK output");
+            if (!MoveFileExW(pendingVtk.c_str(), finalVtk.c_str(), MOVEFILE_REPLACE_EXISTING))
+                throw std::runtime_error("Cannot commit cumulative NETGEN VTK output");
 #else
-        std::filesystem::rename(pendingVtk, finalVtk);
+            std::filesystem::rename(pendingVtk, finalVtk);
 #endif
+        }
         const auto exportFinished = std::chrono::steady_clock::now();
         // Profile next to output; don't modify bridge ABI or existing mesh formats.
         if (request->vtkPathUtf8 && *request->vtkPathUtf8)
@@ -3926,7 +3944,9 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                             int boundarySolidCount = 0,
                             const CaeSMESHApplicationFaceSettings* faceSettings = nullptr,
                             int faceSettingCount = 0,
-                            bool allowInPlaceFallback = false)
+                            bool allowInPlaceFallback = false,
+                            CaeSMESHMeshCallback meshCallback = nullptr,
+                            void* meshCallbackContext = nullptr)
 {
     if (result) *result = {};
     setError(error, errorCapacity, {});
@@ -4430,7 +4450,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     sess->sweepOriginals, sess->regions, sess->solidInfoByShapeId,
                     sess->faceRoleByFaceId, sess->uiFaceMap, request, result, preferHex,
                     std::int64_t(sess->sweepOriginals.size()),
-                    std::int64_t(sess->included.size() - sess->sweepOriginals.size()), log);
+                    std::int64_t(sess->included.size() - sess->sweepOriginals.size()), log,
+                    meshCallback, meshCallbackContext);
                 return 0;
             }
             catch (const std::exception& incEx)
@@ -5550,6 +5571,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 params2d->SetQuadAllowed(true);
                 requireHypothesis(*mesh, outerTarget, *surface2d, "NETGEN_1D2D on RadialPrism outer shell");
                 requireHypothesis(*mesh, outerTarget, *params2d, "NETGEN 2D params on RadialPrism outer shell");
+                recordSweepHyp(i, outerTarget, surface2d);
+                recordSweepHyp(i, outerTarget, params2d);
 
                 auto& recordedFaces = radialShellFaces[i];
                 for (int j = 1; j <= outerFaces.Extent(); ++j)
@@ -5561,6 +5584,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     auto* innerSrc = make(new StdMeshers_ProjectionSource2D(gen->GetANewId(), gen));
                     innerSrc->SetSourceFace(outerFace);
                     requireHypothesis(*mesh, innerFace, *innerSrc, "ProjectionSource2D on RadialPrism inner shell");
+                    recordSweepHyp(i, innerFace, innerProj);
+                    recordSweepHyp(i, innerFace, innerSrc);
                     recordedFaces.second.push_back(innerFace);
                 }
 
@@ -5569,6 +5594,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 requireHypothesis(*mesh, s.solid, *layersHyp, "NumberOfLayers on RadialPrism solid");
                 auto* radial3d = make(new StdMeshers_RadialPrism_3D(gen->GetANewId(), gen));
                 requireHypothesis(*mesh, s.solid, *radial3d, "RadialPrism_3D on nested-shell solid");
+                recordSweepHyp(i, s.solid, layersHyp);
+                recordSweepHyp(i, s.solid, radial3d);
                 log("RadialPrism V" + std::to_string(s.label) + " [original solid=" + std::to_string(s.original) +
                     "]: outer-shell NETGEN_1D2D(QuadAllowed) + inner-shell Projection_1D2D + NumberOfLayers(" +
                     std::to_string(req.layers) + ") + StdMeshers_RadialPrism_3D.");
@@ -6893,7 +6920,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const auto tTetStart = std::chrono::steady_clock::now();
             log("[网格耗时][SMESH-Prism3D与扭曲列修复] " + std::to_string(
                 std::chrono::duration_cast<std::chrono::milliseconds>(tTetStart - tPrismStart).count()) + " ms");
-            if (anySweepDowngraded)
+            auto prepareDowngradedSweeps = [&]()
             {
                 TListOfInt updatedPriority;
                 TopTools_IndexedMapOfShape updatedSeedFaces;
@@ -6980,6 +7007,23 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                         if (activeSweepFaces.Contains(f)) continue;
                         if (auto* subF = mesh->GetSubMesh(f))
                             subF->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                        const int fid = faces.FindIndex(f);
+                        if (fid > 0)
+                        {
+                            const auto owIt = owners.find(fid);
+                            if (owIt != owners.end())
+                            {
+                                for (int ownerOrig : owIt->second)
+                                {
+                                    if (!sweepOriginals.count(ownerOrig) &&
+                                        ownerOrig >= 1 && ownerOrig <= int(solids.size()))
+                                    {
+                                        if (auto* subOwner = mesh->GetSubMesh(solids[ownerOrig - 1]))
+                                            subOwner->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                                    }
+                                }
+                            }
+                        }
                     }
                     for (int ei = 1; ei <= dswEdges.Extent(); ++ei)
                     {
@@ -7043,7 +7087,10 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     requireHypothesis(*mesh, dsw.solid, *volHyp,
                                       "In-place recovery NETGEN 3D params on downgraded Solid");
                 }
-            }
+                pendingTetDowngrades.clear();
+            };
+            if (anySweepDowngraded)
+                prepareDowngradedSweeps();
             if (!seedingTetSolids.empty())
             {
                 for (int tOrig : seedingTetSolids)
@@ -7152,6 +7199,154 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             countElements(*mesh, result->elements);
             log("Native parent Compute completed: Sweep SubMeshes=" + std::to_string(result->sweptVolumes) +
                 ", Tet SubMeshes=" + std::to_string(result->tetVolumes) + ".");
+
+            if (allowInPlaceFallback && tetSurf && tetVol && !sweepOriginals.empty())
+            {
+                std::map<int, int> sweepIndexByOriginal;
+                for (int si = 0; si < int(sweeps.size()); ++si)
+                    sweepIndexByOriginal[sweeps[si].original] = si;
+
+                auto evaluateCellScaledJacobianAndVol = [&](const SMDS_MeshElement* cell,
+                                                            vtkGenericCell* gcell,
+                                                            double& outVol) -> double {
+                    SMDS_VolumeTool tool(cell);
+                    outVol = tool.GetSize();
+                    if (!std::isfinite(outVol) || outVol <= 0.0)
+                        return -1.0;
+                    const int nNodes = cell->NbNodes();
+                    if (nNodes <= 0)
+                        return -1.0;
+                    SMDS_VolumeTool orientTool(cell, /*ignoreCentralNodes=*/true);
+                    const bool useOriented = !cell->IsQuadratic() &&
+                                             orientTool.GetVolumeType() != SMDS_VolumeTool::UNKNOWN &&
+                                             orientTool.NbNodes() == nNodes;
+                    if (useOriented && !orientTool.IsForward())
+                        orientTool.Inverse();
+                    const SMDS_MeshNode** orientedNodes = useOriented ? orientTool.GetNodes() : nullptr;
+                    const auto& vtkOrder = SMDS_MeshCell::toVtkOrder(cell->GetVtkType());
+                    const bool isLinearWedge = (static_cast<int>(cell->GetVtkType()) == VTK_WEDGE && nNodes == 6);
+                    static constexpr int kWedgeInwardOrder[6] = {0, 2, 1, 3, 5, 4};
+                    gcell->SetCellType(cell->GetVtkType());
+                    auto* pts = gcell->GetPoints();
+                    pts->SetNumberOfPoints(nNodes);
+                    auto* pids = gcell->GetPointIds();
+                    pids->SetNumberOfIds(nNodes);
+                    for (int ni = 0; ni < nNodes; ++ni)
+                    {
+                        const int orderIdx = isLinearWedge ? kWedgeInwardOrder[ni] : ni;
+                        const int smdsIdx = vtkOrder.empty() ? orderIdx : vtkOrder.at(orderIdx);
+                        const SMDS_MeshNode* nd = orientedNodes ? orientedNodes[smdsIdx] : cell->GetNode(smdsIdx);
+                        if (!nd) return -1.0;
+                        pts->SetPoint(ni, nd->X(), nd->Y(), nd->Z());
+                        pids->SetId(ni, ni);
+                    }
+                    using Quality = vtkMeshQuality;
+                    switch (gcell->GetCellType())
+                    {
+                    case VTK_HEXAHEDRON: return Quality::HexScaledJacobian(gcell);
+                    case VTK_WEDGE:      return Quality::WedgeScaledJacobian(gcell);
+                    case VTK_PYRAMID:    return Quality::PyramidScaledJacobian(gcell);
+                    case VTK_TETRA:      return Quality::TetScaledJacobian(gcell);
+                    default:             return 1.0;
+                    }
+                };
+
+                auto gcell = vtkSmartPointer<vtkGenericCell>::New();
+                auto checkSolidCells = [&](const TopoDS_Shape& solidShape,
+                                           std::int64_t& outCount,
+                                           double& outMeshVol,
+                                           double& outMinJac) -> bool {
+                    outCount = 0;
+                    outMeshVol = 0.0;
+                    outMinJac = 1.0;
+                    auto* sub = mesh->GetSubMesh(solidShape)->GetSubMeshDS();
+                    if (!sub) return false;
+                    auto it = sub->GetElements();
+                    while (it->more())
+                    {
+                        const SMDS_MeshElement* cell = it->next();
+                        if (!cell || cell->GetType() != SMDSAbs_Volume) continue;
+                        ++outCount;
+                        double cv = 0.0;
+                        const double jac = evaluateCellScaledJacobianAndVol(cell, gcell.Get(), cv);
+                        if (!std::isfinite(jac) || jac <= 0.0 || !std::isfinite(cv) || cv <= 0.0)
+                        {
+                            outMinJac = std::isfinite(jac) ? jac : -1.0;
+                            return false;
+                        }
+                        outMinJac = std::min(outMinJac, jac);
+                        outMeshVol += cv;
+                    }
+                    return outCount > 0;
+                };
+
+                for (int qRound = 0; qRound < 2 && !sweepOriginals.empty(); ++qRound)
+                {
+                    std::vector<int> failingOriginals;
+                    const std::vector<int> currentSweeps(sweepOriginals.begin(), sweepOriginals.end());
+                    for (int origIdx : currentSweeps)
+                    {
+                        const TopoDS_Shape& solidShape = solids[origIdx - 1];
+                        GProp_GProps props;
+                        BRepGProp::VolumeProperties(solidShape, props);
+                        const double cadVol = std::abs(props.Mass());
+                        std::int64_t cellCnt = 0;
+                        double meshVol = 0.0;
+                        double minJac = 1.0;
+                        const bool cellsOk = checkSolidCells(solidShape, cellCnt, meshVol, minJac);
+                        const bool volCollapse = (cadVol > 1.0e-12) &&
+                            (meshVol < 0.50 * cadVol || std::abs(meshVol - cadVol) > 0.50 * cadVol);
+                        if (!cellsOk || volCollapse)
+                        {
+                            log("[SMESH InPlaceAudit] Solid=" + std::to_string(origIdx) +
+                                " failed round=" + std::to_string(qRound + 1) +
+                                " (cells=" + std::to_string(cellCnt) +
+                                ", minScaledJac=" + std::to_string(minJac) +
+                                ", meshVol=" + std::to_string(meshVol) +
+                                ", cadVol=" + std::to_string(cadVol) + ") -> inplace Tet downgrade.");
+                            failingOriginals.push_back(origIdx);
+                        }
+                    }
+                    if (failingOriginals.empty())
+                        break;
+                    for (int origIdx : failingOriginals)
+                    {
+                        const auto itSw = sweepIndexByOriginal.find(origIdx);
+                        if (itSw != sweepIndexByOriginal.end() && !downgradedSweeps[itSw->second])
+                            downgradeSweepInPlace(itSw->second, "In-place quality/volume audit failed");
+                    }
+                    if (pendingTetDowngrades.empty())
+                        break;
+                    prepareDowngradedSweeps();
+                    wfHeartbeat.state = nullptr;
+                    parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+                    if (!parentComputed)
+                        throw std::runtime_error("Native SMESH parent Compute failed after in-place quality recovery" +
+                                                 computeError(*mesh, meshShape));
+                    result->sweptVolumes = 0;
+                    result->tetVolumes = 0;
+                    for (int i : included)
+                    {
+                        auto* sub = mesh->GetSubMesh(solids[i - 1])->GetSubMeshDS();
+                        std::size_t volumeCount = 0;
+                        if (sub)
+                        {
+                            auto cells = sub->GetElements();
+                            while (cells->more())
+                                if (cells->next()->GetType() == SMDSAbs_Volume) ++volumeCount;
+                        }
+                        if (!volumeCount)
+                            throw std::runtime_error("Native SMESH produced no volume cells on original solid " +
+                                                     std::to_string(i) + computeError(*mesh, solids[i - 1]));
+                        if (sweepOriginals.count(i)) ++result->sweptVolumes;
+                        else ++result->tetVolumes;
+                    }
+                    countElements(*mesh, result->elements);
+                    log("[SMESH InPlaceAudit] Re-compute round " + std::to_string(qRound + 1) +
+                        " completed: Sweep SubMeshes=" + std::to_string(result->sweptVolumes) +
+                        ", Tet SubMeshes=" + std::to_string(result->tetVolumes) + ".");
+                }
+            }
         }
         else
         {
@@ -7325,7 +7520,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         finalizeAndExportConformalMesh(
             *mesh, solids, faces, owners, included, sweepOriginals, regions,
             solidInfoByShapeId, faceRoleByFaceId, uiFaceMap, request, result, preferHex,
-            result->sweptVolumes, result->tetVolumes, log);
+            result->sweptVolumes, result->tetVolumes, log,
+            meshCallback, meshCallbackContext);
 
         if (canUseConformalSession && !anySweepDowngraded)
         {
@@ -7455,8 +7651,10 @@ extern "C" CAE_SMESH_API int cae_smesh_generate_workflow(const CaeSMESHWorkflowR
             setError(error,capacity,"Sweep/Tet workflows require a complete first-order parent Mesh");return 1;
         }
         const auto& p=input->parameters;
+        const bool hasVtkPath = (p.vtkPathUtf8 && *p.vtkPathUtf8);
         CaeSMESHMixedRequest mixed{};mixed.brepPathUtf8=p.brepPathUtf8;mixed.vtkPathUtf8=p.vtkPathUtf8;
-        const std::string preview=std::string(p.vtkPathUtf8)+".sweep.vtk",report=std::string(p.vtkPathUtf8)+".sweep.log";
+        const std::string preview = hasVtkPath ? (std::string(p.vtkPathUtf8)+".sweep.vtk") : std::string();
+        const std::string report = hasVtkPath ? (std::string(p.vtkPathUtf8)+".sweep.log") : std::string();
         mixed.sweepVtkPathUtf8=preview.c_str();mixed.reportPathUtf8=report.c_str();
         mixed.sweeps=workflow->sweeps;mixed.sweepCount=workflow->sweepCount;
         std::vector<std::int32_t> labels;
@@ -7469,7 +7667,7 @@ extern "C" CAE_SMESH_API int cae_smesh_generate_workflow(const CaeSMESHWorkflowR
         CaeSMESHMixedResult output{};
         const int status=runConformalMesh(&mixed,&output,error,capacity,workflow->preferHex!=0,workflow->scopes,workflow->scopeCount,
             false,1.,nullptr,0,nullptr,0,workflow->faces,workflow->faceCount,
-            workflow->preferHex==2);
+            workflow->preferHex==2, workflow->meshCallback, workflow->meshCallbackContext);
         if(status==0) {
             result->nodes=output.elements.nodes;result->solids=output.sweptVolumes+output.tetVolumes;
             result->tetrahedra=output.elements.tetrahedra;result->prisms=output.elements.prisms;
@@ -7490,12 +7688,14 @@ extern "C" CAE_SMESH_API int cae_smesh_generate_workflow(const CaeSMESHWorkflowR
             workflow->selectedSolids,workflow->selectedSolidCount,workflow->scopes,workflow->scopeCount,nullptr,0,
             workflow->sessionUtf8,workflow->resetSession!=0,false,
             workflow->faceMinimums,workflow->faceMinimumCount,false,0.,
-            nullptr,0,surfaceSolids.data(),int(surfaceSolids.size()),false,0,nullptr,nullptr,0,input->elementOrder);
+            nullptr,0,surfaceSolids.data(),int(surfaceSolids.size()),false,0,nullptr,nullptr,0,input->elementOrder,
+            workflow->meshCallback, workflow->meshCallbackContext);
     }
     try {
         ComputeLock lock;
         const auto& request = input->parameters;
-        if (!request.brepPathUtf8 || !request.vtkPathUtf8 ||
+        const bool hasVtkPath = (request.vtkPathUtf8 && *request.vtkPathUtf8);
+        if (!request.brepPathUtf8 || (!hasVtkPath && !workflow->meshCallback) ||
             !std::isfinite(request.maxSize) || request.maxSize <= 0.0 ||
             !std::isfinite(request.minSize) || request.minSize < 0.0 || request.minSize > request.maxSize)
             throw std::invalid_argument("Invalid SMESH surface geometry or sizes");
@@ -7587,9 +7787,13 @@ extern "C" CAE_SMESH_API int cae_smesh_generate_workflow(const CaeSMESHWorkflowR
         if (!grid->GetNumberOfCells()) throw std::runtime_error("SMESH produced no surface elements");
         grid->GetCellData()->AddArray(regions);
         grid->GetFieldData()->AddArray(caeBoundaryFacets(*mesh, pointIds, 2));
-        auto writer = vtkSmartPointer<vtkUnstructuredGridWriter>::New();
-        writer->SetFileName(request.vtkPathUtf8); writer->SetInputData(grid); writer->SetFileTypeToBinary();
-        if (!writer->Write()) throw std::runtime_error("Cannot write SMESH surface VTK");
+        if (workflow->meshCallback)
+            exportMeshToMemory(*mesh, shapeRegions, 2, workflow->meshCallback, workflow->meshCallbackContext);
+        if (hasVtkPath) {
+            auto writer = vtkSmartPointer<vtkUnstructuredGridWriter>::New();
+            writer->SetFileName(request.vtkPathUtf8); writer->SetInputData(grid); writer->SetFileTypeToBinary();
+            if (!writer->Write()) throw std::runtime_error("Cannot write SMESH surface VTK");
+        }
         result->nodes = mesh->NbNodes(); result->solids = faces.Extent(); return 0;
     } catch (const std::exception& ex) { setError(error, capacity, ex.what()); return 1; }
     catch (...) { setError(error, capacity, "Unknown SMESH surface exception"); return 1; }

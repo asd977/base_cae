@@ -8,6 +8,7 @@
 #include "core/SmeshOccPartitioner.h"
 #include "core/SmeshAutoDecomposer.h"
 #include "core/SmeshAutoPlanner.h"
+#include "core/MeshSizeField.h"
 
 #include <BOPAlgo_Builder.hxx>
 #include <BRepAdaptor_Curve.hxx>
@@ -46,6 +47,7 @@
 #include <TopoDS_Shape.hxx>
 
 #include <vtkCell.h>
+#include <vtkCellArray.h>
 #include <vtkCellData.h>
 #include <vtkCellType.h>
 #include <vtkDataArray.h>
@@ -59,6 +61,7 @@
 #include <vtkPoints.h>
 #include <vtkSmartPointer.h>
 #include <vtkStringArray.h>
+#include <vtkUnsignedCharArray.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkUnstructuredGridWriter.h>
 #include <vtkUnstructuredGridReader.h>
@@ -2479,6 +2482,20 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                     planner.edgeSegments.insert(id, {std::max(1, int(count)), 1.0});
                 }
             }
+            std::map<int, double> fieldVolumeTargets, fieldFaceTargets, fieldEdgeTargets;
+            for (auto it = planner.volumeSizeTargets.cbegin(); it != planner.volumeSizeTargets.cend(); ++it)
+                fieldVolumeTargets[it.key()] = it.value();
+            for (auto it = planner.faceSizeTargets.cbegin(); it != planner.faceSizeTargets.cend(); ++it)
+                fieldFaceTargets[it.key()] = it.value();
+            for (auto it = targets.cbegin(); it != targets.cend(); ++it) {
+                if (it.key().first == 1)
+                    fieldEdgeTargets[it.key().second] = it.value();
+            }
+            MeshSizeField sizeField;
+            if (sizeField.build(info.meshShape,
+                                MeshSizeFieldConfig{request.lenMax, request.lenMin, params.fineness, request.growthRate},
+                                fieldVolumeTargets, fieldFaceTargets, fieldEdgeTargets))
+                planner.sizeField = &sizeField;
             QElapsedTimer tPlan;
             tPlan.start();
             automaticPlan = SmeshAutoPlanner::plan(planner, request, sweeps, &plannedEdgeSegments);
@@ -2724,14 +2741,32 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         using Generate = decltype(&cae_smesh_generate_workflow);
         const auto abi = reinterpret_cast<Abi>(library.resolve("cae_smesh_abi_version"));
         const auto generate = reinterpret_cast<Generate>(library.resolve("cae_smesh_generate_workflow"));
-        if (!abi || abi() != 16 || !generate) { setError(errMsg, QStringLiteral("网格计算组件版本不匹配，请重新编译。")); return false; }
+        if (!abi || abi() != 17 || !generate) { setError(errMsg, QStringLiteral("网格计算组件版本不匹配，请重新编译。")); return false; }
         char error[8192]{}; CaeSMESHNetgenResult nativeResult{};
+        struct InMemoryMeshReceiver {
+            const SmeshMeshingRequest* req = nullptr;
+            vtkSmartPointer<vtkUnstructuredGrid> grid;
+            QSet<int> inPlaceDowngradedSolids;
+            QStringList inPlaceReasons;
+        } memReceiver{&request};
         const auto progress = [](void* context, const char* message) {
-            const auto* req = static_cast<const SmeshMeshingRequest*>(context);
-            if (!req || !req->progress)
+            auto* recv = static_cast<InMemoryMeshReceiver*>(context);
+            if (!recv || !message)
                 return;
             QString msg = QString::fromUtf8(message).trimmed();
             if (msg.isEmpty())
+                return;
+            if (msg.startsWith(QStringLiteral("[SMESH InPlaceRecovery]")) ||
+                msg.startsWith(QStringLiteral("[SMESH InPlaceAudit]"))) {
+                static const QRegularExpression reSolid(QStringLiteral(R"(Solid=(\d+))"));
+                const auto m = reSolid.match(msg);
+                if (m.hasMatch())
+                    recv->inPlaceDowngradedSolids.insert(m.captured(1).toInt());
+                if (msg.startsWith(QStringLiteral("[SMESH InPlaceRecovery]")))
+                    recv->inPlaceReasons.push_back(msg);
+            }
+            const auto* req = recv->req;
+            if (!req || !req->progress)
                 return;
             // Filter internal technical trace diagnostics; keep concise region progress & cell counts.
             if (msg.startsWith(QStringLiteral("[网格耗时]")))
@@ -2810,12 +2845,71 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             msg.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
             req->progress(msg);
         };
+        auto meshCallbackFn = [](void* ctx, const CaeSMESHMemoryMesh* m) {
+            auto* receiver = static_cast<InMemoryMeshReceiver*>(ctx);
+            if (!receiver || !m || !m->points || m->nodeCount <= 0 ||
+                !m->cellTypes || !m->cellOffsets || !m->cellConn || m->cellCount <= 0)
+                return;
+            auto memGrid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+            auto ptsData = vtkSmartPointer<vtkDoubleArray>::New();
+            ptsData->SetNumberOfComponents(3);
+            ptsData->SetNumberOfTuples(static_cast<vtkIdType>(m->nodeCount));
+            std::memcpy(ptsData->GetVoidPointer(0), m->points,
+                        static_cast<std::size_t>(m->nodeCount) * 3U * sizeof(double));
+            auto pts = vtkSmartPointer<vtkPoints>::New();
+            pts->SetData(ptsData);
+            memGrid->SetPoints(pts);
+
+            auto offsets = vtkSmartPointer<vtkIdTypeArray>::New();
+            offsets->SetNumberOfValues(static_cast<vtkIdType>(m->cellCount + 1));
+            for (std::int64_t i = 0; i <= m->cellCount; ++i)
+                offsets->SetValue(static_cast<vtkIdType>(i), static_cast<vtkIdType>(m->cellOffsets[i]));
+
+            const std::int64_t connCount = m->cellOffsets[m->cellCount];
+            auto conn = vtkSmartPointer<vtkIdTypeArray>::New();
+            conn->SetNumberOfValues(static_cast<vtkIdType>(connCount));
+            for (std::int64_t i = 0; i < connCount; ++i)
+                conn->SetValue(static_cast<vtkIdType>(i), static_cast<vtkIdType>(m->cellConn[i]));
+
+            auto cells = vtkSmartPointer<vtkCellArray>::New();
+            cells->SetData(offsets, conn);
+
+            auto types = vtkSmartPointer<vtkUnsignedCharArray>::New();
+            types->SetNumberOfValues(static_cast<vtkIdType>(m->cellCount));
+            for (std::int64_t i = 0; i < m->cellCount; ++i)
+                types->SetValue(static_cast<vtkIdType>(i), static_cast<unsigned char>(m->cellTypes[i]));
+
+            memGrid->SetCells(types, cells);
+
+            if (m->cellRegions) {
+                auto regionsArr = vtkSmartPointer<vtkIntArray>::New();
+                regionsArr->SetName("matype");
+                regionsArr->SetNumberOfValues(static_cast<vtkIdType>(m->cellCount));
+                std::memcpy(regionsArr->GetVoidPointer(0), m->cellRegions,
+                            static_cast<std::size_t>(m->cellCount) * sizeof(std::int32_t));
+                memGrid->GetCellData()->AddArray(regionsArr);
+            }
+
+            if (m->boundaryFacets && m->boundaryFacetCount > 0) {
+                auto facetsArr = vtkSmartPointer<vtkIntArray>::New();
+                facetsArr->SetName("SmeshBoundaryFacets");
+                facetsArr->SetNumberOfComponents(23);
+                facetsArr->SetNumberOfTuples(static_cast<vtkIdType>(m->boundaryFacetCount));
+                std::memcpy(facetsArr->GetVoidPointer(0), m->boundaryFacets,
+                            static_cast<std::size_t>(m->boundaryFacetCount) * 23U * sizeof(std::int32_t));
+                memGrid->GetFieldData()->AddArray(facetsArr);
+            }
+            receiver->grid = memGrid;
+        };
+        workflowNative.meshCallback = meshCallbackFn;
+        workflowNative.meshCallbackContext = &memReceiver;
+        params.vtkPathUtf8 = "";
         int nativeStatus = 0;
         {
             NativeCancellationBinding cancellation(library, request.cancelled);
             if (cancelled()) return false;
             nativeStatus = generate(&workflowNative, &nativeResult, error, sizeof(error), progress,
-                                    const_cast<SmeshMeshingRequest*>(&request));
+                                    &memReceiver);
         }
         Q_UNUSED(nativeStatus);
         if (cancelled()) return false;
@@ -2859,10 +2953,29 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             }
             return false;
         }
-        auto reader = vtkSmartPointer<vtkUnstructuredGridReader>::New();
-        reader->SetFileName(QFile::encodeName(rawPath).constData()); reader->ReadAllScalarsOn(); reader->Update();
-        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New(); grid->DeepCopy(reader->GetOutput());
-        if (!grid->GetNumberOfPoints() || !grid->GetNumberOfCells()) {
+        if (!memReceiver.inPlaceDowngradedSolids.isEmpty()) {
+            for (auto& reg : automaticPlan.regions) {
+                if (memReceiver.inPlaceDowngradedSolids.contains(reg.solidIndex)) {
+                    reg.method = SmeshAutoMethod::Tetrahedron;
+                    reg.reason = QStringLiteral("原生网格质检/扫掠适应性未通过，已原地降级为四面体。");
+                }
+            }
+            if (!memReceiver.inPlaceReasons.isEmpty()) {
+                const QString joined = memReceiver.inPlaceReasons.join(QLatin1Char('\n'));
+                automaticPlan.retryReason = automaticPlan.retryReason.isEmpty()
+                    ? joined
+                    : (automaticPlan.retryReason + QLatin1Char('\n') + joined);
+            } else if (automaticPlan.retryReason.isEmpty()) {
+                automaticPlan.retryReason = QStringLiteral("部分扫掠区域已在原生网格会话中原地降级为共形四面体。");
+            }
+        }
+        vtkSmartPointer<vtkUnstructuredGrid> grid = memReceiver.grid;
+        if (!grid && !rawPath.isEmpty() && QFileInfo::exists(rawPath)) {
+            auto reader = vtkSmartPointer<vtkUnstructuredGridReader>::New();
+            reader->SetFileName(QFile::encodeName(rawPath).constData()); reader->ReadAllScalarsOn(); reader->Update();
+            grid = vtkSmartPointer<vtkUnstructuredGrid>::New(); grid->DeepCopy(reader->GetOutput());
+        }
+        if (!grid || !grid->GetNumberOfPoints() || !grid->GetNumberOfCells()) {
             setError(errMsg, QStringLiteral("没有生成有效网格单元。")); return false;
         }
         if (request.automaticSweep) {

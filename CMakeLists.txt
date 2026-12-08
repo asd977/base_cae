@@ -93,6 +93,7 @@ include("${CMAKE_SOURCE_DIR}/cmake/ThirdPartyDockingWidget.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/ThirdPartySARibbon.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/ThirdPartyVTK.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/ThirdPartyGDAL.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/ThirdPartyHiGHS.cmake")
 
 add_subdirectory(core)
 add_subdirectory(plugins)
