@@ -266,21 +266,33 @@ bool configureDelaunayFriendly3DVolume(NETGENPlugin_Hypothesis* volHyp,
                                       const SolidVolumeDelaunayProfile& prof,
                                       double solidMax,
                                       double solidMin,
-                                      int baseFineness)
+                                      int baseFineness,
+                                      bool recoveryTighten = false)
 {
-    if (!volHyp || !prof.isThinOrComplex || std::getenv("CAE_SMESH_DISABLE_DELAUNAY_TUNING") != nullptr)
+    if (!volHyp || !prof.isThinOrComplex)
         return false;
 
     bool changed = false;
+    if (volHyp->GetMinSize() > 0.0)
+    {
+        // volHyp is strictly a 3D-only NETGEN_3D volume hypothesis (surfHyp already enforces
+        // surface min size); leaving a large manual MinSize on 3D volume meshing prevents
+        // CalcLocalH / advancing-front from adapting down to tiny valid surface triangles.
+        volHyp->SetMinSize(0.0);
+        changed = true;
+    }
+    const double targetGrowth = recoveryTighten ? 0.25 : 0.35;
     const double curGrowth = volHyp->GetGrowthRate();
-    if (curGrowth > 0.38 || baseFineness <= NETGENPlugin_Hypothesis::Coarse)
+    if (curGrowth > targetGrowth + 0.03 ||
+        (volHyp->GetFineness() != NETGENPlugin_Hypothesis::UserDefined &&
+         baseFineness <= NETGENPlugin_Hypothesis::Coarse))
     {
         const double nbSegEdge = volHyp->GetNbSegPerEdge();
         const double nbSegRad = volHyp->GetNbSegPerRadius();
         const int surfSteps = volHyp->GetNbSurfOptSteps();
         const int volSteps = volHyp->GetNbVolOptSteps();
         volHyp->SetFineness(NETGENPlugin_Hypothesis::UserDefined);
-        volHyp->SetGrowthRate(0.35);
+        volHyp->SetGrowthRate(targetGrowth);
         volHyp->SetNbSegPerEdge(nbSegEdge);
         volHyp->SetNbSegPerRadius(nbSegRad);
         volHyp->SetNbSurfOptSteps(surfSteps);
@@ -291,9 +303,12 @@ bool configureDelaunayFriendly3DVolume(NETGENPlugin_Hypothesis* volHyp,
     if (std::isfinite(solidMax) && solidMax > 0.0 &&
         prof.characteristicThickness > 0.0 && solidMax > 3.5 * prof.characteristicThickness)
     {
-        const double safeFloor = std::max(std::max(0.0, solidMin) * 2.0, solidMax * 0.30);
-        const double matchedMax = std::clamp(prof.characteristicThickness * 3.0, safeFloor, solidMax);
-        if (matchedMax < solidMax * 0.98)
+        const double floorRatio = recoveryTighten ? 0.08 : 0.30;
+        const double thickMult  = recoveryTighten ? 0.95 : 3.0;
+        const double safeFloor = std::max(std::max(0.0, solidMin) * 2.0, solidMax * floorRatio);
+        const double matchedMax = std::clamp(prof.characteristicThickness * thickMult, safeFloor, solidMax);
+        if (matchedMax < solidMax * 0.98 &&
+            (volHyp->GetMaxSize() <= 0.0 || matchedMax < volHyp->GetMaxSize() - 1.0e-6))
         {
             volHyp->SetMaxSize(matchedMax);
             volHyp->SetMinSize(std::min(volHyp->GetMinSize(), matchedMax));

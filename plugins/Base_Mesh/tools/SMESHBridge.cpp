@@ -105,6 +105,7 @@
 #include <set>
 #include <map>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -128,6 +129,7 @@ namespace
 #include "smesh_bridge/NativeSizeField.h"
 #include "smesh_bridge/NativeMeshAudit.h"
 #include "smesh_bridge/NativeMeshSession.h"
+#include "smesh_bridge/NativeRecoveryEngine.h"
 }
 
 extern "C" CAE_SMESH_API void cae_smesh_reset_cancel()
@@ -2851,68 +2853,99 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                 : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
             progressGuard.releaseAll();
             if (!computed && !request->boundaryLayerEnabled && session->completed.empty()) {
-                const std::string overlapErr = computeError(*mesh, computeShape);
-                auto isRetriableSurface3dFailure = [](const std::string& err) {
-                    return err.find("boundary mesh is overlapping") != std::string::npos ||
-                           err.find("Stop meshing since too many attempts") != std::string::npos;
+                auto diagnoseTet = [&]() {
+                    return diagnoseMeshFailures(
+                        *mesh, solids.Extent(),
+                        [&](int idx) { return solids(idx); },
+                        [&](int idx) { return isSelected(idx); },
+                        [](int) { return false; });
                 };
-                if (isRetriableSurface3dFailure(overlapErr)) {
+                NativeFailureDiagnosis diag = diagnoseTet();
+                if (diag.hasRetriableSurfaceOrTetFailure) {
                     SMESH_HypoFilter surf2dFilter(SMESH_HypoFilter::HasName("NETGEN_Parameters_2D"));
-                    auto collectFailingSolids = [&](std::vector<int>& outSolids, std::set<int>& outSolidSet) {
-                        outSolids.clear();
-                        outSolidSet.clear();
-                        for (int i = 1; i <= solids.Extent(); ++i) {
-                            if (!isSelected(i)) continue;
-                            bool thisSolidFailed = false;
-                            if (auto* sm = mesh->GetSubMesh(solids(i))) {
-                                if (const auto f = sm->GetComputeError(); f && !f->IsOK())
-                                    thisSolidFailed = true;
-                            }
-                            TopTools_IndexedMapOfShape sf;
-                            TopExp::MapShapes(solids(i), TopAbs_FACE, sf);
-                            for (int fi = 1; fi <= sf.Extent() && !thisSolidFailed; ++fi) {
-                                if (auto* fsm = mesh->GetSubMesh(sf(fi))) {
-                                    if (const auto ff = fsm->GetComputeError(); ff && !ff->IsOK())
-                                        thisSolidFailed = true;
-                                }
-                            }
-                            if (thisSolidFailed) {
-                                outSolids.push_back(i);
-                                outSolidSet.insert(i);
-                            }
-                        }
+                    SMESH_HypoFilter directNetgen2dFilter(SMESH_HypoFilter::IsAlgo());
+                    directNetgen2dFilter.Or(SMESH_HypoFilter::HasName("NETGEN_Parameters_2D"));
+                    SMESH_HypoFilter anyAlgoFilter(SMESH_HypoFilter::IsAlgo());
+
+                    Surface2DRecoveryState tetRec;
+                    tetRec.faceNetgenHyps = faceSubmeshHyps;
+                    std::map<int, int> tetUnlocalizedAttempts;
+
+                    auto requireHypFn = [](SMESH_Mesh& m, const TopoDS_Shape& s, SMESH_Hypothesis& h, const char* lbl) {
+                        requireHypothesis(m, s, h, lbl);
                     };
-                    auto steppedMin = [](double curMin, double maxSz, double factor = 0.30) -> double {
-                        if (curMin <= 0.0) return 0.0;
-                        const double next = curMin * factor;
-                        return (maxSz > 0.0 && next < maxSz * 0.004) ? 0.0 : next;
-                    };
-                    auto activeSurfHypOnFace = [&](const TopoDS_Shape& f) -> const NETGENPlugin_Hypothesis_2D* {
+                    auto activeSurfHypOnFace = [&](const TopoDS_Shape& f, bool exactOnly = false) -> const NETGENPlugin_Hypothesis_2D* {
                         std::list<const SMESHDS_Hypothesis*> used;
-                        mesh->GetHypotheses(f, surf2dFilter, used, true);
+                        mesh->GetHypotheses(f, surf2dFilter, used, !exactOnly);
                         for (const auto* h : used) {
                             if (const auto* p = dynamic_cast<const NETGENPlugin_Hypothesis_2D*>(h))
                                 return p;
                         }
                         return nullptr;
                     };
+                    auto ensureMefisto1DOnCleanedEdges = [&]() {
+                        ensureMefisto1DOnCleanedEdgesShared(
+                            gen, *mesh, tetRec, request->maxSize, anyAlgoFilter, nullptr, make, requireHypFn);
+                    };
+                    auto switchFaceToMefisto2D = [&](const TopoDS_Shape& face, int fid) -> bool {
+                        return switchFaceToMefisto2DShared(
+                            gen, *mesh, tetRec, face, fid, directNetgen2dFilter, make, requireHypFn);
+                    };
+                    auto ensureSurgicalFaceHyp = [&](const TopoDS_Shape& face, int fid, double fallbackMax,
+                                                     int recoveryTier, double maxScale,
+                                                     std::set<const NETGENPlugin_Hypothesis_2D*>& outModHyps,
+                                                     std::set<int>& outModFaces,
+                                                     bool isOverlapFace = false,
+                                                     bool isHeavySolid = false) -> bool {
+                        return ensureSurgicalFaceNetgen2DShared(
+                            gen, *mesh, tetRec, face, fid, fallbackMax, request->maxSize,
+                            recoveryTier, maxScale, isOverlapFace, isHeavySolid,
+                            activeSurfHypOnFace, make, requireHypFn, &outModHyps, &outModFaces);
+                    };
                     auto selectiveCleanAndCompute = [&](const std::vector<int>& targetSolids,
                                                         const std::set<int>& targetSolidSet,
                                                         const std::set<const NETGENPlugin_Hypothesis_2D*>& modSurfHyps,
                                                         const std::set<int>& modFaceIds,
-                                                        bool includeAllTargetFaces) -> bool {
+                                                        const std::set<int>& fullCleanSolids,
+                                                        const std::set<int>& protectHealthyNeighbors,
+                                                        bool surfaceOnlyPass = false) -> bool {
                         TopTools_IndexedMapOfShape dirtyFaces;
                         for (int sid : targetSolids) {
+                            const bool cleanAllOfSolid = fullCleanSolids.count(sid) != 0;
+                            const bool protect = cleanAllOfSolid && (protectHealthyNeighbors.count(sid) != 0);
                             TopTools_IndexedMapOfShape sf;
                             TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
                             for (int fi = 1; fi <= sf.Extent(); ++fi) {
                                 const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
-                                const bool matchesFace = includeAllTargetFaces ||
+                                bool allowFullCleanFace = cleanAllOfSolid;
+                                if (allowFullCleanFace && protect) {
+                                    const int ownerIdx = faceOwners.FindIndex(sf(fi));
+                                    if (ownerIdx > 0) {
+                                        const auto& owners = faceOwners.FindFromIndex(ownerIdx);
+                                        for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
+                                            const int oSid = solids.FindIndex(it.Value());
+                                            if (oSid > 0 && oSid != sid && isSelected(oSid) &&
+                                                !targetSolidSet.count(oSid) && !fullCleanSolids.count(oSid)) {
+                                                auto* nSub = mesh->GetSubMesh(solids(oSid));
+                                                if (nSub && nSub->IsMeshComputed()) {
+                                                    allowFullCleanFace = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                const bool matchesFace = allowFullCleanFace ||
                                     (fid > 0 && modFaceIds.count(fid)) ||
                                     (!modSurfHyps.empty() && modSurfHyps.count(activeSurfHypOnFace(sf(fi))));
                                 if (matchesFace)
                                     dirtyFaces.Add(sf(fi));
                             }
+                        }
+                        for (int fid : modFaceIds) {
+                            const TopoDS_Shape f = mesh->GetMeshDS()->IndexToShape(fid);
+                            if (!f.IsNull() && f.ShapeType() == TopAbs_FACE)
+                                dirtyFaces.Add(f);
                         }
                         std::set<int> affectedSolids = targetSolidSet;
                         for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi) {
@@ -2929,13 +2962,22 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                         for (int i = 1; i <= solids.Extent(); ++i)
                             if (isSelected(i)) ++selectedCount;
 
-                        if (selectedCount > 0 && int(affectedSolids.size()) * 2 > selectedCount && !dirtyFaces.IsEmpty()) {
+                        if (selectedCount > 0 && int(affectedSolids.size()) >= selectedCount && !dirtyFaces.IsEmpty()) {
                             mesh->Clear();
                         } else {
                             TopTools_IndexedMapOfShape keptEdges;
                             for (int i = 1; i <= solids.Extent(); ++i) {
-                                if (!isSelected(i) || affectedSolids.count(i)) continue;
-                                TopExp::MapShapes(solids(i), TopAbs_EDGE, keptEdges);
+                                if (!isSelected(i)) continue;
+                                if (!affectedSolids.count(i)) {
+                                    TopExp::MapShapes(solids(i), TopAbs_EDGE, keptEdges);
+                                } else {
+                                    TopTools_IndexedMapOfShape sf;
+                                    TopExp::MapShapes(solids(i), TopAbs_FACE, sf);
+                                    for (int fi = 1; fi <= sf.Extent(); ++fi) {
+                                        if (!dirtyFaces.Contains(sf(fi)))
+                                            TopExp::MapShapes(sf(fi), TopAbs_EDGE, keptEdges);
+                                    }
+                                }
                             }
                             for (int sid : affectedSolids) {
                                 if (auto* sSub = mesh->GetSubMesh(solids(sid)))
@@ -2956,7 +2998,35 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                 }
                             }
                         }
+                        ensureMefisto1DOnCleanedEdges();
                         requireNotCancelled();
+                        if (surfaceOnlyPass) {
+                            TSetOfInt previewShapes;
+                            const int flags2d = groupedSelection ? SMESH_Gen::SHAPE_ONLY : SMESH_Gen::COMPACT_MESH;
+                            attachParentProgress(progressGuard);
+                            (void)runCancellableCompute(gen, *mesh, computeShape, activeCancellation,
+                                                        flags2d, ::MeshDim_2D, &previewShapes);
+                            progressGuard.releaseAll();
+                            requireNotCancelled();
+                            bool anyFaceStillFailed = false;
+                            for (int sid = 1; sid <= solids.Extent() && !anyFaceStillFailed; ++sid) {
+                                if (!isSelected(sid)) continue;
+                                TopTools_IndexedMapOfShape sf;
+                                TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
+                                for (int fi = 1; fi <= sf.Extent(); ++fi) {
+                                    if (auto* fsm = mesh->GetSubMesh(sf(fi))) {
+                                        const auto ferr = fsm->GetComputeError();
+                                        if ((ferr && !ferr->IsOK()) ||
+                                            fsm->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE) {
+                                            anyFaceStillFailed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (anyFaceStillFailed)
+                                return false;
+                        }
                         attachParentProgress(progressGuard);
                         const bool ok = groupedSelection
                             ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
@@ -2964,26 +3034,50 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                         progressGuard.releaseAll();
                         return ok;
                     };
-                    auto solidPreviewList = [](const std::vector<int>& sids) {
-                        std::string idList;
-                        const std::size_t previewCount = std::min<std::size_t>(sids.size(), 8);
-                        for (std::size_t k = 0; k < previewCount; ++k) {
-                            if (k > 0) idList += u8"、";
-                            idList += std::to_string(sids[k]);
+
+                    const TopTools_IndexedMapOfShape emptyExcluded;
+                    std::map<int, int> tetSurgicalOverlapAttempts;
+                    std::map<int, int> tetOverlapFaceAttempts;
+                    for (int recoveryPass = 0; recoveryPass < 7 && !computed; ++recoveryPass) {
+                        if (recoveryPass > 0)
+                            diag = diagnoseTet();
+                        if (!diag.hasRetriableSurfaceOrTetFailure)
+                            break;
+
+                        if (diag.solids.empty()) {
+                            bool relaxedGlobal = false;
+                            for (const auto& h : session->hypotheses) {
+                                if (auto* ng = dynamic_cast<NETGENPlugin_Hypothesis*>(h.get())) {
+                                    relaxedGlobal |= applyCurvatureProximityRecovery(
+                                        ng, recoveryPass, 0.85,
+                                        (request->fineness <= NETGENPlugin_Hypothesis::VeryCoarse) ? 0 : 1,
+                                        /*isVolume=*/true);
+                                } else if (auto* ng2d = dynamic_cast<NETGENPlugin_Hypothesis_2D*>(h.get())) {
+                                    relaxedGlobal |= applyCurvatureProximityRecovery(
+                                        ng2d, recoveryPass, 0.85, 0, /*isVolume=*/false);
+                                }
+                            }
+                            if (relaxedGlobal) {
+                                notify(u8"[SMESH 自动放宽] 检测到全局网格受阻，已升级曲率与邻近密度并重试…");
+                                mesh->Clear();
+                                requireNotCancelled();
+                                attachParentProgress(progressGuard);
+                                computed = groupedSelection
+                                    ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
+                                    : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
+                                progressGuard.releaseAll();
+                            }
+                            break;
                         }
-                        if (sids.size() > previewCount)
-                            idList += u8" 等 " + std::to_string(sids.size()) + u8" 个";
-                        return idList;
-                    };
 
-                    std::vector<int> failedSolids;
-                    std::set<int> failedSolidSet;
-                    collectFailingSolids(failedSolids, failedSolidSet);
+                        std::vector<int> failedSolids;
+                        std::set<int> failedSolidSet = diag.solidSet;
+                        failedSolids.reserve(diag.solids.size());
+                        for (const auto& fs : diag.solids)
+                            failedSolids.push_back(fs.solidIndex);
 
-                    bool relaxedAny = false;
-                    std::map<NETGENPlugin_Hypothesis_2D*, int> surfTotalUsers, surfFailedUsers;
-                    std::map<NETGENPlugin_Hypothesis*, int> volTotalUsers, volFailedUsers;
-                    if (!failedSolids.empty()) {
+                        std::map<NETGENPlugin_Hypothesis_2D*, int> surfTotalUsers, surfFailedUsers;
+                        std::map<NETGENPlugin_Hypothesis*, int> volTotalUsers, volFailedUsers;
                         for (int i = 1; i <= solids.Extent(); ++i) {
                             if (!isSelected(i)) continue;
                             auto* sHyp = solidSurfaceHyps.count(i) ? solidSurfaceHyps[i] : parentSurfaceHyp;
@@ -2998,68 +3092,133 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                             }
                         }
 
-                        std::set<NETGENPlugin_Hypothesis_2D*> relaxedFaceHyps;
+                        bool relaxedAny = false;
+                        int switchedToMefisto = 0;
                         std::set<const NETGENPlugin_Hypothesis_2D*> modifiedSurfHyps;
-                        std::set<int> modifiedFaceIds;
-                        for (int sid : failedSolids) {
+                        const bool mass2DSurfaceFailure = (diag.failedFaceShapeIds.size() >= 4);
+                        std::set<int> modifiedFaceIds = diag.failedFaceShapeIds;
+                        if (!mass2DSurfaceFailure)
+                            modifiedFaceIds.insert(diag.overlapFaceShapeIds.begin(), diag.overlapFaceShapeIds.end());
+                        std::set<int> fullCleanSolids;
+                        std::map<int, std::set<int>> oneRingSeedsBySolid;
+                        std::set<int> processedFailedFaces;
+                        std::set<int> processedOverlapFaces;
+                        std::vector<int> cleanupSolids;
+                        std::set<int> cleanupSolidSet;
+
+                        for (const auto& fsInfo : diag.solids) {
+                            const int sid = fsInfo.solidIndex;
+                            if (mass2DSurfaceFailure && fsInfo.failedFaceShapeIds.empty())
+                                continue;
+                            cleanupSolids.push_back(sid);
+                            cleanupSolidSet.insert(sid);
                             auto metaIt = solidRetryMeta.find(sid);
                             SolidRetryMeta meta = metaIt != solidRetryMeta.end()
                                 ? metaIt->second
                                 : SolidRetryMeta{request->maxSize, request->fineness,
                                                  request->optimize != 0, request->surfaceCurvature != 0, nullptr};
+                            const double fallbackMax = meta.maxSize > 0.0 ? meta.maxSize : request->maxSize;
 
-                            TopTools_IndexedMapOfShape sf;
-                            TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
-
-                            // 1) Relax explicit face-submesh hypotheses on failing solid (stepped + ensure Optimize).
-                            for (int fi = 1; fi <= sf.Extent(); ++fi) {
-                                const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
-                                auto fhIt = faceSubmeshHyps.find(fid);
-                                if (fhIt != faceSubmeshHyps.end() && fhIt->second) {
-                                    auto* fHyp = fhIt->second;
-                                    const double nextMin = steppedMin(fHyp->GetMinSize(), fHyp->GetMaxSize(), 0.30);
-                                    const bool needMin = nextMin < fHyp->GetMinSize();
-                                    const bool needOpt = !fHyp->GetOptimize();
-                                    if ((needMin || needOpt) && !relaxedFaceHyps.count(fHyp)) {
-                                        if (needMin) fHyp->SetMinSize(nextMin);
-                                        if (needOpt) {
-                                            fHyp->SetOptimize(true);
-                                            fHyp->SetNbSurfOptSteps(std::max(1, fHyp->GetNbSurfOptSteps()));
-                                        }
-                                        relaxedFaceHyps.insert(fHyp);
-                                        modifiedSurfHyps.insert(fHyp);
-                                        if (fid > 0) modifiedFaceIds.insert(fid);
+                            for (int fid : fsInfo.failedFaceShapeIds) {
+                                if (!processedFailedFaces.insert(fid).second) {
+                                    if (tetRec.faceNetgenAttempts[fid] == 1 && !tetRec.mefistoFaces.count(fid))
+                                        oneRingSeedsBySolid[sid].insert(fid);
+                                    continue;
+                                }
+                                const TopoDS_Shape face = mesh->GetMeshDS()->IndexToShape(fid);
+                                if (tetRec.faceNetgenAttempts[fid] == 0 && recoveryPass < 2) {
+                                    relaxedAny |= ensureSurgicalFaceHyp(
+                                        face, fid, fallbackMax, /*recoveryTier=*/0, /*maxScale=*/0.80,
+                                        modifiedSurfHyps, modifiedFaceIds);
+                                    tetRec.faceNetgenAttempts[fid] += 1;
+                                    oneRingSeedsBySolid[sid].insert(fid);
+                                } else if (!tetRec.mefistoFaces.count(fid)) {
+                                    if (switchFaceToMefisto2D(face, fid)) {
                                         relaxedAny = true;
-                                    } else if (relaxedFaceHyps.count(fHyp) && fid > 0) {
-                                        modifiedFaceIds.insert(fid);
+                                        ++switchedToMefisto;
                                     }
+                                    if (countNonDegeneratedFaceEdges(face) <= 2 ||
+                                        (faceBoundarySegmentCount(*mesh, face) > 0 &&
+                                         faceBoundarySegmentCount(*mesh, face) < 3)) {
+                                        tetRec.mefistoNeedMinSegs.insert(fid);
+                                        oneRingSeedsBySolid[sid].insert(fid);
+                                    }
+                                    modifiedFaceIds.insert(fid);
+                                } else if (tetRec.mefistoFailedAttempts[fid] < 2) {
+                                    if (auto* fSub = mesh->GetSubMesh(face)) {
+                                        const auto ferr = fSub->GetComputeError();
+                                        if (ferr && ferr->myComment.find("Too few segments") != std::string::npos)
+                                            tetRec.mefistoNeedMinSegs.insert(fid);
+                                    }
+                                    tetRec.mefistoFailedAttempts[fid] += 1;
+                                    oneRingSeedsBySolid[sid].insert(fid);
+                                    modifiedFaceIds.insert(fid);
+                                    relaxedAny = true;
                                 }
                             }
 
-                            // 2) Tighten maxSize (0.55x), bump VeryCoarse->Coarse, enable curvature+optimize,
-                            //    and relax minSize on ONLY the failing solid's own inherited surface faces
-                            //    (avoiding chord sagitta cuts on coarse outer walls without touching neighbors).
+                            const int solidFaceCount = (sid > 0 && sid < int(solidProfiles.size()))
+                                ? solidProfiles[static_cast<std::size_t>(sid)].faceCount : 0;
+                            const bool isHeavySolid = (solidFaceCount >= 250);
+                            std::vector<int> overlapFaces;
+                            if (!mass2DSurfaceFailure && !fsInfo.overlapFaceShapeIds.empty()) {
+                                overlapFaces = fsInfo.overlapFaceShapeIds;
+                                if (solidFaceCount > 0 && solidFaceCount <= 16) {
+                                    TopTools_IndexedMapOfShape smallShellFaces;
+                                    TopExp::MapShapes(solids(sid), TopAbs_FACE, smallShellFaces);
+                                    for (int sfi = 1; sfi <= smallShellFaces.Extent(); ++sfi) {
+                                        const int sfid = mesh->GetMeshDS()->ShapeToIndex(smallShellFaces(sfi));
+                                        if (sfid > 0 &&
+                                            std::find(overlapFaces.begin(), overlapFaces.end(), sfid) == overlapFaces.end()) {
+                                            overlapFaces.push_back(sfid);
+                                        }
+                                    }
+                                }
+                                for (int fid : overlapFaces) {
+                                    if (!processedOverlapFaces.insert(fid).second) {
+                                        oneRingSeedsBySolid[sid].insert(fid);
+                                        continue;
+                                    }
+                                    const TopoDS_Shape face = mesh->GetMeshDS()->IndexToShape(fid);
+                                    const int ovTier = std::min(tetOverlapFaceAttempts[fid], 2);
+                                    tetOverlapFaceAttempts[fid] += 1;
+                                    relaxedAny |= ensureSurgicalFaceHyp(
+                                        face, fid, fallbackMax, ovTier, /*maxScale=*/0.80,
+                                        modifiedSurfHyps, modifiedFaceIds, /*isOverlapFace=*/true,
+                                        /*isHeavySolid=*/isHeavySolid);
+                                    oneRingSeedsBySolid[sid].insert(fid);
+                                }
+                                tetSurgicalOverlapAttempts[sid] += 1;
+                            }
+
+                            const bool isUnlocalized = !mass2DSurfaceFailure &&
+                                fsInfo.hasVolumeFailure && fsInfo.failedFaceShapeIds.empty() &&
+                                (fsInfo.overlapFaceShapeIds.empty() || tetSurgicalOverlapAttempts[sid] >= 3);
                             NETGENPlugin_Hypothesis_2D* sHyp =
                                 solidSurfaceHyps.count(sid) ? solidSurfaceHyps[sid] : parentSurfaceHyp;
-                            const int nextFineness = (meta.fineness == NETGENPlugin_Hypothesis::VeryCoarse)
-                                ? int(NETGENPlugin_Hypothesis::Coarse) : meta.fineness;
-                            const double curSurfMax = meta.maxSize > 0.0
+                            double nextSurfMax = (meta.maxSize > 0.0)
                                 ? meta.maxSize : (sHyp ? sHyp->GetMaxSize() : request->maxSize);
-                            const double nextSurfMax = (curSurfMax > 0.0) ? curSurfMax * 0.55 : curSurfMax;
-                            if (sHyp) {
-                                const double nextMin = std::min(nextSurfMax, steppedMin(sHyp->GetMinSize(), nextSurfMax, 0.30));
+                            if (isUnlocalized && sHyp) {
+                                fullCleanSolids.insert(sid);
+                                TopTools_IndexedMapOfShape sf;
+                                TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
+                                const double curSurfMin = sHyp->GetMinSize();
+                                const double floorMin = (sf.Extent() >= 48)
+                                    ? std::max((curSurfMin > 0.0 ? curSurfMin : sHyp->GetMaxSize() * 0.02) * 0.5,
+                                               sHyp->GetMaxSize() * 0.01)
+                                    : 0.0;
+                                const int uTier = std::min(tetUnlocalizedAttempts[sid], 2);
+                                tetUnlocalizedAttempts[sid] += 1;
+                                const double mScale = (uTier == 0) ? 0.85 : 0.75;
                                 if (surfTotalUsers[sHyp] == surfFailedUsers[sHyp]) {
-                                    if (nextSurfMax > 0.0 && nextSurfMax < sHyp->GetMaxSize())
-                                        sHyp->SetMaxSize(nextSurfMax);
-                                    if (nextMin < sHyp->GetMinSize())
-                                        sHyp->SetMinSize(nextMin);
-                                    if (int(sHyp->GetFineness()) == NETGENPlugin_Hypothesis::VeryCoarse)
-                                        applyNetgenFineness(sHyp, NETGENPlugin_Hypothesis::Coarse, meta.settings);
-                                    sHyp->SetOptimize(true);
-                                    sHyp->SetNbSurfOptSteps(std::max(1, sHyp->GetNbSurfOptSteps()));
-                                    sHyp->SetSurfaceCurvature(true);
+                                    relaxedAny |= applyCurvatureProximityRecovery(
+                                        sHyp, uTier, mScale, 0, /*isVolume=*/false, floorMin);
+                                    if (sf.Extent() < 48) {
+                                        relaxedAny |= applyCurvedOverlapChordalError(
+                                            sHyp, solids(sid), sHyp->GetMaxSize(), uTier);
+                                    }
                                     modifiedSurfHyps.insert(sHyp);
-                                    relaxedAny = true;
+                                    nextSurfMax = sHyp->GetMaxSize();
                                 } else {
                                     TopoDS_Compound targetFaces;
                                     BRep_Builder fBuilder;
@@ -3067,57 +3226,93 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                     std::vector<int> ownedFids;
                                     for (int fi = 1; fi <= sf.Extent(); ++fi) {
                                         const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
-                                        if (faceSubmeshHyps.count(fid)) continue;
-                                        if (activeSurfHypOnFace(sf(fi)) != sHyp) continue;
+                                        if (tetRec.faceNetgenHyps.count(fid) || tetRec.mefistoFaces.count(fid))
+                                            continue;
+                                        if (activeSurfHypOnFace(sf(fi)) != sHyp)
+                                            continue;
+                                        if (uTier == 0) {
+                                            bool touchesHealthyNeighbor = false;
+                                            const int ownerIdx = faceOwners.FindIndex(sf(fi));
+                                            if (ownerIdx > 0) {
+                                                const auto& owners = faceOwners.FindFromIndex(ownerIdx);
+                                                for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
+                                                    const int oSid = solids.FindIndex(it.Value());
+                                                    if (oSid > 0 && oSid != sid && isSelected(oSid) &&
+                                                        !failedSolidSet.count(oSid)) {
+                                                        auto* nSub = mesh->GetSubMesh(solids(oSid));
+                                                        if (nSub && nSub->IsMeshComputed()) {
+                                                            touchesHealthyNeighbor = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (touchesHealthyNeighbor)
+                                                continue;
+                                        }
                                         fBuilder.Add(targetFaces, sf(fi));
                                         if (fid > 0) ownedFids.push_back(fid);
                                     }
                                     if (!ownedFids.empty()) {
                                         auto* algo2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
                                         auto* hyp2d = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
-                                        hyp2d->SetMaxSize(nextSurfMax);
-                                        hyp2d->SetMinSize(nextMin);
-                                        applyNetgenFineness(hyp2d, nextFineness, meta.settings);
-                                        hyp2d->SetOptimize(true);
-                                        hyp2d->SetNbSurfOptSteps(std::max(1, hyp2d->GetNbSurfOptSteps()));
-                                        hyp2d->SetSurfaceCurvature(true);
+                                        const double initSurfMax = (nextSurfMax > 0.0) ? nextSurfMax : request->maxSize;
+                                        hyp2d->SetMaxSize(initSurfMax);
+                                        hyp2d->SetMinSize(sHyp->GetMinSize());
                                         hyp2d->SetQuadAllowed(false);
+                                        (void)applyCurvatureProximityRecovery(
+                                            hyp2d, uTier, mScale, 0, /*isVolume=*/false, floorMin);
+                                        if (sf.Extent() < 48) {
+                                            (void)applyCurvedOverlapChordalError(
+                                                hyp2d, solids(sid), hyp2d->GetMaxSize(), uTier);
+                                        }
                                         requireHypothesis(*mesh, targetFaces, *algo2d, "Targeted overlap retry 2D algo");
                                         requireHypothesis(*mesh, targetFaces, *hyp2d, "Targeted overlap retry 2D params");
+                                        solidSurfaceHyps[sid] = hyp2d;
                                         modifiedSurfHyps.insert(hyp2d);
-                                        for (int fid : ownedFids) modifiedFaceIds.insert(fid);
+                                        for (int fid : ownedFids)
+                                            modifiedFaceIds.insert(fid);
+                                        nextSurfMax = hyp2d->GetMaxSize();
                                         relaxedAny = true;
                                     }
                                 }
+                                if (metaIt != solidRetryMeta.end()) {
+                                    metaIt->second.maxSize = nextSurfMax;
+                                    metaIt->second.fineness = int(NETGENPlugin_Hypothesis::UserDefined);
+                                    metaIt->second.optimize = true;
+                                    metaIt->second.curvature = true;
+                                }
                             }
 
-                            // 3) Relax minSize and enable Optimize on volume hypothesis for this failing solid only,
-                            //    matching nextSurfMax on complex multi-face solids (>= 48 faces) while keeping
-                            //    existing fineness so VeryCoarse does not add extra global 3D smoothing passes.
                             NETGENPlugin_Hypothesis* vHyp =
                                 solidVolumeHyps.count(sid) ? solidVolumeHyps[sid] : parentVolumeHyp;
                             if (vHyp) {
                                 const double curVolMax = vHyp->GetMaxSize();
                                 const int curVolFineness = int(vHyp->GetFineness());
-                                const double nextVolMax =
-                                    (sf.Extent() >= 48 && nextSurfMax > 0.0 && curVolMax > nextSurfMax * 1.05)
-                                        ? nextSurfMax : curVolMax;
-                                const double nextVolMin = (nextVolMax > 0.0)
-                                    ? std::min(nextVolMax, steppedMin(vHyp->GetMinSize(), nextVolMax, 0.30))
-                                    : steppedMin(vHyp->GetMinSize(), curVolMax, 0.30);
-                                const bool volNeed = (nextVolMax > 0.0 && nextVolMax < curVolMax) ||
-                                    (nextVolMin < vHyp->GetMinSize()) || !vHyp->GetOptimize();
+                                const double nextVolMax = (isUnlocalized && nextSurfMax > 0.0 && curVolMax > nextSurfMax * 1.05)
+                                    ? nextSurfMax : curVolMax;
+                                const int targetVolSteps = (meta.fineness <= NETGENPlugin_Hypothesis::VeryCoarse) ? 0 : 1;
+                                const bool hadMsz = !vHyp->GetMeshSizeFile().empty();
+                                const bool hadPosMin = vHyp->GetMinSize() > 0.0;
+                                const bool volNeed = hadMsz || hadPosMin ||
+                                    (nextVolMax > 0.0 && nextVolMax < curVolMax) ||
+                                    !vHyp->GetOptimize() ||
+                                    vHyp->GetNbVolOptSteps() > targetVolSteps;
                                 if (volNeed) {
+                                    perSolidMszPaths.erase(sid);
                                     if (volTotalUsers[vHyp] == volFailedUsers[vHyp]) {
+                                        if (hadMsz) vHyp->SetMeshSizeFile("");
                                         if (nextVolMax > 0.0 && nextVolMax < curVolMax)
                                             vHyp->SetMaxSize(nextVolMax);
-                                        if (nextVolMin < vHyp->GetMinSize())
-                                            vHyp->SetMinSize(nextVolMin);
+                                        if (hadPosMin) vHyp->SetMinSize(0.0);
                                         if (!vHyp->GetOptimize()) vHyp->SetOptimize(true);
+                                        if (vHyp->GetNbVolOptSteps() > targetVolSteps)
+                                            vHyp->SetNbVolOptSteps(targetVolSteps);
                                         if (splitSurfaceAndVolume && sid > 0 && sid < int(solidProfiles.size())) {
+                                            const double baseSolidMax = (meta.maxSize > 0.0) ? meta.maxSize : nextVolMax;
                                             (void)configureDelaunayFriendly3DVolume(
                                                 vHyp, solidProfiles[static_cast<std::size_t>(sid)],
-                                                nextVolMax, nextVolMin, curVolFineness);
+                                                baseSolidMax, 0.0, curVolFineness, /*recoveryTighten=*/true);
                                         }
                                         relaxedAny = true;
                                     } else {
@@ -3126,18 +3321,18 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                             : static_cast<SMESH_Hypothesis*>(make(new NETGENPlugin_NETGEN_2D3D(gen->GetANewId(), gen)));
                                         auto* hyp3d = make(new NETGENPlugin_Hypothesis(gen->GetANewId(), gen));
                                         hyp3d->SetMaxSize(nextVolMax);
-                                        hyp3d->SetMinSize(nextVolMin);
+                                        hyp3d->SetMinSize(0.0);
                                         applyNetgenFineness(hyp3d, curVolFineness, meta.settings);
                                         hyp3d->SetOptimize(true);
+                                        if (hyp3d->GetNbVolOptSteps() > targetVolSteps)
+                                            hyp3d->SetNbVolOptSteps(targetVolSteps);
                                         hyp3d->SetSurfaceCurvature(meta.curvature);
                                         hyp3d->SetQuadAllowed(false);
                                         if (splitSurfaceAndVolume && sid > 0 && sid < int(solidProfiles.size())) {
+                                            const double baseSolidMax = (meta.maxSize > 0.0) ? meta.maxSize : nextVolMax;
                                             (void)configureDelaunayFriendly3DVolume(
                                                 hyp3d, solidProfiles[static_cast<std::size_t>(sid)],
-                                                nextVolMax, nextVolMin, curVolFineness);
-                                            const auto mIt = perSolidMszPaths.find(sid);
-                                            if (mIt != perSolidMszPaths.end() && !mIt->second.empty())
-                                                hyp3d->SetMeshSizeFile(mIt->second);
+                                                baseSolidMax, 0.0, curVolFineness, /*recoveryTighten=*/true);
                                         }
                                         requireHypothesis(*mesh, solids(sid), *algo3d, "Targeted overlap retry 3D algo");
                                         requireHypothesis(*mesh, solids(sid), *hyp3d, "Targeted overlap retry 3D params");
@@ -3146,237 +3341,52 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                     }
                                 }
                             }
-                            if (metaIt != solidRetryMeta.end()) {
-                                metaIt->second.maxSize = nextSurfMax;
-                                metaIt->second.fineness = nextFineness;
-                                metaIt->second.optimize = true;
-                                metaIt->second.curvature = true;
-                            }
                         }
 
-                        if (relaxedAny) {
-                            const bool isOverlapErr =
-                                overlapErr.find("boundary mesh is overlapping") != std::string::npos;
-                            notify(std::string(u8"[SMESH 自动放宽] 区域 ") + solidPreviewList(failedSolids) +
-                                   (isOverlapErr
-                                        ? u8" 表面网格重叠，已仅对失败区域调整最小尺寸与表面优化并重试…"
-                                        : u8" 局部体网格填充受阻，已仅对失败区域调整最小尺寸与表面优化并重试…"));
-                            computed = selectiveCleanAndCompute(
-                                failedSolids, failedSolidSet, modifiedSurfHyps, modifiedFaceIds, false);
+                        for (const auto& kvSeeds : oneRingSeedsBySolid) {
+                            const int sid = kvSeeds.first;
+                            if (sid < 1 || sid > solids.Extent() || kvSeeds.second.empty())
+                                continue;
+                            const std::set<int> oneRing = collectNonExcludedOneRingFaces(
+                                solids(sid), kvSeeds.second, *mesh->GetMeshDS(), emptyExcluded);
+                            modifiedFaceIds.insert(oneRing.begin(), oneRing.end());
                         }
-                    } else {
-                        for (const auto& h : session->hypotheses) {
-                            if (auto* ng = dynamic_cast<NETGENPlugin_Hypothesis*>(h.get())) {
-                                if (ng->GetMinSize() > 0.0 || !ng->GetOptimize()) {
-                                    ng->SetMinSize(steppedMin(ng->GetMinSize(), ng->GetMaxSize(), 0.25));
-                                    if (!ng->GetOptimize()) {
-                                        ng->SetOptimize(true);
-                                        ng->SetNbSurfOptSteps(std::max(1, ng->GetNbSurfOptSteps()));
-                                    }
-                                    relaxedAny = true;
-                                }
-                            } else if (auto* ng2d = dynamic_cast<NETGENPlugin_Hypothesis_2D*>(h.get())) {
-                                if (ng2d->GetMinSize() > 0.0 || !ng2d->GetOptimize()) {
-                                    ng2d->SetMinSize(steppedMin(ng2d->GetMinSize(), ng2d->GetMaxSize(), 0.25));
-                                    if (!ng2d->GetOptimize()) {
-                                        ng2d->SetOptimize(true);
-                                        ng2d->SetNbSurfOptSteps(std::max(1, ng2d->GetNbSurfOptSteps()));
-                                    }
-                                    relaxedAny = true;
-                                }
+                        if (!tetRec.mefistoNeedMinSegs.empty()) {
+                            std::set<int> activeMinSegSeeds;
+                            for (int fid : tetRec.mefistoNeedMinSegs)
+                                if (modifiedFaceIds.count(fid)) activeMinSegSeeds.insert(fid);
+                            if (!activeMinSegSeeds.empty()) {
+                                const std::set<int> crossRing = collectNonExcludedOneRingFaces(
+                                    computeShape, activeMinSegSeeds, *mesh->GetMeshDS(), emptyExcluded);
+                                modifiedFaceIds.insert(crossRing.begin(), crossRing.end());
                             }
                         }
-                        if (relaxedAny) {
-                            notify(u8"[SMESH 自动放宽] 检测到表面网格重叠，已适度放宽最小尺寸并重试…");
-                            mesh->Clear();
-                            requireNotCancelled();
-                            attachParentProgress(progressGuard);
-                            computed = groupedSelection
-                                ? runCancellableCompute(gen, *mesh, computeShape, activeCancellation, SMESH_Gen::SHAPE_ONLY)
-                                : runCancellableCompute(gen, *mesh, computeShape, activeCancellation);
-                            progressGuard.releaseAll();
-                        }
-                    }
-
-                    // Pass 2: direct-neighbor stepped relaxation on hypotheses touching failing solids
-                    // or their shared interfaces (preserves untouched regions where possible).
-                    if (!computed &&
-                        isRetriableSurface3dFailure(computeError(*mesh, computeShape))) {
-                        std::vector<int> p2Solids;
-                        std::set<int> p2SolidSet;
-                        collectFailingSolids(p2Solids, p2SolidSet);
-                        if (p2Solids.empty()) {
-                            p2Solids = failedSolids;
-                            p2SolidSet = failedSolidSet;
-                        }
-                        std::set<const NETGENPlugin_Hypothesis_2D*> p2ModSurf;
-                        std::set<int> p2ModFaces;
-                        bool pass2Relaxed = false;
-                        auto relax2dHyp = [&](NETGENPlugin_Hypothesis_2D* h, double factor, bool forceZero) {
-                            if (!h) return;
-                            const double cur = h->GetMinSize();
-                            const double next = forceZero ? 0.0 :
-                                ((cur > 0.0 && h->GetMaxSize() > 0.0 && cur * factor < h->GetMaxSize() * 0.01)
-                                    ? 0.0 : cur * factor);
-                            if (next < cur || !h->GetOptimize()) {
-                                if (next < cur) h->SetMinSize(next);
-                                if (!h->GetOptimize()) {
-                                    h->SetOptimize(true);
-                                    h->SetNbSurfOptSteps(std::max(1, h->GetNbSurfOptSteps()));
-                                }
-                                p2ModSurf.insert(h);
-                                pass2Relaxed = true;
-                            }
-                        };
-                        auto relax3dHyp = [&](NETGENPlugin_Hypothesis* h, double factor, bool forceZero) {
-                            if (!h) return;
-                            const double cur = h->GetMinSize();
-                            const double next = forceZero ? 0.0 :
-                                ((cur > 0.0 && h->GetMaxSize() > 0.0 && cur * factor < h->GetMaxSize() * 0.01)
-                                    ? 0.0 : cur * factor);
-                            if (next < cur || !h->GetOptimize()) {
-                                if (next < cur) h->SetMinSize(next);
-                                if (!h->GetOptimize()) {
-                                    h->SetOptimize(true);
-                                    h->SetNbSurfOptSteps(std::max(1, h->GetNbSurfOptSteps()));
-                                }
-                                pass2Relaxed = true;
-                            }
-                        };
-
-                        for (int sid : p2Solids) {
-                            auto metaIt = solidRetryMeta.find(sid);
-                            const CaeSMESHScopedNetgenControl* sSettings =
-                                metaIt != solidRetryMeta.end() ? metaIt->second.settings : nullptr;
-                            TopTools_IndexedMapOfShape sf;
-                            TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
-                            for (int fi = 1; fi <= sf.Extent(); ++fi) {
-                                const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
-                                if (fid > 0) p2ModFaces.insert(fid);
-                                auto* active2d = const_cast<NETGENPlugin_Hypothesis_2D*>(activeSurfHypOnFace(sf(fi)));
-                                relax2dHyp(active2d, 0.25, false);
-                                const int ownerIdx = faceOwners.FindIndex(sf(fi));
-                                bool sharedWithHealthy = false;
-                                if (ownerIdx > 0) {
-                                    const auto& owners = faceOwners.FindFromIndex(ownerIdx);
-                                    for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
-                                        const int nSid = solids.FindIndex(it.Value());
-                                        if (nSid <= 0 || !isSelected(nSid)) continue;
-                                        if (!p2SolidSet.count(nSid))
-                                            sharedWithHealthy = true;
-                                        if (solidSurfaceHyps.count(nSid))
-                                            relax2dHyp(solidSurfaceHyps[nSid], 0.25, false);
-                                        if (solidVolumeHyps.count(nSid))
-                                            relax3dHyp(solidVolumeHyps[nSid], 0.25, false);
-                                    }
-                                }
-                                if (!sharedWithHealthy && active2d) {
-                                    const double curMax = active2d->GetMaxSize();
-                                    if (curMax > 0.0) {
-                                        const double tightMax = curMax * 0.60;
-                                        if (tightMax < curMax) {
-                                            active2d->SetMaxSize(tightMax);
-                                            if (active2d->GetMinSize() > tightMax)
-                                                active2d->SetMinSize(tightMax * 0.25);
-                                            p2ModSurf.insert(active2d);
-                                            pass2Relaxed = true;
-                                        }
-                                    }
-                                    if (int(active2d->GetFineness()) < NETGENPlugin_Hypothesis::Moderate ||
-                                        (active2d->GetFineness() == NETGENPlugin_Hypothesis::UserDefined &&
-                                         metaIt != solidRetryMeta.end() &&
-                                         metaIt->second.fineness < NETGENPlugin_Hypothesis::Moderate)) {
-                                        applyNetgenFineness(active2d, NETGENPlugin_Hypothesis::Moderate, sSettings);
-                                        active2d->SetOptimize(true);
-                                        active2d->SetNbSurfOptSteps(std::max(1, active2d->GetNbSurfOptSteps()));
-                                        active2d->SetSurfaceCurvature(true);
-                                        p2ModSurf.insert(active2d);
-                                        pass2Relaxed = true;
-                                    }
-                                }
-                            }
-                            auto* vHyp2 = solidVolumeHyps.count(sid) ? solidVolumeHyps[sid] : parentVolumeHyp;
-                            if (vHyp2) {
-                                if (volTotalUsers[vHyp2] == volFailedUsers[vHyp2] || solidVolumeHyps.count(sid)) {
-                                    if (vHyp2->GetMaxSize() > 0.0) {
-                                        vHyp2->SetMaxSize(vHyp2->GetMaxSize() * 0.60);
-                                        if (vHyp2->GetMinSize() > vHyp2->GetMaxSize())
-                                            vHyp2->SetMinSize(vHyp2->GetMaxSize() * 0.25);
-                                        pass2Relaxed = true;
-                                    }
-                                    if (int(vHyp2->GetFineness()) < NETGENPlugin_Hypothesis::Moderate) {
-                                        applyNetgenFineness(vHyp2, NETGENPlugin_Hypothesis::Moderate, sSettings);
-                                        pass2Relaxed = true;
-                                    }
-                                }
-                                relax3dHyp(vHyp2, 0.25, false);
-                            }
-                        }
-                        if (pass2Relaxed) {
-                            notify(std::string(u8"[SMESH 自动放宽] 区域 ") + solidPreviewList(p2Solids) +
-                                   u8" 仍存在表面重叠，已放宽相邻共享界面尺寸并重试…");
-                            computed = selectiveCleanAndCompute(p2Solids, p2SolidSet, p2ModSurf, p2ModFaces, false);
+                        if (!mass2DSurfaceFailure && !diag.overlapFaceShapeIds.empty()) {
+                            const std::set<int> crossSolidOneRing = collectNonExcludedOneRingFaces(
+                                computeShape, diag.overlapFaceShapeIds, *mesh->GetMeshDS(), emptyExcluded);
+                            modifiedFaceIds.insert(crossSolidOneRing.begin(), crossSolidOneRing.end());
                         }
 
-                        // Pass 3 final safety net: drop remaining positive minSize on failing solids +
-                        // direct neighbor hypotheses to 0.0 (never zeroing unrelated healthy domains).
-                        if (!computed &&
-                            isRetriableSurface3dFailure(computeError(*mesh, computeShape))) {
-                            std::vector<int> p3Solids;
-                            std::set<int> p3SolidSet;
-                            collectFailingSolids(p3Solids, p3SolidSet);
-                            if (p3Solids.empty()) {
-                                p3Solids = p2Solids;
-                                p3SolidSet = p2SolidSet;
-                            }
-                            p2ModSurf.clear();
-                            p2ModFaces.clear();
-                            bool pass3Relaxed = false;
-                            for (int sid : p3Solids) {
-                                TopTools_IndexedMapOfShape sf;
-                                TopExp::MapShapes(solids(sid), TopAbs_FACE, sf);
-                                for (int fi = 1; fi <= sf.Extent(); ++fi) {
-                                    const int fid = mesh->GetMeshDS()->ShapeToIndex(sf(fi));
-                                    if (fid > 0) p2ModFaces.insert(fid);
-                                    auto* active2d = const_cast<NETGENPlugin_Hypothesis_2D*>(activeSurfHypOnFace(sf(fi)));
-                                    if (active2d && (active2d->GetMinSize() > 0.0 || !active2d->GetOptimize())) {
-                                        active2d->SetMinSize(0.0);
-                                        if (!active2d->GetOptimize()) {
-                                            active2d->SetOptimize(true);
-                                            active2d->SetNbSurfOptSteps(std::max(1, active2d->GetNbSurfOptSteps()));
-                                        }
-                                        p2ModSurf.insert(active2d);
-                                        pass3Relaxed = true;
-                                    }
-                                    const int ownerIdx = faceOwners.FindIndex(sf(fi));
-                                    if (ownerIdx > 0) {
-                                        const auto& owners = faceOwners.FindFromIndex(ownerIdx);
-                                        for (TopTools_ListIteratorOfListOfShape it(owners); it.More(); it.Next()) {
-                                            const int nSid = solids.FindIndex(it.Value());
-                                            if (nSid <= 0 || !isSelected(nSid)) continue;
-                                            if (solidSurfaceHyps.count(nSid) && solidSurfaceHyps[nSid]->GetMinSize() > 0.0) {
-                                                solidSurfaceHyps[nSid]->SetMinSize(0.0);
-                                                p2ModSurf.insert(solidSurfaceHyps[nSid]);
-                                                pass3Relaxed = true;
-                                            }
-                                            if (solidVolumeHyps.count(nSid) && solidVolumeHyps[nSid]->GetMinSize() > 0.0) {
-                                                solidVolumeHyps[nSid]->SetMinSize(0.0);
-                                                pass3Relaxed = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                auto* vHyp = solidVolumeHyps.count(sid) ? solidVolumeHyps[sid] : parentVolumeHyp;
-                                if (vHyp && vHyp->GetMinSize() > 0.0) {
-                                    vHyp->SetMinSize(0.0);
-                                    pass3Relaxed = true;
-                                }
-                            }
-                            if (pass3Relaxed) {
-                                notify(u8"[SMESH 自动放宽] 已对冲突区域及邻接界面取消最小尺寸下限并最终重试…");
-                                computed = selectiveCleanAndCompute(p3Solids, p3SolidSet, p2ModSurf, p2ModFaces, false);
-                            }
+                        if (!relaxedAny && recoveryPass > 0)
+                            break;
+
+                        notify(std::string(u8"[SMESH 自动放宽] 区域 ") + formatSolidPreviewList(cleanupSolids) +
+                               (switchedToMefisto > 0
+                                    ? (u8" 有 " + std::to_string(switchedToMefisto) + u8" 个顽固曲面已切换为 MEFISTO_2D 保形生成并重试…")
+                                    : (!mass2DSurfaceFailure && diag.hasOverlapFailure)
+                                        ? u8" 表面网格重叠，已升级失败面曲率精度并解冻 1 环邻边重试…"
+                                        : diag.hasSurfaceFailure
+                                            ? u8" 局部表面网格生成受阻，已升级曲率精度并解冻 1 环邻边重试…"
+                                            : u8" 局部体网格填充受阻，已仅对失败区域重试…"));
+                        std::set<int> protectHealthyNeighbors;
+                        for (int sid : fullCleanSolids) {
+                            if (tetUnlocalizedAttempts[sid] <= 1)
+                                protectHealthyNeighbors.insert(sid);
                         }
+                        computed = selectiveCleanAndCompute(
+                            cleanupSolids, cleanupSolidSet, modifiedSurfHyps, modifiedFaceIds,
+                            fullCleanSolids, protectHealthyNeighbors,
+                            !diag.failedFaceShapeIds.empty());
                     }
                 }
             }
@@ -5554,7 +5564,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             std::string algoTag;
         };
         std::map<int, NativeStructuredSourceInfo> nativeStructuredSources;
-        std::vector<std::vector<std::pair<TopoDS_Shape, int>>> sweepOwnedHyps(sweeps.size());
+        std::map<int, std::vector<int>> sourceOwnersByShapeId;
+        SweepHypothesisLedger sweepHypLedger;
         TopTools_IndexedMapOfShape explicitConstrainedEdges;
         std::map<int, int> explicitEdgeDivs;
         if (preferHex)
@@ -5601,8 +5612,12 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             return false;
         };
         auto recordSweepHyp = [&](int sweepIdx, const TopoDS_Shape& shape, SMESH_Hypothesis* hyp) {
-            if (hyp && sweepIdx >= 0 && sweepIdx < int(sweepOwnedHyps.size()))
-                sweepOwnedHyps[sweepIdx].emplace_back(shape, hyp->GetID());
+            if (hyp && sweepIdx >= 0 && sweepIdx < int(sweeps.size()))
+                sweepHypLedger.attach(*mesh, shape, hyp->GetID(), {sweepIdx});
+        };
+        auto recordSharedSweepHyp = [&](const std::vector<int>& sweepOwners, const TopoDS_Shape& shape, SMESH_Hypothesis* hyp) {
+            if (hyp && !sweepOwners.empty())
+                sweepHypLedger.attach(*mesh, shape, hyp->GetID(), sweepOwners);
         };
 
         std::map<int, std::pair<std::vector<TopoDS_Shape>, std::vector<TopoDS_Shape>>> radialShellFaces;
@@ -5814,14 +5829,19 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 {
                     if (edgeLayers[id] != segCount)
                         throw std::runtime_error("Incompatible layer counts on shared edge near V" + std::to_string(s.label));
+                    sweepHypLedger.addOwner(*mesh, vEdge, i);
                     return;
                 }
                 edgeLayers[id] = segCount;
                 if (sweepRegular)
+                {
                     requireHypothesis(*mesh, vEdge, *sweepRegular, "Regular_1D on sweep layer edge");
+                    recordSweepHyp(i, vEdge, sweepRegular);
+                }
                 auto* layers = make(new StdMeshers_NumberOfSegments(gen->GetANewId(), gen));
                 layers->SetNumberOfSegments(segCount);
                 requireHypothesis(*mesh, vEdge, *layers, "Shared sweep layer count");
+                recordSweepHyp(i, vEdge, layers);
             };
             if (usedChainClassification)
             {
@@ -5864,12 +5884,18 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     const double sourceSize = (unifiedIt != unifiedSourceSettings.end()) ? unifiedIt->second.sourceSize : req.sourceSize;
                     const int ownerOrig = (unifiedIt != unifiedSourceSettings.end()) ? unifiedIt->second.ownerOriginal : s.original;
                     sourceSettings[sourceId] = {quadAllowed, sourceSize};
-                    int sourceShareCount = 0;
+                    std::vector<int> sourceOwners;
                     for (int sj = 0; sj < int(sweeps.size()); ++sj)
                     {
-                        if (!sweeps[sj].mappedHex && !sweeps[sj].radialPrism && sweeps[sj].source.IsSame(s.source))
-                            ++sourceShareCount;
+                        if (!sweeps[sj].mappedHex && !sweeps[sj].radialPrism &&
+                            (sweeps[sj].source.IsSame(s.source) || sweeps[sj].target.IsSame(s.source)))
+                            sourceOwners.push_back(sj);
                     }
+                    if (sourceOwners.empty())
+                        sourceOwners.push_back(i);
+                    const int srcKeyId = mesh->GetMeshDS()->ShapeToIndex(s.source);
+                    if (srcKeyId > 0)
+                        sourceOwnersByShapeId[srcKeyId] = sourceOwners;
 
                     bool assignedNativeStructuredSource = false;
                     if (quadAllowed && !tetSeededSource[i] && !hasViscousOnSource(i))
@@ -5945,6 +5971,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                         const auto st = mesh->AddHypothesis(entry.edge, sweepRegular->GetID(), &detail);
                                         if (st == SMESH_Hypothesis::HYP_ALREADY_EXIST)
                                         {
+                                            for (int ow : sourceOwners) sweepHypLedger.addOwner(*mesh, entry.edge, ow);
                                             structuredCapEdges.Add(entry.edge);
                                             continue;
                                         }
@@ -5955,6 +5982,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                             if (!detail.empty()) message << ": " << detail;
                                             throw std::runtime_error(message.str());
                                         }
+                                        recordSharedSweepHyp(sourceOwners, entry.edge, sweepRegular);
                                     }
                                     auto* segHyp = make(new StdMeshers_NumberOfSegments(gen->GetANewId(), gen));
                                     segHyp->SetNumberOfSegments(segs);
@@ -5963,6 +5991,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                         const auto st = mesh->AddHypothesis(entry.edge, segHyp->GetID(), &detail);
                                         if (st == SMESH_Hypothesis::HYP_ALREADY_EXIST)
                                         {
+                                            for (int ow : sourceOwners) sweepHypLedger.addOwner(*mesh, entry.edge, ow);
                                             structuredCapEdges.Add(entry.edge);
                                             continue;
                                         }
@@ -5973,6 +6002,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                             if (!detail.empty()) message << ": " << detail;
                                             throw std::runtime_error(message.str());
                                         }
+                                        recordSharedSweepHyp(sourceOwners, entry.edge, segHyp);
                                     }
                                     structuredCapEdges.Add(entry.edge);
                                 }
@@ -6025,11 +6055,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                 layers2d->SetNumberOfLayers(radialLayers);
                                 requireHypothesis(*mesh, s.source, *ma2d, "QuadFromMedialAxis_1D2D on ring sweep source");
                                 requireHypothesis(*mesh, s.source, *layers2d, "NumberOfLayers2D on ring sweep source");
-                                if (sourceShareCount == 1)
-                                {
-                                    recordSweepHyp(i, s.source, ma2d);
-                                    recordSweepHyp(i, s.source, layers2d);
-                                }
+                                recordSharedSweepHyp(sourceOwners, s.source, ma2d);
+                                recordSharedSweepHyp(sourceOwners, s.source, layers2d);
                                 if (srcShapeId > 0)
                                 {
                                     nativeStructuredSources[srcShapeId] = {
@@ -6071,11 +6098,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                     layers2d->SetNumberOfLayers(radialLayers);
                                     requireHypothesis(*mesh, s.source, *rad2d, "RadialQuadrangle_1D2D on circular sweep source");
                                     requireHypothesis(*mesh, s.source, *layers2d, "NumberOfLayers2D on circular sweep source");
-                                    if (sourceShareCount == 1)
-                                    {
-                                        recordSweepHyp(i, s.source, rad2d);
-                                        recordSweepHyp(i, s.source, layers2d);
-                                    }
+                                    recordSharedSweepHyp(sourceOwners, s.source, rad2d);
+                                    recordSharedSweepHyp(sourceOwners, s.source, layers2d);
                                     if (srcShapeId > 0)
                                     {
                                         nativeStructuredSources[srcShapeId] = {
@@ -6120,11 +6144,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                     quadParams->SetQuadType(QUAD_REDUCED);
                                     requireHypothesis(*mesh, s.source, *quad2d, "Quadrangle_2D (QUAD_REDUCED) on sweep source");
                                     requireHypothesis(*mesh, s.source, *quadParams, "QuadrangleParams (QUAD_REDUCED) on sweep source");
-                                    if (sourceShareCount == 1)
-                                    {
-                                        recordSweepHyp(i, s.source, quad2d);
-                                        recordSweepHyp(i, s.source, quadParams);
-                                    }
+                                    recordSharedSweepHyp(sourceOwners, s.source, quad2d);
+                                    recordSharedSweepHyp(sourceOwners, s.source, quadParams);
                                     if (srcShapeId > 0)
                                     {
                                         nativeStructuredSources[srcShapeId] = {
@@ -6152,11 +6173,8 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                         configureSweepSource(params, sourceSize, ownerOrig);
                         params->SetQuadAllowed(quadAllowed);
                         requireHypothesis(*mesh, s.source, *params, "NETGEN sweep source parameters");
-                        if (sourceShareCount == 1)
-                        {
-                            recordSweepHyp(i, s.source, source2d);
-                            recordSweepHyp(i, s.source, params);
-                        }
+                        recordSharedSweepHyp(sourceOwners, s.source, source2d);
+                        recordSharedSweepHyp(sourceOwners, s.source, params);
                     }
                 }
                 else
@@ -6229,6 +6247,12 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     viscous2d->SetMethod(static_cast<StdMeshers_ViscousLayers::ExtrusionMethod>(request->extrusionMethod));
                     requireHypothesis(*mesh, s.source, *viscous2d,
                                       "ViscousLayers2D on Sweep Source");
+                    const int srcViscKey = mesh->GetMeshDS()->ShapeToIndex(s.source);
+                    const auto srcOwIt = sourceOwnersByShapeId.find(srcViscKey);
+                    if (srcOwIt != sourceOwnersByShapeId.end() && !srcOwIt->second.empty())
+                        recordSharedSweepHyp(srcOwIt->second, s.source, viscous2d);
+                    else
+                        recordSweepHyp(i, s.source, viscous2d);
                     viscousSourceFaces.Add(s.source);
                     log("BoundaryLayer on Sweep V" + std::to_string(s.label) +
                         ": Source ViscousLayers2D edges=" + std::to_string(viscousEdgeIds.size()) +
@@ -6532,6 +6556,15 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                 const auto nbSizes = computeSolidFaceNbSizes(i, fullSolidCharSizes);
                 const int fin = effectiveTetFineness(i);
                 const double tetMin = effectiveTetMinSize(i, solidSize);
+                const SolidVolumeDelaunayProfile volProfile = analyzeSolidVolumeDelaunayProfile(solid);
+                if (configureDelaunayFriendly3DVolume(volHyp, volProfile, solidSize, tetMin, fin))
+                {
+                    log("[SMESH Delaunay适配] Solid=" + std::to_string(i) +
+                        " VolMax=" + std::to_string(volHyp->GetMaxSize()) +
+                        " VolGrowth=" + std::to_string(volHyp->GetGrowthRate()) +
+                        " (faces=" + std::to_string(volProfile.faceCount) +
+                        ", charThick=" + std::to_string(volProfile.characteristicThickness) + ")");
+                }
                 std::size_t mszLines = 0;
                 double mszMinH = 0.0, mszMaxH = 0.0;
                 const std::string mszPath = writeNetgenSizeFieldFile(
@@ -6749,6 +6782,10 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
         NativeNetgenCancellationScope activeCancellation(gen, mesh.get(), meshShape, hypotheses);
         checkNativeCancel("cancelled before conformal Compute");
         bool anySweepDowngraded = false;
+        bool anyRecoveryApplied = false;
+        std::map<int, int> sweepIndexByOriginal;
+        for (int si = 0; si < int(sweeps.size()); ++si)
+            sweepIndexByOriginal[sweeps[si].original] = si;
 
         if (preferHex)
         {
@@ -6945,10 +6982,11 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     if (auto* subSolid = mesh->GetSubMesh(dsw.solid))
                         subSolid->ComputeStateEngine(SMESH_subMesh::CLEAN);
                     cleanUnsharedFacesForSweep(dsw.solid, k);
-                    for (const auto& kvHyp : sweepOwnedHyps[k])
+                    const auto releasedShapes = sweepHypLedger.releaseOwner(*mesh, k);
+                    for (const TopoDS_Shape& relShape : releasedShapes)
                     {
-                        if (!kvHyp.first.IsNull())
-                            (void)mesh->RemoveHypothesis(kvHyp.first, kvHyp.second);
+                        if (auto* relSub = mesh->GetSubMesh(relShape))
+                            relSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
                     }
                     downgradedSweeps[k] = true;
                     sweepOriginals.erase(dsw.original);
@@ -7004,15 +7042,19 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                         if (srcSub)
                             srcSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
                         for (int hypId : nsIt->second.hypIds)
-                            (void)mesh->RemoveHypothesis(s.source, hypId);
+                            sweepHypLedger.detachHyp(*mesh, s.source, hypId);
                         auto* fb2d = make(new NETGENPlugin_NETGEN_2D(gen->GetANewId(), gen));
                         auto* fbParams = make(new NETGENPlugin_Hypothesis_2D(gen->GetANewId(), gen));
                         configureSweepSource(fbParams, nsIt->second.sourceSize, nsIt->second.ownerOrig);
                         fbParams->SetQuadAllowed(true);
                         requireHypothesis(*mesh, s.source, *fb2d, "Fallback NETGEN_1D2D on sweep source");
                         requireHypothesis(*mesh, s.source, *fbParams, "Fallback NETGEN 2D params on sweep source");
-                        recordSweepHyp(sweepIndex, s.source, fb2d);
-                        recordSweepHyp(sweepIndex, s.source, fbParams);
+                        const auto owIt = sourceOwnersByShapeId.find(srcShapeId);
+                        const std::vector<int>& fbOwners =
+                            (owIt != sourceOwnersByShapeId.end() && !owIt->second.empty())
+                                ? owIt->second : std::vector<int>{sweepIndex};
+                        recordSharedSweepHyp(fbOwners, s.source, fb2d);
+                        recordSharedSweepHyp(fbOwners, s.source, fbParams);
                         log("[SMESH SweepSource Fallback] V" + std::to_string(nsIt->second.label) + " " +
                             nsIt->second.algoTag + " failed -> fell back in-place to NETGEN_2D QuadAllowed.");
                         (void)runCancellableCompute(gen, *mesh, s.source, activeCancellation);
@@ -7104,7 +7146,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             const auto tTetStart = std::chrono::steady_clock::now();
             log("[网格耗时][SMESH-Prism3D与扭曲列修复] " + std::to_string(
                 std::chrono::duration_cast<std::chrono::milliseconds>(tTetStart - tPrismStart).count()) + " ms");
-            auto prepareDowngradedSweeps = [&]()
+            auto prepareDowngradedSweeps = [&](bool recoveryMode = false)
             {
                 TListOfInt updatedPriority;
                 TopTools_IndexedMapOfShape updatedSeedFaces;
@@ -7245,24 +7287,57 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
 
                     fullSolidCharSizes[dsw.original] = solidSize;
                     fullSweepCharSizes.erase(dsw.original);
-                    const auto nbSizes = computeSolidFaceNbSizes(dsw.original, fullSolidCharSizes);
                     const int dswFin = effectiveTetFineness(dsw.original);
-                    const double dswMin = effectiveTetMinSize(dsw.original, solidSize);
-                    std::size_t mszLines = 0;
-                    double mszMinH = 0.0, mszMaxH = 0.0;
-                    const std::string mszPath = writeNetgenSizeFieldFile(
-                        dsw.original, dsw.solid, solidSize, dswMin,
-                        dswFin, nbSizes, faces, mesh->GetMeshDS(),
-                        mszCleaner, mszLines, mszMinH, mszMaxH);
-                    if (!mszPath.empty())
+                    if (recoveryMode)
                     {
-                        surfHyp->SetMeshSizeFile(mszPath);
-                        volHyp->SetMeshSizeFile(mszPath);
-                        log("[SMESH SizeField] Solid=" + std::to_string(dsw.original) +
-                            " (downgraded): NETGEN .msz background field (" + std::to_string(mszLines) +
-                            " lines, h=[" + std::to_string(mszMinH) + ", " + std::to_string(mszMaxH) +
-                            "], solidMax=" + std::to_string(solidSize) + ").");
+                        fullTetMszPaths.erase(dsw.original);
+                        const double curDswMin = surfHyp->GetMinSize();
+                        const double floorMin = (dswFaces.Extent() >= 48)
+                            ? std::max((curDswMin > 0.0 ? curDswMin : solidSize * 0.02) * 0.5, solidSize * 0.01)
+                            : 0.0;
+                        (void)applyCurvatureProximityRecovery(
+                            surfHyp, /*tier=*/0, /*maxScale=*/0.85, 0, /*isVolume=*/false, floorMin);
+                        volHyp->SetMeshSizeFile("");
+                        volHyp->SetMinSize(0.0);
+                        volHyp->SetOptimize(true);
+                        const int targetVolSteps = (dswFin <= NETGENPlugin_Hypothesis::VeryCoarse) ? 0 : 1;
+                        if (volHyp->GetNbVolOptSteps() > targetVolSteps)
+                            volHyp->SetNbVolOptSteps(targetVolSteps);
+                        const SolidVolumeDelaunayProfile dswVolProfile = analyzeSolidVolumeDelaunayProfile(dsw.solid);
+                        (void)configureDelaunayFriendly3DVolume(
+                            volHyp, dswVolProfile, volHyp->GetMaxSize(), 0.0, dswFin, /*recoveryTighten=*/true);
                     }
+                    else
+                    {
+                        const SolidVolumeDelaunayProfile dswVolProfile = analyzeSolidVolumeDelaunayProfile(dsw.solid);
+                        const double dswMin = effectiveTetMinSize(dsw.original, solidSize);
+                        (void)configureDelaunayFriendly3DVolume(
+                            volHyp, dswVolProfile, solidSize, dswMin, dswFin);
+                        const auto nbSizes = computeSolidFaceNbSizes(dsw.original, fullSolidCharSizes);
+                        std::size_t mszLines = 0;
+                        double mszMinH = 0.0, mszMaxH = 0.0;
+                        const std::string mszPath = writeNetgenSizeFieldFile(
+                            dsw.original, dsw.solid, solidSize, dswMin,
+                            dswFin, nbSizes, faces, mesh->GetMeshDS(),
+                            mszCleaner, mszLines, mszMinH, mszMaxH);
+                        if (!mszPath.empty())
+                        {
+                            fullTetMszPaths[dsw.original] = std::filesystem::path(mszPath);
+                            surfHyp->SetMeshSizeFile(mszPath);
+                            volHyp->SetMeshSizeFile(mszPath);
+                            log("[SMESH SizeField] Solid=" + std::to_string(dsw.original) +
+                                " (downgraded): NETGEN .msz background field (" + std::to_string(mszLines) +
+                                " lines, h=[" + std::to_string(mszMinH) + ", " + std::to_string(mszMaxH) +
+                                "], solidMax=" + std::to_string(solidSize) + ").");
+                        }
+                        else
+                        {
+                            fullTetMszPaths.erase(dsw.original);
+                        }
+                    }
+                    fullTetSurfHyps[dsw.original] = surfHyp;
+                    fullTetVolHyps[dsw.original] = volHyp;
+                    fullTetSizes[dsw.original] = solidSize;
 
                     requireHypothesis(*mesh, dsw.solid, *tetSurf,
                                       "In-place recovery NETGEN 1D-2D on downgraded Solid");
@@ -7287,14 +7362,624 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                     checkNativeCancel("cancelled during Tet+ViscousLayers seeding pre-compute");
                 }
             }
-            log("Compute parent Mesh once; native SMESH manages SubMesh dependencies with source-aware native priority.");
-            bool parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+            bool hasHeavyTetSolid = false;
+            for (int sid : included)
+            {
+                if (sweepOriginals.count(sid)) continue;
+                TopTools_IndexedMapOfShape sf;
+                TopExp::MapShapes(solids[sid - 1], TopAbs_FACE, sf);
+                if (sf.Extent() >= 250)
+                {
+                    hasHeavyTetSolid = true;
+                    break;
+                }
+            }
+            bool parentComputed = false;
+            if (hasHeavyTetSolid)
+            {
+                log("Compute 2D surfaces first before heavy Tet 3D volume fill...");
+                TSetOfInt preview2dShapes;
+                (void)runCancellableCompute(gen, *mesh, meshShape, activeCancellation,
+                                            SMESH_Gen::COMPACT_MESH, ::MeshDim_2D, &preview2dShapes);
+                checkNativeCancel("cancelled during hybrid 2D surface pre-pass");
+                bool anyTetFaceFailed2D = false;
+                for (int sid : included)
+                {
+                    if (sweepOriginals.count(sid)) continue;
+                    TopTools_IndexedMapOfShape sf;
+                    TopExp::MapShapes(solids[sid - 1], TopAbs_FACE, sf);
+                    for (int fi = 1; fi <= sf.Extent(); ++fi)
+                    {
+                        if (auto* fsm = mesh->GetSubMesh(sf(fi)))
+                        {
+                            const auto ferr = fsm->GetComputeError();
+                            if ((ferr && !ferr->IsOK()) ||
+                                fsm->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE)
+                            {
+                                anyTetFaceFailed2D = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (anyTetFaceFailed2D) break;
+                }
+                if (!anyTetFaceFailed2D)
+                {
+                    log("2D surfaces clean; running parent 3D Mesh Compute.");
+                    parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+                }
+            }
+            else
+            {
+                log("Compute parent Mesh once; native SMESH manages SubMesh dependencies with source-aware native priority.");
+                parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+            }
             wfHeartbeat.stop();
             log("[网格耗时][SMESH-剩余Tet计算] " + std::to_string(
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tTetStart).count()) + " ms");
             if (!parentComputed)
             {
+                auto diagnoseHybrid = [&]() {
+                    return diagnoseMeshFailures(
+                        *mesh, int(solids.size()),
+                        [&](int idx) { return solids[idx - 1]; },
+                        [&](int idx) { return included.count(idx) != 0; },
+                        [&](int idx) { return sweepOriginals.count(idx) != 0; });
+                };
+                SMESH_HypoFilter surf2dHybridFilter(SMESH_HypoFilter::HasName("NETGEN_Parameters_2D"));
+                SMESH_HypoFilter directNetgen2dFilter(
+                    SMESH_HypoFilter::IsAlgo());
+                directNetgen2dFilter.Or(SMESH_HypoFilter::HasName("NETGEN_Parameters_2D"));
+                SMESH_HypoFilter anyAlgoFilter(SMESH_HypoFilter::IsAlgo());
+
+                Surface2DRecoveryState hybridRec;
+                std::map<int, int> unlocalizedSolidAttempts;
+
+                auto requireHypFn = [](SMESH_Mesh& m, const TopoDS_Shape& s, SMESH_Hypothesis& h, const char* lbl) {
+                    requireHypothesis(m, s, h, lbl);
+                };
+                auto activeHybridSurfHyp = [&](const TopoDS_Shape& f, bool exactOnly) -> NETGENPlugin_Hypothesis_2D* {
+                    std::list<const SMESHDS_Hypothesis*> used;
+                    mesh->GetHypotheses(f, surf2dHybridFilter, used, !exactOnly);
+                    for (const auto* h : used) {
+                        if (auto* p = const_cast<NETGENPlugin_Hypothesis_2D*>(
+                                dynamic_cast<const NETGENPlugin_Hypothesis_2D*>(h)))
+                            return p;
+                    }
+                    return nullptr;
+                };
+                auto ensureMefisto1DOnCleanedEdges = [&](const TopTools_IndexedMapOfShape& activeSweepEdges) {
+                    ensureMefisto1DOnCleanedEdgesShared(
+                        gen, *mesh, hybridRec, request->meshSize, anyAlgoFilter, &activeSweepEdges, make, requireHypFn);
+                };
+                auto switchFaceToMefisto2D = [&](const TopoDS_Shape& face, int fid) -> bool {
+                    return switchFaceToMefisto2DShared(
+                        gen, *mesh, hybridRec, face, fid, directNetgen2dFilter, make, requireHypFn);
+                };
+                auto relaxTargetFace2D = [&](const TopoDS_Shape& face, int fid, double baseMax, int tier,
+                                             bool isOverlapFace = false) -> bool {
+                    const double scale = (tier == 0) ? 0.80 : 0.72;
+                    return ensureSurgicalFaceNetgen2DShared(
+                        gen, *mesh, hybridRec, face, fid, baseMax, request->meshSize,
+                        tier, scale, isOverlapFace, /*isHeavySolid=*/false,
+                        activeHybridSurfHyp, make, requireHypFn);
+                };
+                auto cleanDirtyTetDomainsAndRecompute = [&](const std::set<int>& dirtyTetSolids,
+                                                            const std::set<int>& surgicalFaceIds,
+                                                            const std::set<int>& fullCleanSolids,
+                                                            const std::set<int>& protectHealthyNeighbors,
+                                                            bool surfaceOnlyPass = false) -> bool {
+                    TopTools_IndexedMapOfShape activeSweepFaces, activeSweepEdges;
+                    for (int si = 0; si < int(sweeps.size()); ++si)
+                    {
+                        if (downgradedSweeps[si]) continue;
+                        TopExp::MapShapes(sweeps[si].solid, TopAbs_FACE, activeSweepFaces);
+                        TopExp::MapShapes(sweeps[si].solid, TopAbs_EDGE, activeSweepEdges);
+                    }
+                    TopTools_IndexedMapOfShape dirtyFaces;
+                    for (int sid : fullCleanSolids)
+                    {
+                        if (sid < 1 || sid > int(solids.size())) continue;
+                        const bool protect = protectHealthyNeighbors.count(sid) != 0;
+                        TopTools_IndexedMapOfShape sf;
+                        TopExp::MapShapes(solids[sid - 1], TopAbs_FACE, sf);
+                        for (int fi = 1; fi <= sf.Extent(); ++fi)
+                        {
+                            const TopoDS_Shape& f = sf(fi);
+                            if (activeSweepFaces.Contains(f)) continue;
+                            if (protect)
+                            {
+                                bool touchesHealthyTetNeighbor = false;
+                                const int fIdx = faces.FindIndex(f);
+                                if (fIdx > 0)
+                                {
+                                    const auto owIt = owners.find(fIdx);
+                                    if (owIt != owners.end())
+                                    {
+                                        for (int oSid : owIt->second)
+                                        {
+                                            if (oSid != sid && included.count(oSid) &&
+                                                !sweepOriginals.count(oSid) &&
+                                                !dirtyTetSolids.count(oSid) &&
+                                                !fullCleanSolids.count(oSid))
+                                            {
+                                                auto* nSub = mesh->GetSubMesh(solids[oSid - 1]);
+                                                if (nSub && nSub->IsMeshComputed())
+                                                {
+                                                    touchesHealthyTetNeighbor = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (touchesHealthyTetNeighbor)
+                                    continue;
+                            }
+                            dirtyFaces.Add(f);
+                        }
+                    }
+                    for (int fid : surgicalFaceIds)
+                    {
+                        const TopoDS_Shape f = mesh->GetMeshDS()->IndexToShape(fid);
+                        if (!f.IsNull() && f.ShapeType() == TopAbs_FACE && !activeSweepFaces.Contains(f))
+                            dirtyFaces.Add(f);
+                    }
+                    std::set<int> affectedTetSolids = dirtyTetSolids;
+                    for (int sid : fullCleanSolids)
+                        affectedTetSolids.insert(sid);
+                    for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi)
+                    {
+                        const int fIdx = faces.FindIndex(dirtyFaces(fi));
+                        if (fIdx <= 0) continue;
+                        const auto owIt = owners.find(fIdx);
+                        if (owIt == owners.end()) continue;
+                        for (int oSid : owIt->second)
+                        {
+                            if (included.count(oSid) && !sweepOriginals.count(oSid))
+                                affectedTetSolids.insert(oSid);
+                        }
+                    }
+                    TopTools_IndexedMapOfShape keptEdges = activeSweepEdges;
+                    for (int sid : included)
+                    {
+                        if (sweepOriginals.count(sid)) continue;
+                        if (!affectedTetSolids.count(sid))
+                        {
+                            TopExp::MapShapes(solids[sid - 1], TopAbs_EDGE, keptEdges);
+                        }
+                        else
+                        {
+                            TopTools_IndexedMapOfShape sf;
+                            TopExp::MapShapes(solids[sid - 1], TopAbs_FACE, sf);
+                            for (int fi = 1; fi <= sf.Extent(); ++fi)
+                            {
+                                if (!dirtyFaces.Contains(sf(fi)))
+                                    TopExp::MapShapes(sf(fi), TopAbs_EDGE, keptEdges);
+                            }
+                        }
+                    }
+                    for (int sid : affectedTetSolids)
+                    {
+                        if (auto* sSub = mesh->GetSubMesh(solids[sid - 1]))
+                            sSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                    }
+                    for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi)
+                    {
+                        if (auto* fSub = mesh->GetSubMesh(dirtyFaces(fi)))
+                            fSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                    }
+                    for (int fi = 1; fi <= dirtyFaces.Extent(); ++fi)
+                    {
+                        TopTools_IndexedMapOfShape dEdges;
+                        TopExp::MapShapes(dirtyFaces(fi), TopAbs_EDGE, dEdges);
+                        for (int ei = 1; ei <= dEdges.Extent(); ++ei)
+                        {
+                            if (!keptEdges.Contains(dEdges(ei)))
+                            {
+                                if (auto* eSub = mesh->GetSubMesh(dEdges(ei)))
+                                    eSub->ComputeStateEngine(SMESH_subMesh::CLEAN);
+                            }
+                        }
+                    }
+                    ensureMefisto1DOnCleanedEdges(activeSweepEdges);
+                    checkNativeCancel("cancelled during hybrid local recovery Compute");
+                    if (surfaceOnlyPass)
+                    {
+                        TSetOfInt preview2dShapes;
+                        (void)runCancellableCompute(gen, *mesh, meshShape, activeCancellation,
+                                                    SMESH_Gen::COMPACT_MESH, ::MeshDim_2D, &preview2dShapes);
+                        checkNativeCancel("cancelled during hybrid 2D healing Compute");
+                        bool anyTetFaceStillFailed = false;
+                        for (int sid : included)
+                        {
+                            if (sweepOriginals.count(sid)) continue;
+                            TopTools_IndexedMapOfShape sf;
+                            TopExp::MapShapes(solids[sid - 1], TopAbs_FACE, sf);
+                            for (int fi = 1; fi <= sf.Extent(); ++fi)
+                            {
+                                if (auto* fsm = mesh->GetSubMesh(sf(fi)))
+                                {
+                                    const auto ferr = fsm->GetComputeError();
+                                    if ((ferr && !ferr->IsOK()) ||
+                                        fsm->GetComputeState() == SMESH_subMesh::FAILED_TO_COMPUTE)
+                                    {
+                                        anyTetFaceStillFailed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (anyTetFaceStillFailed) break;
+                        }
+                        if (anyTetFaceStillFailed)
+                            return false;
+                    }
+                    return runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+                };
+
+                std::map<int, int> surgicalOverlapAttempts;
+                std::map<int, int> conformalOverlapFaceAttempts;
+                for (int recoveryPass = 0; recoveryPass < 8 && !parentComputed; ++recoveryPass)
+                {
+                    NativeFailureDiagnosis diag = diagnoseHybrid();
+                    if (diag.solids.empty())
+                        break;
+
+                    if (allowInPlaceFallback && tetSurf && tetVol && diag.hasSweepFailure)
+                    {
+                        std::vector<int> failedSweeps;
+                        for (const auto& info : diag.solids)
+                        {
+                            if (!info.isSweep) continue;
+                            const auto swIt = sweepIndexByOriginal.find(info.solidIndex);
+                            if (swIt != sweepIndexByOriginal.end() && !downgradedSweeps[swIt->second])
+                                failedSweeps.push_back(info.solidIndex);
+                        }
+                        if (!failedSweeps.empty())
+                        {
+                            for (int origId : failedSweeps)
+                            {
+                                const int swIdx = sweepIndexByOriginal.at(origId);
+                                if (!downgradedSweeps[swIdx])
+                                    downgradeSweepInPlace(swIdx, "Parent compute sweep failed");
+                            }
+                            if (!pendingTetDowngrades.empty())
+                            {
+                                prepareDowngradedSweeps(true);
+                                anyRecoveryApplied = true;
+                                log(std::string(u8"[SMESH 自动放宽] 混合网格中扫掠区域 ") +
+                                    formatSolidPreviewList(failedSweeps) +
+                                    u8" 原地降级为共形四面体并保留其余已完成区域，正在重试…");
+                                if (hasHeavyTetSolid && !diag.failedFaceShapeIds.empty())
+                                {
+                                    TSetOfInt preview2dShapes;
+                                    (void)runCancellableCompute(gen, *mesh, meshShape, activeCancellation,
+                                                                SMESH_Gen::COMPACT_MESH, ::MeshDim_2D, &preview2dShapes);
+                                    parentComputed = false;
+                                }
+                                else
+                                {
+                                    parentComputed = runCancellableCompute(gen, *mesh, meshShape, activeCancellation);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    std::set<int> dirtyTetSolids;
+                    std::set<int> newlyDowngradedFullClean;
+                    if (allowInPlaceFallback && tetSurf && tetVol)
+                    {
+                        std::vector<int> collidingSweepOrigs;
+                        for (int si = 0; si < int(sweeps.size()); ++si)
+                        {
+                            if (downgradedSweeps[si]) continue;
+                            TopTools_IndexedMapOfShape swFaces;
+                            TopExp::MapShapes(sweeps[si].solid, TopAbs_FACE, swFaces);
+                            bool touchesCollidingFace = false;
+                            for (int fi = 1; fi <= swFaces.Extent(); ++fi)
+                            {
+                                const int fid = mesh->GetMeshDS()->ShapeToIndex(swFaces(fi));
+                                if (fid <= 0) continue;
+                                if (diag.failedFaceShapeIds.count(fid) || diag.overlapFaceShapeIds.count(fid))
+                                {
+                                    touchesCollidingFace = true;
+                                    break;
+                                }
+                            }
+                            if (touchesCollidingFace)
+                                collidingSweepOrigs.push_back(sweeps[si].original);
+                        }
+                        if (!collidingSweepOrigs.empty())
+                        {
+                            for (int origId : collidingSweepOrigs)
+                            {
+                                const int swIdx = sweepIndexByOriginal.at(origId);
+                                if (!downgradedSweeps[swIdx])
+                                {
+                                    downgradeSweepInPlace(swIdx,
+                                        "Interface overlap or failed shared face with Tet domain");
+                                    dirtyTetSolids.insert(origId);
+                                    newlyDowngradedFullClean.insert(origId);
+                                }
+                            }
+                            if (!pendingTetDowngrades.empty())
+                            {
+                                for (int k : pendingTetDowngrades)
+                                {
+                                    dirtyTetSolids.insert(sweeps[k].original);
+                                    newlyDowngradedFullClean.insert(sweeps[k].original);
+                                }
+                                prepareDowngradedSweeps(true);
+                                anyRecoveryApplied = true;
+                            }
+                        }
+                    }
+
+                    TopTools_IndexedMapOfShape activeSweepFacesNow;
+                    for (int si = 0; si < int(sweeps.size()); ++si)
+                    {
+                        if (!downgradedSweeps[si])
+                            TopExp::MapShapes(sweeps[si].solid, TopAbs_FACE, activeSweepFacesNow);
+                    }
+                    const bool mass2DSurfaceFailure = (diag.failedFaceShapeIds.size() >= 4);
+                    std::set<int> surgicalFaceIds = diag.failedFaceShapeIds;
+                    if (!mass2DSurfaceFailure)
+                        surgicalFaceIds.insert(diag.overlapFaceShapeIds.begin(), diag.overlapFaceShapeIds.end());
+                    for (auto it = surgicalFaceIds.begin(); it != surgicalFaceIds.end();)
+                    {
+                        const TopoDS_Shape f = mesh->GetMeshDS()->IndexToShape(*it);
+                        if (f.IsNull() || f.ShapeType() != TopAbs_FACE || activeSweepFacesNow.Contains(f))
+                            it = surgicalFaceIds.erase(it);
+                        else
+                            ++it;
+                    }
+
+                    if (request->boundaryLayerEnabled || !diag.hasRetriableSurfaceOrTetFailure)
+                    {
+                        if (!dirtyTetSolids.empty())
+                        {
+                            parentComputed = cleanDirtyTetDomainsAndRecompute(
+                                dirtyTetSolids, surgicalFaceIds, newlyDowngradedFullClean, {},
+                                !diag.failedFaceShapeIds.empty());
+                            continue;
+                        }
+                        break;
+                    }
+
+                    std::vector<int> failedTetList;
+                    std::set<int> unlocalizedOverlapSolids = newlyDowngradedFullClean;
+                    std::map<int, double> surgicalFaceBaseMax;
+                    std::map<int, std::set<int>> oneRingSeedsBySolid;
+                    for (const auto& info : diag.solids)
+                    {
+                        if (info.isSweep) continue;
+                        if (mass2DSurfaceFailure && info.failedFaceShapeIds.empty())
+                            continue;
+                        const int sid = info.solidIndex;
+                        failedTetList.push_back(sid);
+                        dirtyTetSolids.insert(sid);
+                        const double sBaseMax = fullTetSizes.count(sid)
+                            ? fullTetSizes.at(sid) : request->meshSize;
+                        for (int fid : info.failedFaceShapeIds)
+                            if (surgicalFaceIds.count(fid)) surgicalFaceBaseMax[fid] = sBaseMax;
+                        for (int fid : info.overlapFaceShapeIds)
+                            if (surgicalFaceIds.count(fid)) surgicalFaceBaseMax[fid] = sBaseMax;
+
+                        if (!info.overlapFaceShapeIds.empty())
+                        {
+                            surgicalOverlapAttempts[sid] += 1;
+                            if (surgicalOverlapAttempts[sid] == 1)
+                            {
+                                log("[SMESH OverlapLocalizer] Solid=" + std::to_string(sid) +
+                                    " localized " + std::to_string(info.overlapFaceShapeIds.size()) +
+                                    " overlapping CAD face(s).");
+                            }
+                        }
+
+                        const bool isPureUnlocalized =
+                            info.hasVolumeFailure && info.failedFaceShapeIds.empty() && info.overlapFaceShapeIds.empty();
+                        const bool isExhaustedSurgicalOverlap =
+                            (surgicalOverlapAttempts[sid] >= 3) && info.hasVolumeFailure && info.failedFaceShapeIds.empty();
+                        if (isPureUnlocalized || isExhaustedSurgicalOverlap)
+                            unlocalizedOverlapSolids.insert(sid);
+
+                        if (!info.failedFaceShapeIds.empty() || !info.overlapFaceShapeIds.empty())
+                        {
+                            for (int fid : info.overlapFaceShapeIds)
+                                if (surgicalFaceIds.count(fid)) oneRingSeedsBySolid[sid].insert(fid);
+                        }
+                    }
+                    if (dirtyTetSolids.empty())
+                        break;
+
+                    bool relaxedAny = false;
+                    int switchedToMefisto = 0;
+                    for (int fid : surgicalFaceIds)
+                    {
+                        const TopoDS_Shape f = mesh->GetMeshDS()->IndexToShape(fid);
+                        const double bMax = surgicalFaceBaseMax.count(fid)
+                            ? surgicalFaceBaseMax.at(fid) : request->meshSize;
+                        if (diag.failedFaceShapeIds.count(fid))
+                        {
+                            if (hybridRec.faceNetgenAttempts[fid] == 0 && recoveryPass < 2)
+                            {
+                                relaxedAny |= relaxTargetFace2D(f, fid, bMax, /*tier=*/0);
+                                hybridRec.faceNetgenAttempts[fid] += 1;
+                                for (const auto& info : diag.solids)
+                                {
+                                    if (!info.isSweep &&
+                                        std::find(info.failedFaceShapeIds.begin(), info.failedFaceShapeIds.end(), fid) != info.failedFaceShapeIds.end())
+                                        oneRingSeedsBySolid[info.solidIndex].insert(fid);
+                                }
+                            }
+                            else if (!hybridRec.mefistoFaces.count(fid))
+                            {
+                                if (switchFaceToMefisto2D(f, fid))
+                                {
+                                    relaxedAny = true;
+                                    ++switchedToMefisto;
+                                }
+                                if (countNonDegeneratedFaceEdges(f) <= 2 ||
+                                    (faceBoundarySegmentCount(*mesh, f) > 0 &&
+                                     faceBoundarySegmentCount(*mesh, f) < 3))
+                                {
+                                    hybridRec.mefistoNeedMinSegs.insert(fid);
+                                    for (const auto& info : diag.solids)
+                                    {
+                                        if (!info.isSweep &&
+                                            std::find(info.failedFaceShapeIds.begin(), info.failedFaceShapeIds.end(), fid) != info.failedFaceShapeIds.end())
+                                            oneRingSeedsBySolid[info.solidIndex].insert(fid);
+                                    }
+                                }
+                            }
+                            else if (hybridRec.mefistoFailedAttempts[fid] < 2)
+                            {
+                                if (auto* fSub = mesh->GetSubMesh(f))
+                                {
+                                    const auto ferr = fSub->GetComputeError();
+                                    if (ferr && ferr->myComment.find("Too few segments") != std::string::npos)
+                                        hybridRec.mefistoNeedMinSegs.insert(fid);
+                                }
+                                hybridRec.mefistoFailedAttempts[fid] += 1;
+                                for (const auto& info : diag.solids)
+                                {
+                                    if (!info.isSweep &&
+                                        std::find(info.failedFaceShapeIds.begin(), info.failedFaceShapeIds.end(), fid) != info.failedFaceShapeIds.end())
+                                        oneRingSeedsBySolid[info.solidIndex].insert(fid);
+                                }
+                                relaxedAny = true;
+                            }
+                        }
+                        else
+                        {
+                            const int ovTier = std::min(conformalOverlapFaceAttempts[fid], 2);
+                            conformalOverlapFaceAttempts[fid] += 1;
+                            relaxedAny |= relaxTargetFace2D(f, fid, bMax, ovTier, /*isOverlapFace=*/true);
+                        }
+                    }
+
+                    std::set<int> facesToClean = surgicalFaceIds;
+                    for (const auto& kvSeeds : oneRingSeedsBySolid)
+                    {
+                        const int sid = kvSeeds.first;
+                        if (sid < 1 || sid > int(solids.size()) || kvSeeds.second.empty())
+                            continue;
+                        const std::set<int> oneRing = collectNonExcludedOneRingFaces(
+                            solids[sid - 1], kvSeeds.second, *mesh->GetMeshDS(), activeSweepFacesNow);
+                        facesToClean.insert(oneRing.begin(), oneRing.end());
+                    }
+                    if (!hybridRec.mefistoNeedMinSegs.empty())
+                    {
+                        std::set<int> activeMinSegSeeds;
+                        for (int fid : hybridRec.mefistoNeedMinSegs)
+                            if (surgicalFaceIds.count(fid)) activeMinSegSeeds.insert(fid);
+                        if (!activeMinSegSeeds.empty())
+                        {
+                            const std::set<int> crossRing = collectNonExcludedOneRingFaces(
+                                meshShape, activeMinSegSeeds, *mesh->GetMeshDS(), activeSweepFacesNow);
+                            facesToClean.insert(crossRing.begin(), crossRing.end());
+                        }
+                    }
+
+                    for (int sid : dirtyTetSolids)
+                    {
+                        fullTetMszPaths.erase(sid);
+                        if (auto it3 = fullTetVolHyps.find(sid); it3 != fullTetVolHyps.end() && it3->second)
+                        {
+                            auto* volHyp = it3->second;
+                            const SolidVolumeDelaunayProfile volProfile =
+                                analyzeSolidVolumeDelaunayProfile(solids[sid - 1]);
+                            const double baseSolidMax = fullTetSizes.count(sid)
+                                ? fullTetSizes.at(sid) : request->meshSize;
+                            const double baseSolidMin = effectiveTetMinSize(sid, baseSolidMax);
+                            const bool baseVeryCoarse = (effectiveTetFineness(sid) == NETGENPlugin_Hypothesis::VeryCoarse);
+                            if (!volHyp->GetMeshSizeFile().empty()) { volHyp->SetMeshSizeFile(""); relaxedAny = true; }
+                            if (volHyp->GetMinSize() > 0.0) { volHyp->SetMinSize(0.0); relaxedAny = true; }
+                            if (!volHyp->GetOptimize()) { volHyp->SetOptimize(true); relaxedAny = true; }
+                            const int targetVolSteps = baseVeryCoarse ? 0 : 1;
+                            if (volHyp->GetNbVolOptSteps() > targetVolSteps) {
+                                volHyp->SetNbVolOptSteps(targetVolSteps);
+                                relaxedAny = true;
+                            }
+                            if (unlocalizedOverlapSolids.count(sid) && volHyp->GetMaxSize() > 0.0) {
+                                volHyp->SetMaxSize(volHyp->GetMaxSize() * 0.85);
+                                relaxedAny = true;
+                            }
+                            if (configureDelaunayFriendly3DVolume(
+                                    volHyp, volProfile, baseSolidMax, baseSolidMin, effectiveTetFineness(sid),
+                                    /*recoveryTighten=*/true))
+                            {
+                                relaxedAny = true;
+                            }
+                        }
+                    }
+
+                    for (int sid : unlocalizedOverlapSolids)
+                    {
+                        if (newlyDowngradedFullClean.count(sid))
+                            continue;
+                        if (auto it2 = fullTetSurfHyps.find(sid); it2 != fullTetSurfHyps.end() && it2->second)
+                        {
+                            auto* sHyp = it2->second;
+                            TopTools_IndexedMapOfShape sf;
+                            TopExp::MapShapes(solids[sid - 1], TopAbs_FACE, sf);
+                            const double curMin = sHyp->GetMinSize();
+                            const double floorMin = (sf.Extent() >= 48)
+                                ? std::max((curMin > 0.0 ? curMin : sHyp->GetMaxSize() * 0.02) * 0.5,
+                                           sHyp->GetMaxSize() * 0.01)
+                                : 0.0;
+                            const int uTier = std::min(unlocalizedSolidAttempts[sid], 2);
+                            unlocalizedSolidAttempts[sid] += 1;
+                            const double uScale = (uTier == 0) ? 0.85 : 0.75;
+                            relaxedAny |= applyCurvatureProximityRecovery(
+                                sHyp, uTier, uScale, 0, /*isVolume=*/false, floorMin);
+                            if (sf.Extent() < 48)
+                            {
+                                relaxedAny |= applyCurvedOverlapChordalError(
+                                    sHyp, solids[sid - 1], sHyp->GetMaxSize(), uTier);
+                            }
+                        }
+                    }
+
+                    if (!relaxedAny && newlyDowngradedFullClean.empty() && recoveryPass > 0)
+                        break;
+
+                    anyRecoveryApplied = true;
+                    log(std::string(u8"[SMESH 自动放宽] 混合网格中区域 ") + formatSolidPreviewList(failedTetList) +
+                        (switchedToMefisto > 0
+                             ? (u8" 有 " + std::to_string(switchedToMefisto) + u8" 个顽固曲面已切换为 MEFISTO_2D 保形生成")
+                             : diag.hasOverlapFailure
+                                 ? (u8" 出现表面重叠（已定位 " + std::to_string(diag.overlapFaceShapeIds.size()) + u8" 个重叠面），已按单面梯度放宽曲率精度并解冻 1 环邻边")
+                                 : diag.hasSurfaceFailure
+                                     ? u8" 局部表面网格受阻，已放宽失败面曲率精度并解冻 1 环邻边"
+                                     : u8" 局部体网格填充受阻，已升级曲率与邻近密度参数") +
+                        u8"，保留已完成扫掠/六面体与健康表面并重试（第 " +
+                        std::to_string(recoveryPass + 1) + u8" 轮）…");
+                    std::set<int> protectHealthyNeighbors;
+                    for (int sid : unlocalizedOverlapSolids)
+                    {
+                        if (unlocalizedSolidAttempts[sid] <= 1)
+                            protectHealthyNeighbors.insert(sid);
+                    }
+                    parentComputed = cleanDirtyTetDomainsAndRecompute(
+                        dirtyTetSolids, facesToClean, unlocalizedOverlapSolids, protectHealthyNeighbors,
+                        !diag.failedFaceShapeIds.empty());
+                }
+            }
+            if (!parentComputed)
+            {
                 countElements(*mesh, result->elements);
+                const NativeFailureDiagnosis finalDiag = diagnoseMeshFailures(
+                    *mesh, int(solids.size()),
+                    [&](int idx) { return solids[idx - 1]; },
+                    [&](int idx) { return included.count(idx) != 0; },
+                    [&](int idx) { return sweepOriginals.count(idx) != 0; });
+                for (const auto& info : finalDiag.solids)
+                {
+                    log("[SMESH FailedDomain] Solid=" + std::to_string(info.solidIndex) +
+                        " Kind=" + failureKindTag(info.primaryKind));
+                }
                 std::string failedDomains;
                 auto findSolidFailureDetail = [&](const TopoDS_Shape& parentSolid) -> std::string {
                     auto* solidSub = mesh->GetSubMesh(parentSolid);
@@ -7388,9 +8073,6 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
 
             if (allowInPlaceFallback && tetSurf && tetVol && !sweepOriginals.empty())
             {
-                std::map<int, int> sweepIndexByOriginal;
-                for (int si = 0; si < int(sweeps.size()); ++si)
-                    sweepIndexByOriginal[sweeps[si].original] = si;
 
                 auto evaluateCellScaledJacobianAndVol = [&](const SMDS_MeshElement* cell,
                                                             vtkGenericCell* gcell,
@@ -7709,7 +8391,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
             result->sweptVolumes, result->tetVolumes, log,
             meshCallback, meshCallbackContext);
 
-        if (canUseConformalSession && !anySweepDowngraded)
+        if (canUseConformalSession && !anySweepDowngraded && !anyRecoveryApplied)
         {
             auto nextSession = std::make_unique<NativeConformalSession>();
             nextSession->topologyKey = std::move(conformalTopologyKey);

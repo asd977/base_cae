@@ -29,6 +29,12 @@ add_test(NAME SmeshWorkflowChecks COMMAND SmeshWorkflowChecks)
 set_tests_properties(SmeshWorkflowChecks PROPERTIES TIMEOUT 180
     ENVIRONMENT "PATH=${_smesh_test_path}")
 
+add_executable(SmeshCorpusBenchmark SmeshCorpusBenchmark.cpp ../plugins/Base_Mesh/SmeshMeshGenerator.cpp)
+target_include_directories(SmeshCorpusBenchmark PRIVATE "${CMAKE_SOURCE_DIR}/interfaces")
+target_link_libraries(SmeshCorpusBenchmark PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK CAE::HiGHS)
+add_dependencies(SmeshCorpusBenchmark CAE_SMESHBridge)
+cae_vtk_autoinit(SmeshCorpusBenchmark)
+
 add_executable(SmeshGeometryScopeChecks SmeshGeometryScopeChecks.cpp ../plugins/Base_Mesh/SmeshMeshGenerator.cpp)
 target_include_directories(SmeshGeometryScopeChecks PRIVATE "${CMAKE_SOURCE_DIR}/interfaces")
 target_link_libraries(SmeshGeometryScopeChecks PRIVATE Qt6::Core Qt6::Gui CAE::OCC CAE::VTK CAE::HiGHS)

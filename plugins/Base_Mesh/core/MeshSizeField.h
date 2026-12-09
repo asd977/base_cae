@@ -215,7 +215,8 @@ public:
                 continue;
             TopTools_IndexedMapOfShape sf;
             TopExp::MapShapes(solids(kv.first), TopAbs_FACE, sf);
-            const int step = std::max(1, sf.Extent() / 12);
+            const int maxVolSamples = (sf.Extent() > 48) ? 96 : 12;
+            const int step = std::max(1, sf.Extent() / maxVolSamples);
             for (int fi = 1; fi <= sf.Extent(); fi += step) {
                 try {
                     BRepAdaptor_Surface surf(TopoDS::Face(sf(fi)), false);

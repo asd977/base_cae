@@ -1,5 +1,6 @@
 #include "ImportGeometryBuilder.h"
 #include "DxfReader.h"
+#include "OccPlanarFaceBuilder.h"
 #include <BRepBuilderAPI_MakePolygon.hxx>
 
 #include "GeometryBuildUtils.h"
@@ -10,10 +11,8 @@
 
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
-#include <BRepClass_FaceClassifier.hxx>
-#include <BRepGProp.hxx>
+#include <BRepCheck_Analyzer.hxx>
 #include <BRep_Tool.hxx>
-#include <GProp_GProps.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
@@ -21,7 +20,6 @@
 #include <TopTools_HSequenceOfShape.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopAbs_ShapeEnum.hxx>
-#include <TopAbs_State.hxx>
 #include <TopExp.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <BRepTools.hxx>
@@ -549,7 +547,55 @@ bool buildConnectedDxfShape(const TopoDS_Compound& edgeCompound,
     closedProfileCount = 0;
     openWireCount = 0;
 
-    constexpr double tolerance = 1.0e-6;
+    BRep_Builder builder;
+    TopoDS_Compound output;
+    builder.MakeCompound(output);
+    int outputCount = 0;
+
+    auto appendOpenEdges = [&](const std::vector<TopoDS_Edge>& openEdges) {
+        if (openEdges.empty())
+            return;
+        Handle(TopTools_HSequenceOfShape) seq = new TopTools_HSequenceOfShape();
+        for (const auto& e : openEdges)
+            seq->Append(e);
+        Handle(TopTools_HSequenceOfShape) wires = new TopTools_HSequenceOfShape();
+        ShapeAnalysis_FreeBounds::ConnectEdgesToWires(seq, 1.0e-6, Standard_False, wires);
+        if (!wires.IsNull())
+        {
+            for (int i = 1; i <= wires->Length(); ++i)
+            {
+                const TopoDS_Wire w = TopoDS::Wire(wires->Value(i));
+                if (!w.IsNull())
+                {
+                    builder.Add(output, w);
+                    ++openWireCount;
+                    ++outputCount;
+                }
+            }
+        }
+    };
+
+    gp_Pln plane;
+    if (OccPlanarFaceBuilder::detectCommonPlane(edgeCompound, plane, 1.0e-5))
+    {
+        const OccPlanarFaceBuilder::Result built = OccPlanarFaceBuilder::build(edgeCompound, plane);
+        if (built.error.isEmpty())
+        {
+            for (const auto& f : built.faces)
+            {
+                builder.Add(output, f);
+                ++closedProfileCount;
+                ++outputCount;
+            }
+            appendOpenEdges(built.openEdges);
+            if (outputCount <= 0)
+                return false;
+            result = output;
+            return true;
+        }
+    }
+
+    // Fallback for genuinely 3D non-planar curve imports.
     Handle(TopTools_HSequenceOfShape) edges = new TopTools_HSequenceOfShape();
     for (TopExp_Explorer exp(edgeCompound, TopAbs_EDGE); exp.More(); exp.Next())
         edges->Append(exp.Current());
@@ -557,8 +603,7 @@ bool buildConnectedDxfShape(const TopoDS_Compound& edgeCompound,
         return false;
 
     Handle(TopTools_HSequenceOfShape) wires = new TopTools_HSequenceOfShape();
-    ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, tolerance,
-                                                   Standard_False, wires);
+    ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, 1.0e-6, Standard_False, wires);
     if (wires->IsEmpty())
         return false;
 
@@ -566,108 +611,24 @@ bool buildConnectedDxfShape(const TopoDS_Compound& edgeCompound,
     TopoDS_Compound openWires;
     ShapeAnalysis_FreeBounds::DispatchWires(wires, closedWires, openWires);
 
-    struct ClosedWireInfo
-    {
-        TopoDS_Wire wire;
-        TopoDS_Face referenceFace;
-        gp_Pnt samplePoint;
-        double area = 0.0;
-        int parent = -1;
-        int depth = 0;
-    };
-
-    QVector<ClosedWireInfo> closed;
     for (TopExp_Explorer exp(closedWires, TopAbs_WIRE); exp.More(); exp.Next())
     {
         const TopoDS_Wire wire = TopoDS::Wire(exp.Current());
         if (wire.IsNull())
             continue;
-
         BRepBuilderAPI_MakeFace faceMaker(wire, Standard_True);
         faceMaker.Build();
-        if (!faceMaker.IsDone() || faceMaker.Face().IsNull())
-            continue;
-
-        ClosedWireInfo info;
-        info.wire = wire;
-        info.referenceFace = faceMaker.Face();
-        try
+        if (faceMaker.IsDone() && !faceMaker.Face().IsNull() &&
+            BRepCheck_Analyzer(faceMaker.Face(), Standard_True).IsValid())
         {
-            GProp_GProps properties;
-            BRepGProp::SurfaceProperties(info.referenceFace, properties);
-            info.area = std::abs(properties.Mass());
-        }
-        catch (...)
-        {
-            info.area = 0.0;
-        }
-
-        TopExp_Explorer vertexExplorer(wire, TopAbs_VERTEX);
-        if (!vertexExplorer.More())
-            continue;
-        const TopoDS_Vertex vertex = TopoDS::Vertex(vertexExplorer.Current());
-        if (vertex.IsNull())
-            continue;
-        info.samplePoint = BRep_Tool::Pnt(vertex);
-        closed.push_back(info);
-    }
-
-    // 先按面积从大到小排列，再寻找最小的包含父轮廓。奇数层是孔，偶数层是实体岛。
-    std::sort(closed.begin(), closed.end(), [](const ClosedWireInfo& left,
-                                               const ClosedWireInfo& right)
-    {
-        return left.area > right.area;
-    });
-    for (int i = 0; i < closed.size(); ++i)
-    {
-        double bestParentArea = std::numeric_limits<double>::max();
-        for (int j = 0; j < i; ++j)
-        {
-            if (closed.at(j).area <= closed.at(i).area + tolerance)
-                continue;
-            try
-            {
-                BRepClass_FaceClassifier classifier(closed.at(j).referenceFace,
-                                                     closed.at(i).samplePoint,
-                                                     tolerance);
-                const TopAbs_State state = classifier.State();
-                if ((state == TopAbs_IN || state == TopAbs_ON) &&
-                    closed.at(j).area < bestParentArea)
-                {
-                    closed[i].parent = j;
-                    bestParentArea = closed.at(j).area;
-                }
-            }
-            catch (...)
-            {
-            }
-        }
-        if (closed.at(i).parent >= 0)
-            closed[i].depth = closed.at(closed.at(i).parent).depth + 1;
-    }
-
-    BRep_Builder builder;
-    TopoDS_Compound output;
-    builder.MakeCompound(output);
-    int outputCount = 0;
-
-    for (int i = 0; i < closed.size(); ++i)
-    {
-        if ((closed.at(i).depth % 2) != 0)
-            continue;
-
-        BRepBuilderAPI_MakeFace faceMaker(closed.at(i).wire, Standard_True);
-        for (int j = 0; j < closed.size(); ++j)
-        {
-            if (closed.at(j).parent == i && (closed.at(j).depth % 2) == 1)
-                faceMaker.Add(closed.at(j).wire);
-        }
-        faceMaker.Build();
-        if (faceMaker.IsDone() && !faceMaker.Face().IsNull())
             builder.Add(output, faceMaker.Face());
+            ++closedProfileCount;
+        }
         else
-            builder.Add(output, closed.at(i).wire);
-        ++closedProfileCount;
+        {
+            builder.Add(output, wire);
+            ++openWireCount;
+        }
         ++outputCount;
     }
 

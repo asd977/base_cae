@@ -12,6 +12,7 @@
 
 #include <BOPAlgo_Builder.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <Bnd_Box.hxx>
@@ -1810,14 +1811,16 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
     QStringList retryReasons;
     constexpr int kMaxFallbackRounds = 6;
     bool firstAttempt = true;
+    bool directTetFallback = false;
     SmeshAutoPlan baselinePlan;
 
     for (int round = 0; round < kMaxFallbackRounds; ++round) {
         bool retryWithTet = false;
+        bool roundDirectTet = false;
         QSet<int> failedSolids;
         const bool ok = generateOnce(originalRequest, output, error, &retryWithTet,
                                      excludedMappedSolids, excludedSweepSolids, &failedSolids,
-                                     true, triangleSweepSolids);
+                                     true, triangleSweepSolids, &roundDirectTet);
         if (firstAttempt) {
             baselinePlan = output->automaticPlan;
             firstAttempt = false;
@@ -1827,6 +1830,10 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
                 output->automaticPlan.retryReason = retryReasons.join(QLatin1Char('\n'));
             return true;
         }
+        if (roundDirectTet) {
+            directTetFallback = true;
+            break;
+        }
         if (!retryWithTet || (originalRequest.cancelled && originalRequest.cancelled->load()))
             return false;
 
@@ -1834,7 +1841,8 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
         const bool skipTriangleSweepRetry =
             error->contains(QStringLiteral("Native sweep cap topology mismatch"), Qt::CaseInsensitive) ||
             error->contains(QStringLiteral("Prism_3D native geometry applicability check rejected"), Qt::CaseInsensitive);
-        int newlyDowngraded = 0;
+        int newlyTriangleRetried = 0;
+        int newlyDowngradedToTet = 0;
         const auto& currentRegions = output->automaticPlan.regions;
         for (const int failedId : failedSolids) {
             for (const auto& reg : currentRegions) {
@@ -1846,52 +1854,67 @@ bool SmeshMeshGenerator::generateSinglePass(const SmeshMeshingRequest& originalR
                 if (reg.method == SmeshAutoMethod::MappedHex &&
                     !excludedMappedSolids.contains(failedId)) {
                     excludedMappedSolids.insert(failedId);
-                    ++newlyDowngraded;
+                    ++newlyDowngradedToTet;
                 } else if (reg.method == SmeshAutoMethod::Sweep &&
                            !skipTriangleSweepRetry &&
                            !triangleSweepSolids.contains(failedId)) {
                     triangleSweepSolids.insert(failedId);
-                    ++newlyDowngraded;
+                    ++newlyTriangleRetried;
                 } else if ((reg.method == SmeshAutoMethod::Sweep || reg.method == SmeshAutoMethod::RadialPrism) &&
                            !excludedSweepSolids.contains(failedId)) {
                     excludedSweepSolids.insert(failedId);
-                    ++newlyDowngraded;
+                    ++newlyDowngradedToTet;
                 }
             }
         }
-        if (newlyDowngraded == 0)
+        if (newlyTriangleRetried == 0 && newlyDowngradedToTet == 0)
             break;
         if (originalRequest.progress) {
-            originalRequest.progress(
-                QStringLiteral("有 %1 个区域第 %2 次尝试未完成结构化/扫掠，已将其回退为四面体并保留其余区域。")
-                    .arg(newlyDowngraded).arg(round + 1));
+            if (newlyDowngradedToTet > 0) {
+                originalRequest.progress(
+                    QStringLiteral("有 %1 个区域第 %2 次尝试未完成结构化/扫掠，已将其回退为四面体并保留其余区域。")
+                        .arg(newlyDowngradedToTet).arg(round + 1));
+            } else {
+                originalRequest.progress(
+                    QStringLiteral("有 %1 个扫掠区域第 %2 次尝试四边形起始面未通过，正在切换三角形起始面重试…")
+                        .arg(newlyTriangleRetried).arg(round + 1));
+            }
         }
     }
 
     // A whole-model Tet retry would silently violate an explicitly required regional algorithm.
-    if (!originalRequest.workflow.regionalMethods.isEmpty() ||
-        std::any_of(originalRequest.workflow.submeshes.cbegin(), originalRequest.workflow.submeshes.cend(),
-                    [](const auto& sub) { return sub.dimension == 3 && sub.algorithmMode >= SmeshMeshOptions::MappedHex; })) {
+    if (!directTetFallback &&
+        (!originalRequest.workflow.regionalMethods.isEmpty() ||
+         std::any_of(originalRequest.workflow.submeshes.cbegin(), originalRequest.workflow.submeshes.cend(),
+                     [](const auto& sub) { return sub.dimension == 3 && sub.algorithmMode >= SmeshMeshOptions::MappedHex; }))) {
         *error += QStringLiteral("\n存在指定结构化/扫掠算法的区域，未执行整体四面体回退。请查看自动规划或调整区域算法。");
         return false;
     }
     const QString sweepError = *error;
     SmeshAutoPlan plan = output->automaticPlan.regions.isEmpty() ? baselinePlan : output->automaticPlan;
-    if (originalRequest.progress && !sweepError.isEmpty())
+    if (originalRequest.progress && directTetFallback)
+        originalRequest.progress(QStringLiteral("检测到扫掠-四面体大面积共面高风险，正切换纯四面体生成…"));
+    else if (originalRequest.progress && !sweepError.isEmpty())
         originalRequest.progress(QStringLiteral("部分区域扫掠未通过，正在切回四面体重新划分…"));
     if (!generateOnce(originalRequest, output, error, nullptr, {}, {}, nullptr, false)) {
         output->automaticPlan = std::move(plan);
-        *error = QStringLiteral("自动扫掠失败：%1\n四面体回退失败：%2").arg(sweepError, *error);
+        *error = directTetFallback
+            ? QStringLiteral("纯四面体生成失败：%1").arg(*error)
+            : QStringLiteral("自动扫掠失败：%1\n四面体回退失败：%2").arg(sweepError, *error);
         return false;
     }
-    retryReasons.push_back(sweepError);
-    plan.retryReason = retryReasons.join(QLatin1Char('\n'));
+    if (!sweepError.isEmpty())
+        retryReasons.push_back(sweepError);
+    if (!retryReasons.isEmpty())
+        plan.retryReason = retryReasons.join(QLatin1Char('\n'));
     for (auto& region : plan.regions) {
         if (region.method != SmeshAutoMethod::Sweep && region.method != SmeshAutoMethod::MappedHex &&
             region.method != SmeshAutoMethod::RadialPrism)
             continue;
         region.method = SmeshAutoMethod::Tetrahedron;
-        region.reason = QStringLiteral("已回退到四面体。");
+        region.reason = directTetFallback
+            ? QStringLiteral("扫掠-四面体共面高风险，已改用纯四面体。")
+            : QStringLiteral("已回退到四面体。");
     }
     output->automaticPlan = std::move(plan);
     return true;
@@ -1903,7 +1926,8 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                                      const QSet<int>& excludedSweepSolids,
                                      QSet<int>* failedSolidsOut,
                                      bool enableAutoDecompose,
-                                     const QSet<int>& triangleSweepSolids)
+                                     const QSet<int>& triangleSweepSolids,
+                                     bool* directTetFallbackOut)
 {
     SmeshMeshingRequest request = originalRequest;
     request.elemType = elementTypeForDimension(request.dimension, request.elemType);
@@ -2502,9 +2526,214 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             automaticPlan = SmeshAutoPlanner::plan(planner, request, sweeps, &plannedEdgeSegments);
             automaticPlan.elapsedMs = preparation.elapsed();
             automaticPlan.simplifiedTopologyPreview = info.simplifiedTopologyPreview;
+            for (std::size_t i = manualSweepCount; i < sweeps.size(); ++i) {
+                if (sweeps[i].quadrangleSource == 1 && triangleSweepSolids.contains(sweeps[i].volumeShapeIndex))
+                    sweeps[i].quadrangleSource = 0;
+            }
+            if (!sweeps.empty() && automaticPlan.executable) {
+                TopTools_IndexedMapOfShape planSolids;
+                TopExp::MapShapes(info.meshShape, TopAbs_SOLID, planSolids);
+                TopTools_IndexedDataMapOfShapeListOfShape planFaceOwners;
+                TopExp::MapShapesAndAncestors(info.meshShape, TopAbs_FACE, TopAbs_SOLID, planFaceOwners);
+                TopTools_IndexedMapOfShape allPlanFaces, allPlanEdges;
+                TopExp::MapShapes(info.meshShape, TopAbs_FACE, allPlanFaces);
+                TopExp::MapShapes(info.meshShape, TopAbs_EDGE, allPlanEdges);
+
+                QHash<int, const CaeSMESHSweepRequest*> sweepBySolidId;
+                QHash<int, double> solidExtentCache;
+                for (const auto& sw : sweeps)
+                    sweepBySolidId.insert(sw.volumeShapeIndex, &sw);
+
+                auto shapeExtent = [&](int solidIdx) -> double {
+                    auto it = solidExtentCache.constFind(solidIdx);
+                    if (it != solidExtentCache.cend())
+                        return it.value();
+                    double ext = 0.0;
+                    if (solidIdx >= 1 && solidIdx <= planSolids.Extent()) {
+                        Bnd_Box b;
+                        BRepBndLib::Add(planSolids(solidIdx), b, false);
+                        if (!b.IsVoid()) {
+                            Standard_Real x0 = 0.0, y0 = 0.0, z0 = 0.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
+                            b.Get(x0, y0, z0, x1, y1, z1);
+                            ext = std::max({std::abs(double(x1 - x0)),
+                                            std::abs(double(y1 - y0)),
+                                            std::abs(double(z1 - z0))});
+                        }
+                    }
+                    solidExtentCache.insert(solidIdx, ext);
+                    return ext;
+                };
+
+                QList<int> highRiskRegions;
+                QList<int> warnRiskRegions;
+                double maxRiskAreaPct = 0.0;
+                qint64 maxRiskPyramids = 0;
+
+                for (auto& reg : automaticPlan.regions) {
+                    if (reg.method != SmeshAutoMethod::Tetrahedron &&
+                        reg.method != SmeshAutoMethod::ManualTetrahedron)
+                        continue;
+                    if (reg.solidIndex < 1 || reg.solidIndex > planSolids.Extent())
+                        continue;
+
+                    const TopoDS_Shape& tetSolid = planSolids(reg.solidIndex);
+                    GProp_GProps vProps, sProps;
+                    BRepGProp::VolumeProperties(tetSolid, vProps);
+                    BRepGProp::SurfaceProperties(tetSolid, sProps);
+                    const double volT = std::abs(vProps.Mass());
+                    const double areaT = std::abs(sProps.Mass());
+                    const double charThick = (std::isfinite(volT) && volT > 0.0 &&
+                                              std::isfinite(areaT) && areaT > 1.0e-12)
+                        ? (2.0 * volT) / areaT : 0.0;
+                    const double extT = shapeExtent(reg.solidIndex);
+                    const double slenderness = (charThick > 0.0) ? (extT / charThick) : 0.0;
+
+                    TopTools_IndexedMapOfShape tFaces;
+                    TopExp::MapShapes(tetSolid, TopAbs_FACE, tFaces);
+                    int sharedQuadFaces = 0;
+                    int sharedCurvedQuadFaces = 0;
+                    double sharedQuadArea = 0.0;
+                    double estPyramids = 0.0;
+
+                    for (int fi = 1; fi <= tFaces.Extent(); ++fi) {
+                        const TopoDS_Shape& faceShape = tFaces(fi);
+                        const int fOwnerIdx = planFaceOwners.FindIndex(faceShape);
+                        if (fOwnerIdx <= 0)
+                            continue;
+                        const int fId = allPlanFaces.FindIndex(faceShape);
+                        const auto& adj = planFaceOwners.FindFromIndex(fOwnerIdx);
+                        const CaeSMESHSweepRequest* matchedQuadSweep = nullptr;
+                        int matchedNbId = 0;
+                        bool matchedIsCap = false;
+                        for (TopTools_ListIteratorOfListOfShape it(adj); it.More(); it.Next()) {
+                            const int nb = planSolids.FindIndex(it.Value());
+                            if (nb <= 0 || nb == reg.solidIndex)
+                                continue;
+                            const CaeSMESHSweepRequest* sw = sweepBySolidId.value(nb, nullptr);
+                            if (!sw)
+                                continue;
+                            const bool isCap = (fId > 0 &&
+                                (fId == sw->sourceShapeIndex || fId == sw->targetShapeIndex));
+                            const bool producesQuad =
+                                (sw->quadrangleSource >= 2) ||
+                                (sw->quadrangleSource == 1) ||
+                                (sw->quadrangleSource == 0 && !isCap);
+                            if (producesQuad) {
+                                matchedQuadSweep = sw;
+                                matchedNbId = nb;
+                                matchedIsCap = isCap;
+                                break;
+                            }
+                        }
+                        if (!matchedQuadSweep)
+                            continue;
+
+                        ++sharedQuadFaces;
+                        try {
+                            if (BRepAdaptor_Surface(TopoDS::Face(faceShape), false).GetType() != GeomAbs_Plane)
+                                ++sharedCurvedQuadFaces;
+                        } catch (const Standard_Failure&) {
+                        }
+                        GProp_GProps fProps;
+                        BRepGProp::SurfaceProperties(faceShape, fProps);
+                        const double fArea = std::abs(fProps.Mass());
+                        if (std::isfinite(fArea) && fArea > 0.0) {
+                            sharedQuadArea += fArea;
+                            const double h1 = std::max(1.0e-3,
+                                matchedQuadSweep->sourceSize > 0.0 ? matchedQuadSweep->sourceSize : request.lenMax);
+                            double faceQuads = 0.0;
+                            TopTools_IndexedMapOfShape fEdges;
+                            TopExp::MapShapes(faceShape, TopAbs_EDGE, fEdges);
+                            if (fEdges.Extent() == 4) {
+                                std::array<int, 4> segs{1, 1, 1, 1};
+                                for (int ei = 1; ei <= 4; ++ei) {
+                                    const int eId = allPlanEdges.FindIndex(fEdges(ei));
+                                    if (eId > 0 && plannedEdgeSegments.contains(eId)) {
+                                        segs[std::size_t(ei - 1)] = std::max(1, plannedEdgeSegments.value(eId).first);
+                                    } else {
+                                        GProp_GProps eProps;
+                                        BRepGProp::LinearProperties(fEdges(ei), eProps);
+                                        const double eLen = std::abs(eProps.Mass());
+                                        segs[std::size_t(ei - 1)] = std::max(1, int(std::ceil(eLen / h1)));
+                                    }
+                                }
+                                std::sort(segs.begin(), segs.end());
+                                faceQuads = double(std::max(1, segs[1])) * double(std::max(1, segs[3]));
+                            }
+                            if (faceQuads <= 0.0) {
+                                double h2 = h1;
+                                if (!matchedIsCap && matchedQuadSweep->layers > 0 &&
+                                    matchedQuadSweep->quadrangleSource != 2) {
+                                    const double nbExt = shapeExtent(matchedNbId);
+                                    if (nbExt > 0.0)
+                                        h2 = std::max(1.0e-3, nbExt / double(matchedQuadSweep->layers));
+                                }
+                                faceQuads = std::max(1.0, fArea / std::max(1.0e-6, h1 * h2));
+                            }
+                            estPyramids += faceQuads;
+                        }
+                    }
+
+                    const double areaRatio = (areaT > 1.0e-12) ? (sharedQuadArea / areaT) : 0.0;
+                    const qint64 estPyrInt = static_cast<qint64>(std::llround(estPyramids));
+
+                    SmeshPyramidRiskLevel level = SmeshPyramidRiskLevel::None;
+                    if (sharedQuadFaces > 0 && slenderness >= 15.0 && sharedCurvedQuadFaces > 0 &&
+                        (areaRatio >= 0.50 || (areaRatio >= 0.25 && estPyrInt >= 15000))) {
+                        level = SmeshPyramidRiskLevel::High;
+                    } else if (sharedQuadFaces >= 12 &&
+                               (areaRatio >= 0.15 || (slenderness >= 15.0 && estPyrInt >= 2000))) {
+                        level = SmeshPyramidRiskLevel::Warning;
+                    }
+
+                    reg.pyramidRisk = level;
+                    reg.sharedQuadFaceCount = sharedQuadFaces;
+                    reg.sharedQuadAreaRatio = areaRatio;
+                    reg.estimatedPyramidCount = estPyrInt;
+
+                    if (level == SmeshPyramidRiskLevel::High) {
+                        ++automaticPlan.pyramidHighRiskCount;
+                        highRiskRegions.push_back(reg.regionId);
+                        maxRiskAreaPct = std::max(maxRiskAreaPct, areaRatio * 100.0);
+                        maxRiskPyramids = std::max(maxRiskPyramids, estPyrInt);
+                    } else if (level == SmeshPyramidRiskLevel::Warning) {
+                        ++automaticPlan.pyramidWarningRiskCount;
+                        warnRiskRegions.push_back(reg.regionId);
+                        maxRiskAreaPct = std::max(maxRiskAreaPct, areaRatio * 100.0);
+                        maxRiskPyramids = std::max(maxRiskPyramids, estPyrInt);
+                    }
+                }
+
+                auto joinIds = [](const QList<int>& ids) -> QString {
+                    QStringList parts;
+                    const int lim = std::min<int>(ids.size(), 6);
+                    for (int k = 0; k < lim; ++k)
+                        parts << QString::number(ids[k]);
+                    if (ids.size() > lim)
+                        parts << QStringLiteral("…等%1个").arg(ids.size());
+                    return parts.join(QStringLiteral("、"));
+                };
+                if (!highRiskRegions.isEmpty()) {
+                    automaticPlan.pyramidRiskSummary = QStringLiteral(
+                        "存在大量扫掠-非扫掠共面过渡高风险（区域 %1：共享四边形面积占比约 %2%，预估金字塔约 %3 个），"
+                        "混合划分易在薄壁内部发生金字塔自碰/卡死。建议对该非扫掠域手动分块，或改用纯四面体生成。")
+                        .arg(joinIds(highRiskRegions))
+                        .arg(QString::number(maxRiskAreaPct, 'f', 1))
+                        .arg(maxRiskPyramids);
+                } else if (!warnRiskRegions.isEmpty()) {
+                    automaticPlan.pyramidRiskSummary = QStringLiteral(
+                        "存在扫掠-非扫掠共面过渡提示（区域 %1：共享四边形面积占比约 %2%，预估金字塔约 %3 个），"
+                        "若希望消除金字塔过渡，可对对应区域手动分块或切回四面体。")
+                        .arg(joinIds(warnRiskRegions))
+                        .arg(QString::number(maxRiskAreaPct, 'f', 1))
+                        .arg(maxRiskPyramids);
+                }
+            }
             if (!request.previewAutomaticPlan && request.progress) {
                 request.progress(QStringLiteral("已完成 %1 个区域的网格方案识别。")
                     .arg(automaticPlan.regions.size()));
+                if (!automaticPlan.pyramidRiskSummary.isEmpty())
+                    request.progress(automaticPlan.pyramidRiskSummary);
                 if (automaticPlan.sweepMipHighsComponents > 0 ||
                     automaticPlan.sweepMipGreedyFallbackComponents > 0 ||
                     automaticPlan.intervalHardConflictsResolved > 0) {
@@ -2644,11 +2873,38 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                 }
                 return false;
             }
-            for (std::size_t i = manualSweepCount; i < sweeps.size(); ++i) {
-                if (sweeps[i].quadrangleSource == 1 && triangleSweepSolids.contains(sweeps[i].volumeShapeIndex))
-                    sweeps[i].quadrangleSource = 0;
-                sweepVolumes.insert(sweeps[i].volumeShapeIndex);
+            if (automaticPlan.pyramidHighRiskCount > 0) {
+                if (request.pyramidRiskPolicy == SmeshPyramidRiskPolicy::FallbackToTet) {
+                    if (directTetFallbackOut && request.allowTetFallback && requiredMethods.isEmpty()) {
+                        *directTetFallbackOut = true;
+                        if (retryWithTet) *retryWithTet = true;
+                        return false;
+                    }
+                } else if (request.pyramidRiskPolicy == SmeshPyramidRiskPolicy::StopForInput) {
+                    automaticPlan.executable = false;
+                    if (result) result->automaticPlan = automaticPlan;
+                    setError(errMsg, automaticPlan.pyramidRiskSummary);
+                    if (retryWithTet) *retryWithTet = false;
+                    return false;
+                } else if (request.pyramidRiskPolicy == SmeshPyramidRiskPolicy::AskUser &&
+                           request.confirmPyramidRisk) {
+                    const SmeshPyramidRiskDecision decision = request.confirmPyramidRisk(automaticPlan);
+                    if (decision == SmeshPyramidRiskDecision::FallbackToTet) {
+                        if (directTetFallbackOut) {
+                            *directTetFallbackOut = true;
+                            if (retryWithTet) *retryWithTet = true;
+                            return false;
+                        }
+                    } else if (decision == SmeshPyramidRiskDecision::CancelForManualBlock) {
+                        if (request.cancelled)
+                            request.cancelled->store(true);
+                        if (retryWithTet) *retryWithTet = false;
+                        return false;
+                    }
+                }
             }
+            for (std::size_t i = manualSweepCount; i < sweeps.size(); ++i)
+                sweepVolumes.insert(sweeps[i].volumeShapeIndex);
         }
         const bool allowRetry = retryWithTet && request.allowTetFallback && sweeps.size() > manualSweepCount;
         if (sweeps.size() > manualSweepCount)
@@ -2766,6 +3022,8 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             vtkSmartPointer<vtkUnstructuredGrid> grid;
             QSet<int> inPlaceDowngradedSolids;
             QStringList inPlaceReasons;
+            QSet<int> failedSweepSolids;
+            QSet<int> failedTetSolids;
         } memReceiver{&request};
         const auto progress = [](void* context, const char* message) {
             auto* recv = static_cast<InMemoryMeshReceiver*>(context);
@@ -2774,6 +3032,22 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             QString msg = QString::fromUtf8(message).trimmed();
             if (msg.isEmpty())
                 return;
+            if (msg.startsWith(QStringLiteral("[SMESH FailedDomain]"))) {
+                static const QRegularExpression reFailedDom(
+                    QStringLiteral(R"(Solid=(\d+)\s+Kind=(\w+))"));
+                const auto m = reFailedDom.match(msg);
+                if (m.hasMatch()) {
+                    const int sid = m.captured(1).toInt();
+                    const QString kind = m.captured(2);
+                    if (sid > 0) {
+                        if (kind == QStringLiteral("Sweep"))
+                            recv->failedSweepSolids.insert(sid);
+                        else
+                            recv->failedTetSolids.insert(sid);
+                    }
+                }
+                return;
+            }
             if (msg.startsWith(QStringLiteral("[SMESH InPlaceRecovery]")) ||
                 msg.startsWith(QStringLiteral("[SMESH InPlaceAudit]"))) {
                 static const QRegularExpression reSolid(QStringLiteral(R"(Solid=(\d+))"));
@@ -2935,18 +3209,24 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
             if (allowRetry) *retryWithTet = true;
             const QString detail = QString::fromUtf8(error);
             if (failedSolidsOut) {
-                const QRegularExpression reOrig(QStringLiteral("original solid[= ](\\d+)"));
-                auto itOrig = reOrig.globalMatch(detail);
-                while (itOrig.hasNext()) {
-                    const int sid = itOrig.next().captured(1).toInt();
-                    if (sid > 0) failedSolidsOut->insert(sid);
-                }
-                if (failedSolidsOut->isEmpty()) {
-                    const QRegularExpression reVol(QStringLiteral("\\bV(\\d+)\\b"));
-                    auto itVol = reVol.globalMatch(detail);
-                    while (itVol.hasNext()) {
-                        const int vid = itVol.next().captured(1).toInt();
-                        if (vid > 0) failedSolidsOut->insert(vid);
+                if (!memReceiver.failedSweepSolids.isEmpty()) {
+                    for (const int sid : memReceiver.failedSweepSolids) {
+                        if (sid > 0) failedSolidsOut->insert(sid);
+                    }
+                } else if (memReceiver.failedTetSolids.isEmpty()) {
+                    const QRegularExpression reOrig(QStringLiteral("original solid[= ](\\d+)"));
+                    auto itOrig = reOrig.globalMatch(detail);
+                    while (itOrig.hasNext()) {
+                        const int sid = itOrig.next().captured(1).toInt();
+                        if (sid > 0) failedSolidsOut->insert(sid);
+                    }
+                    if (failedSolidsOut->isEmpty()) {
+                        const QRegularExpression reVol(QStringLiteral("\\bV(\\d+)\\b"));
+                        auto itVol = reVol.globalMatch(detail);
+                        while (itVol.hasNext()) {
+                            const int vid = itVol.next().captured(1).toInt();
+                            if (vid > 0) failedSolidsOut->insert(vid);
+                        }
                     }
                 }
             }

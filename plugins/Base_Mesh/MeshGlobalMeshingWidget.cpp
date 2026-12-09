@@ -43,6 +43,7 @@
 #include <QGroupBox>
 #include <QListWidget>
 #include <QLabel>
+#include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QJsonArray>
@@ -124,20 +125,31 @@ QString automaticPlanText(const SmeshAutoPlan& plan, bool details)
                 estText = QStringLiteral(" · 约%1单元%2")
                               .arg(row.estimatedCells)
                               .arg(row.highDensityRisk ? QStringLiteral("(高密度风险)") : QString());
-            lines << QStringLiteral("几何体 %1 · %2 · %3%4").arg(row.regionId).arg(method, row.reason, estText);
+            QString pyrText;
+            if (row.pyramidRisk == SmeshPyramidRiskLevel::High)
+                pyrText = QStringLiteral(" · (共面金字塔高风险:%1%/%2个)")
+                              .arg(QString::number(row.sharedQuadAreaRatio * 100.0, 'f', 1))
+                              .arg(row.estimatedPyramidCount);
+            else if (row.pyramidRisk == SmeshPyramidRiskLevel::Warning)
+                pyrText = QStringLiteral(" · (共面过渡提示:%1%)")
+                              .arg(QString::number(row.sharedQuadAreaRatio * 100.0, 'f', 1));
+            lines << QStringLiteral("几何体 %1 · %2 · %3%4%5").arg(row.regionId).arg(method, row.reason, estText, pyrText);
         }
     }
     lines.prepend(QStringLiteral("映射六面体 %1，扫掠 %2，径向层 %3，四面体 %4，沿用设置 %5，需处理 %6")
                       .arg(mappedHexes).arg(sweeps).arg(radials).arg(tets).arg(manual).arg(blocked));
+    int insertIdx = 1;
     if (plan.totalEstimatedCells > 0) {
         QString riskNote;
         if (plan.highDensityRiskCount > 0)
             riskNote = QStringLiteral("（其中 %1 个高密度风险体，建议点击“按特征自动分域…”对多孔/复杂体关闭曲率细化并独立设置尺寸）")
                            .arg(plan.highDensityRiskCount);
-        lines.insert(1, QStringLiteral("预估总单元约 %1%2").arg(plan.totalEstimatedCells).arg(riskNote));
+        lines.insert(insertIdx++, QStringLiteral("预估总单元约 %1%2").arg(plan.totalEstimatedCells).arg(riskNote));
     }
+    if (!plan.pyramidRiskSummary.isEmpty())
+        lines.insert(insertIdx++, plan.pyramidRiskSummary);
     if (details)
-        lines.insert(plan.totalEstimatedCells > 0 ? 2 : 1,
+        lines.insert(insertIdx,
                      QStringLiteral("规划耗时 %1 ms，复用 %2 项几何识别结果。")
                          .arg(plan.elapsedMs).arg(plan.reusedAnalyses));
     return lines.join(QLatin1Char('\n'));
@@ -201,6 +213,36 @@ void MeshGlobalWorker::run()
     request.autoDecomposeExcluded = m_p.autoDecomposeExcluded;
     request.allowTetFallback = m_p.allowTetFallback;
     request.previewAutomaticPlan = m_p.previewAutomaticPlan;
+    if (!m_p.previewAutomaticPlan && m_p.automaticSweep && m_p.dimension == 3 && hostWidget) {
+        request.pyramidRiskPolicy = SmeshPyramidRiskPolicy::AskUser;
+        request.confirmPyramidRisk = [host = hostWidget, cancel = cancelled](const SmeshAutoPlan& plan) -> SmeshPyramidRiskDecision {
+            if ((cancel && cancel->load()) || !host)
+                return SmeshPyramidRiskDecision::CancelForManualBlock;
+            SmeshPyramidRiskDecision decision = SmeshPyramidRiskDecision::CancelForManualBlock;
+            QMetaObject::invokeMethod(host.data(), [host, summary = plan.pyramidRiskSummary, &decision]() {
+                if (!host)
+                    return;
+                QMessageBox box(host.data());
+                box.setIcon(QMessageBox::Warning);
+                box.setWindowTitle(QObject::tr("扫掠-四面体共面风险提示"));
+                box.setText(summary);
+                box.setInformativeText(QObject::tr("请选择继续方式："));
+                auto* tetBtn = box.addButton(QObject::tr("改用纯四面体生成（推荐）"), QMessageBox::AcceptRole);
+                auto* pauseBtn = box.addButton(QObject::tr("暂停去手动分块"), QMessageBox::RejectRole);
+                auto* contBtn = box.addButton(QObject::tr("仍然继续混合生成"), QMessageBox::DestructiveRole);
+                box.setDefaultButton(tetBtn);
+                box.exec();
+                if (box.clickedButton() == tetBtn)
+                    decision = SmeshPyramidRiskDecision::FallbackToTet;
+                else if (box.clickedButton() == contBtn)
+                    decision = SmeshPyramidRiskDecision::ProceedHybrid;
+                else
+                    decision = SmeshPyramidRiskDecision::CancelForManualBlock;
+                (void)pauseBtn;
+            }, Qt::BlockingQueuedConnection);
+            return decision;
+        };
+    }
     request.vtkPath = m_tempVtkPath;
     request.nasPath = m_tempNasPath;
     request.dimension = m_p.dimension;
@@ -1515,6 +1557,7 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
         }
     }
     auto* worker = new MeshGlobalWorker(p);
+    worker->hostWidget = this;
     worker->cancelled = cancelled;
     worker->output = output;
     worker->m_tempVtkPath = QDir(output->path()).filePath(QStringLiteral("mesh.vtk"));

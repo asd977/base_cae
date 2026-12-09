@@ -21,6 +21,30 @@ struct SmeshLocalSizeControl
     double targetSize = 0.0;
 };
 
+struct SmeshAutoPlan;
+
+enum class SmeshPyramidRiskLevel
+{
+    None = 0,
+    Warning = 1,
+    High = 2
+};
+
+enum class SmeshPyramidRiskDecision
+{
+    ProceedHybrid = 0,
+    FallbackToTet = 1,
+    CancelForManualBlock = 2
+};
+
+enum class SmeshPyramidRiskPolicy
+{
+    WarnOnly = 0,
+    FallbackToTet = 1,
+    StopForInput = 2,
+    AskUser = 3
+};
+
 struct SmeshMeshingRequest
 {
     QString inputGeometryPath;
@@ -55,6 +79,8 @@ struct SmeshMeshingRequest
     QVector<SmeshEntityReference> autoDecomposeExcluded;
     bool allowTetFallback = false;
     bool previewAutomaticPlan = false;
+    SmeshPyramidRiskPolicy pyramidRiskPolicy = SmeshPyramidRiskPolicy::WarnOnly;
+    std::function<SmeshPyramidRiskDecision(const SmeshAutoPlan&)> confirmPyramidRisk;
     std::function<void(const QString&)> progress;
     std::shared_ptr<std::atomic_bool> cancelled;
     SmeshWorkflowSettings workflow;
@@ -70,6 +96,10 @@ struct SmeshAutoRegion
     bool requiredMethod = false;
     qint64 estimatedCells = 0;
     bool highDensityRisk = false;
+    SmeshPyramidRiskLevel pyramidRisk = SmeshPyramidRiskLevel::None;
+    int sharedQuadFaceCount = 0;
+    double sharedQuadAreaRatio = 0.0;
+    qint64 estimatedPyramidCount = 0;
     QString reason;
 };
 
@@ -80,6 +110,9 @@ struct SmeshAutoPlan
     qint64 elapsedMs = 0;
     qint64 totalEstimatedCells = 0;
     int highDensityRiskCount = 0;
+    int pyramidWarningRiskCount = 0;
+    int pyramidHighRiskCount = 0;
+    QString pyramidRiskSummary;
     bool executable = true;
     bool simplifiedTopologyPreview = false;
     QString retryReason;
@@ -161,5 +194,6 @@ class SmeshMeshGenerator
                              const QSet<int>& excludedSweepSolids = {},
                              QSet<int>* failedSolidsOut = nullptr,
                              bool enableAutoDecompose = true,
-                             const QSet<int>& triangleSweepSolids = {});
+                             const QSet<int>& triangleSweepSolids = {},
+                             bool* directTetFallbackOut = nullptr);
 };

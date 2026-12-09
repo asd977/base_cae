@@ -1,5 +1,6 @@
 #pragma once
 
+#include <geometry_global.h>
 #include <QString>
 #include <QVector>
 
@@ -45,7 +46,7 @@ struct DxfGeometryRecord
     TopoDS_Shape shape;
 };
 
-class ImportGeometryBuilder
+class GEOMETRY_EXPORT ImportGeometryBuilder
 {
 public:
     // 导入页和工程恢复共用的 STEP 选项。选项按导入节点 UUID 缓存，

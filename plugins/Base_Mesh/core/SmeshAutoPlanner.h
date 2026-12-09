@@ -47,6 +47,7 @@ struct Input
     QSet<int> excludedMappedSolids;
     QSet<int> excludedSweepSolids;
     QHash<int, QString> autoDecomposedTags;
+    QHash<int, double> solidSurfaceSizeCap; // solid index -> max interface edge size cap for ultra-complex thin solids
     bool interiorOnlyTet = false;
     const MeshSizeField* sizeField = nullptr;
 };
@@ -657,10 +658,31 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     const double chord = curve.Value(first).Distance(curve.Value(last));
                     const double arcLen = globalEdgeLen[std::size_t(e)];
                     if (chord > 1.0e-9 && arcLen > chord * 1.015)
-                        globalEdgeMinCurvDiv[std::size_t(e)] = std::max(globalEdgeMinCurvDiv[std::size_t(e)], splineMinDiv);
+                globalEdgeMinCurvDiv[std::size_t(e)] = std::max(globalEdgeMinCurvDiv[std::size_t(e)], splineMinDiv);
                 }
             }
         } catch (const Standard_Failure&) {
+        }
+    }
+
+    std::vector<int> globalEdgeMinInterfaceDiv(std::size_t(edges.Extent() + 1), 1);
+    TopTools_IndexedDataMapOfShapeListOfShape edgeSolidOwners;
+    if (!input.solidSurfaceSizeCap.isEmpty()) {
+        TopExp::MapShapesAndAncestors(input.shape, TopAbs_EDGE, TopAbs_SOLID, edgeSolidOwners);
+        for (int e = 1; e <= edges.Extent(); ++e) {
+            const int idx = edgeSolidOwners.FindIndex(edges(e));
+            if (idx <= 0) continue;
+            double capH = 0.0;
+            for (TopTools_ListIteratorOfListOfShape it(edgeSolidOwners.FindFromIndex(idx)); it.More(); it.Next()) {
+                const int oid = solids.FindIndex(it.Value());
+                const double c = input.solidSurfaceSizeCap.value(oid, 0.0);
+                if (c > 0.0)
+                    capH = (capH > 0.0) ? std::min(capH, c) : c;
+            }
+            if (capH > 0.0 && globalEdgeLen[std::size_t(e)] > capH) {
+                globalEdgeMinInterfaceDiv[std::size_t(e)] = std::clamp(
+                    int(std::ceil(globalEdgeLen[std::size_t(e)] / capH - 1.0e-9)), 1, maximumLayers);
+            }
         }
     }
 
@@ -869,7 +891,9 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 usedEdges.insert(ge);
                 const int r = edgeUf.find(ge);
                 rootMaxLen[r] = std::max(rootMaxLen.value(r, 0.0), globalEdgeLen[std::size_t(ge)]);
-                rootMinCurvDiv[r] = std::max(rootMinCurvDiv.value(r, 1), globalEdgeMinCurvDiv[std::size_t(ge)]);
+                rootMinCurvDiv[r] = std::max({rootMinCurvDiv.value(r, 1),
+                                              globalEdgeMinCurvDiv[std::size_t(ge)],
+                                              globalEdgeMinInterfaceDiv[std::size_t(ge)]});
                 rootMinSize[r] = rootMinSize.contains(r)
                     ? std::min(rootMinSize.value(r), desiredSize)
                     : desiredSize;
@@ -1302,8 +1326,24 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     const auto& adj = owners.FindFromKey(faces(cid));
                     for (TopTools_ListIteratorOfListOfShape it(adj); it.More(); it.Next()) {
                         const int oid = solids.FindIndex(it.Value());
-                        if (!manualSweepSolids.contains(oid)) continue;
-                        srcSize = std::min(srcSize, choices.value(oid).sweep.sourceSize);
+                        if (manualSweepSolids.contains(oid))
+                            srcSize = std::min(srcSize, choices.value(oid).sweep.sourceSize);
+                        if (input.solidSurfaceSizeCap.contains(oid))
+                            srcSize = std::min(srcSize, input.solidSurfaceSizeCap.value(oid));
+                    }
+                    if (!input.solidSurfaceSizeCap.isEmpty()) {
+                        TopTools_IndexedMapOfShape capEdges;
+                        TopExp::MapShapes(faces(cid), TopAbs_EDGE, capEdges);
+                        for (int ce = 1; ce <= capEdges.Extent(); ++ce) {
+                            const int eOwnerIdx = edgeSolidOwners.FindIndex(capEdges(ce));
+                            if (eOwnerIdx <= 0) continue;
+                            for (TopTools_ListIteratorOfListOfShape it(edgeSolidOwners.FindFromIndex(eOwnerIdx));
+                                 it.More(); it.Next()) {
+                                const int oid = solids.FindIndex(it.Value());
+                                if (input.solidSurfaceSizeCap.contains(oid))
+                                    srcSize = std::min(srcSize, input.solidSurfaceSizeCap.value(oid));
+                            }
+                        }
                     }
                 }
 
@@ -1413,11 +1453,34 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                         }
                     }
                 }
+                int ifaceMinLayers = 1;
+                if (fixedLayers <= 0 && !input.solidSurfaceSizeCap.isEmpty()) {
+                    if (useSplitChains && chainInfo.clean && !chainInfo.chains.isEmpty()) {
+                        for (const auto& ch : chainInfo.chains) {
+                            int chSum = 0;
+                            for (int e : ch) {
+                                const int hd = hardEdgeDivs.value(e, 0);
+                                chSum += (hd > 0)
+                                    ? hd
+                                    : std::max(1, (e >= 1 && e <= edges.Extent()) ? globalEdgeMinInterfaceDiv[std::size_t(e)] : 1);
+                            }
+                            ifaceMinLayers = std::max(ifaceMinLayers, chSum);
+                        }
+                    } else {
+                        for (int e : vertical) {
+                            if (e >= 1 && e <= edges.Extent())
+                                ifaceMinLayers = std::max(ifaceMinLayers, globalEdgeMinInterfaceDiv[std::size_t(e)]);
+                        }
+                    }
+                    if (fieldTargetLayers > 0)
+                        fieldTargetLayers = std::clamp(std::max(fieldTargetLayers, ifaceMinLayers), minChainLayers, maximumLayers);
+                }
+                const int effMinLayers = std::max(minChainLayers, ifaceMinLayers);
                 const double layers = fixedLayers > 0
                     ? double(fixedLayers)
                     : (fieldTargetLayers > 0
                         ? double(fieldTargetLayers)
-                        : double(std::max(minChainLayers, int(std::ceil(distance / srcSize)))));
+                        : double(std::max(effMinLayers, int(std::ceil(distance / srcSize)))));
                 if (!std::isfinite(layers) || layers < 1.0 || layers > maximumLayers) {
                     lastReason = QStringLiteral("预计扫掠层数超过上限，请调整网格尺寸。");
                     continue;
@@ -1431,10 +1494,14 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                         QVector<double> subWeights = chainInfo.chainLengths[ci];
                         for (int k = 0; k < ch.size(); ++k) {
                             fixedVec[k] = hardEdgeDivs.value(ch[k], 0);
-                            if (fixedVec[k] <= 0 && input.sizeField && input.sizeField->valid() &&
-                                ch[k] >= 1 && ch[k] <= edges.Extent()) {
-                                subWeights[k] = std::max(1.0, double(input.sizeField->edgeTargetDivisions(
-                                    TopoDS::Edge(edges(ch[k])), maximumLayers)));
+                            if (fixedVec[k] <= 0 && ch[k] >= 1 && ch[k] <= edges.Extent()) {
+                                if (input.sizeField && input.sizeField->valid()) {
+                                    subWeights[k] = std::max(1.0, double(input.sizeField->edgeTargetDivisions(
+                                        TopoDS::Edge(edges(ch[k])), maximumLayers)));
+                                }
+                                subWeights[k] = std::max(
+                                    subWeights[k],
+                                    double(globalEdgeMinInterfaceDiv[std::size_t(ch[k])]));
                             }
                         }
                         QVector<int> allocated;
@@ -1685,10 +1752,17 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 rootEdges[bd.vertUf.find(li)].push_back(bd.localToEdge[std::size_t(li)]);
 
             std::map<int, std::vector<int>> edgeTargetLayers;
+            QSet<int> hardSplitPartRoots;
             for (int id : activeIds) {
                 const auto& opt = chosenSweepOpts.value(id);
-                for (int e : opt.verticalEdges)
+                for (int e : opt.verticalEdges) {
                     edgeTargetLayers[e].push_back(opt.verticalEdgeDivs.value(e, opt.plannedLayers));
+                    if (opt.hasSplitVertical && opt.hardFixedLayers > 0) {
+                        const auto eIt = bd.edgeToLocal.find(e);
+                        if (eIt != bd.edgeToLocal.end())
+                            hardSplitPartRoots.insert(bd.vertUf.find(eIt->second));
+                    }
+                }
             }
 
             for (const auto& kv : rootEdges) {
@@ -1697,10 +1771,13 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 var.lowerBound = 1;
                 var.upperBound = maximumLayers;
                 int fixedVal = -1;
+                int ifaceLower = 1;
                 bool conflictFixed = false;
                 double sumTarget = 0.0;
                 int cntTarget = 0;
                 for (int e : kv.second) {
+                    if (e >= 1 && e <= edges.Extent())
+                        ifaceLower = std::max(ifaceLower, globalEdgeMinInterfaceDiv[std::size_t(e)]);
                     bool edgeConflict = false;
                     const int fv = hardPrescribedEdgeDiv(e, edgeConflict);
                     if (edgeConflict)
@@ -1725,7 +1802,10 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                     var.fixed = true;
                     var.target = double(fixedVal);
                 } else {
-                    var.target = (cntTarget > 0) ? (sumTarget / double(cntTarget)) : 1.0;
+                    if (!hardSplitPartRoots.contains(kv.first) && ifaceLower > 1)
+                        var.lowerBound = std::min(maximumLayers, std::max(var.lowerBound, ifaceLower));
+                    const double avgT = (cntTarget > 0) ? (sumTarget / double(cntTarget)) : 1.0;
+                    var.target = std::max(avgT, double(var.lowerBound));
                 }
                 bd.rootToVarId[kv.first] = var.id;
                 bd.ivVars.push_back(var);
@@ -1740,11 +1820,27 @@ inline SmeshAutoPlan plan(const Input& input, const SmeshMeshingRequest& request
                 if (!chainInfo.clean || chainInfo.chains.isEmpty())
                     continue;
                 int maxChainEdges = 1;
-                for (const auto& ch : chainInfo.chains)
+                int chainIfaceMin = 1;
+                for (const auto& ch : chainInfo.chains) {
                     maxChainEdges = std::max(maxChainEdges, int(ch.size()));
+                    if (opt.hardFixedLayers <= 0 && !input.solidSurfaceSizeCap.isEmpty()) {
+                        int chSum = 0;
+                        for (int e : ch) {
+                            const int hd = opt.hardEdgeDivs.value(e, 0);
+                            if (hd > 0) {
+                                chSum += hd;
+                            } else {
+                                chSum += (e >= 1 && e <= edges.Extent())
+                                    ? std::max(1, globalEdgeMinInterfaceDiv[std::size_t(e)])
+                                    : 1;
+                            }
+                        }
+                        chainIfaceMin = std::max(chainIfaceMin, chSum);
+                    }
+                }
                 SmeshIntervalSolver::IntervalVariable totalVar;
                 totalVar.id = int(bd.ivVars.size());
-                totalVar.lowerBound = std::max(opt.minChainLayers, maxChainEdges);
+                totalVar.lowerBound = std::min(maximumLayers, std::max({opt.minChainLayers, maxChainEdges, chainIfaceMin}));
                 totalVar.upperBound = maximumLayers;
                 totalVar.target = double(std::max(totalVar.lowerBound, opt.plannedLayers));
                 if (opt.hardFixedLayers > 0) {

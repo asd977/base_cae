@@ -84,6 +84,7 @@ class MeshGlobalWorker : public QObject
   public:
     QString m_tempVtkPath;
     QString m_tempNasPath;
+    QPointer<QWidget> hostWidget;
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<QTemporaryDir> output;
 

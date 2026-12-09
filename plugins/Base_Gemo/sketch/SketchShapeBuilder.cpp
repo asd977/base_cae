@@ -1,9 +1,12 @@
 #include "SketchShapeBuilder.h"
+#include "../builders/OccPlanarFaceBuilder.h"
 
 #include <BRep_Builder.hxx>
 #include <BRepTools.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <gp_Trsf.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Ax3.hxx>
 #include <sstream>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
@@ -13,7 +16,6 @@
 #include <GeomAPI_Interpolate.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <TColgp_HArray1OfPnt.hxx>
-#include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopAbs_ShapeEnum.hxx>
 #include <gp_Ax2.hxx>
@@ -22,7 +24,6 @@
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Wire.hxx>
 #include <TopoDS_Edge.hxx>
-#include <TopTools_HSequenceOfShape.hxx>
 #include <QStringList>
 #include <algorithm>
 #include <cmath>
@@ -347,41 +348,19 @@ ShapeBuildResult buildConnectedClosedProfile(const std::vector<SketchDocument>& 
     if (sourceEdgeCount < 2)
         return fail(QString());
 
-    Handle(TopTools_HSequenceOfShape) edges = new TopTools_HSequenceOfShape();
-    for (TopExp_Explorer exp(edgeCompound, TopAbs_EDGE); exp.More(); exp.Next())
-        edges->Append(exp.Current());
+    const gp_Pnt origin = toWorldPoint(planeSettings, 0.0, 0.0);
+    const gp_Vec vx(origin, toWorldPoint(planeSettings, 1.0, 0.0));
+    const gp_Vec vy(origin, toWorldPoint(planeSettings, 0.0, 1.0));
+    const gp_Pln plane(gp_Ax3(origin, gp_Dir(vx.Crossed(vy)), gp_Dir(vx)));
 
-    Handle(TopTools_HSequenceOfShape) wires = new TopTools_HSequenceOfShape();
-    ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, tol, Standard_False, wires);
-    if (wires->IsEmpty())
-        return fail(QString());
-
-    TopoDS_Compound closedWires;
-    TopoDS_Compound openWires;
-    ShapeAnalysis_FreeBounds::DispatchWires(wires, closedWires, openWires);
-
-    TopoDS_Wire closedWire;
-    int closedCount = 0;
-    for (TopExp_Explorer exp(closedWires, TopAbs_WIRE); exp.More(); exp.Next())
-    {
-        closedWire = TopoDS::Wire(exp.Current());
-        ++closedCount;
-    }
-    int openCount = 0;
-    for (TopExp_Explorer exp(openWires, TopAbs_WIRE); exp.More(); exp.Next())
-        ++openCount;
-
-    if (closedCount != 1 || openCount != 0 || closedWire.IsNull())
-        return fail(QString());
-
-    BRepBuilderAPI_MakeFace faceMaker(closedWire, Standard_True);
-    faceMaker.Build();
-    if (!faceMaker.IsDone() || faceMaker.Shape().IsNull())
+    const OccPlanarFaceBuilder::Result built =
+        OccPlanarFaceBuilder::build(edgeCompound, plane, tol);
+    if (!built.error.isEmpty() || built.faces.size() != 1 || built.danglingEdges != 0)
         return fail(QString());
 
     ShapeBuildResult result;
     result.ok = true;
-    result.shape = faceMaker.Shape();
+    result.shape = built.faces.front();
     result.message = QStringLiteral("已将多个开放草图对象按真实曲线组合为闭合草图面。");
     return result;
 }

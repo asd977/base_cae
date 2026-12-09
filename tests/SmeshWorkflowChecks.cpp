@@ -4427,6 +4427,345 @@ static void checkAagFeatureClassification()
               << ", perfHoles=" << ppStats.holeCylCount << ")\n";
 }
 
+static void checkStructuredRecoveryAndLedger(const QTemporaryDir& work)
+{
+    // R.1: Aggressive minSize (18.0) on a 2-solid conformal assembly where Solid 2 has a narrow
+    // 1.0 mm stepped slot + 0.8 mm hole -> must auto-recover in BOTH Pure-Tet and Hybrid Auto-Hex.
+    {
+        TopoDS_Shape boxA = BRepPrimAPI_MakeBox(gp_Pnt(-60.0, 0.0, 0.0), 60.0, 60.0, 60.0).Shape();
+        TopoDS_Shape boxB = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 60.0, 60.0, 60.0).Shape();
+        boxB = BRepAlgoAPI_Cut(
+            boxB,
+            BRepPrimAPI_MakeBox(gp_Pnt(12.0, 29.5, 42.0), 36.0, 1.0, 20.0).Shape()).Shape();
+        boxB = BRepAlgoAPI_Cut(
+            boxB,
+            BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(30.0, 12.0, 30.0), gp_Dir(0, 0, 1)), 0.8, 32.0).Shape()).Shape();
+
+        TopoDS_Compound compound;
+        BRep_Builder builder;
+        builder.MakeCompound(compound);
+        builder.Add(compound, boxA);
+        builder.Add(compound, boxB);
+
+        const QString path = work.filePath(QStringLiteral("recovery_r1.brep"));
+        check(BRepTools::Write(compound, QFile::encodeName(path).constData()), "Write R.1 brep");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = path;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.allowTetFallback = true;
+        req.lenMax = 35.0;
+        req.lenMin = 18.0;
+        req.fineness = 0.0;
+        req.nativeFineness = 0;
+        req.optimize = true;
+        req.surfaceCurvature = true;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("r1-root");
+
+        SmeshSubmeshSettings subB;
+        subB.uuid = QStringLiteral("r1-sub-b");
+        subB.parentUuid = req.workflow.meshUuid;
+        subB.name = QStringLiteral("slotted-b");
+        subB.dimension = 3;
+        subB.entityIds = {2};
+        subB.entities = {{3, 2, 0}};
+        subB.maxSize = 35.0;
+        subB.minSize = 18.0;
+        subB.surfaceSizing = true;
+        subB.fineness = 0;
+        subB.surfaceCurvature = 1;
+        subB.optimize = 1;
+        req.workflow.submeshes.push_back(subB);
+
+        req.automaticSweep = false;
+        const auto tetRes = generate(req);
+        check(tetRes.regionCount == 2 && tetRes.volumeElementCount > 0,
+              "R.1 Pure-Tet must auto-recover despite aggressive minSize on small slot/hole");
+        sharedNodes(tetRes.grid);
+
+        req.automaticSweep = true;
+        const auto hybRes = generate(req);
+        check(hybRes.regionCount == 2 && hybRes.volumeElementCount > 0 && hybRes.hexahedra > 0,
+              "R.1 Hybrid must preserve Solid 1 hexes while recovering Solid 2");
+        sharedNodes(hybRes.grid);
+        std::cout << "PASS: R.1 aggressive minSize recovery (tet=" << tetRes.volumeElementCount
+                  << ", hybHex=" << hybRes.hexahedra << ", hybTet=" << hybRes.tetrahedra << ")\n";
+    }
+
+    // R.2: Stacked sweep pair sharing a perforated cap + adjacent MappedHex solid under coarse sizing.
+    // Exercises SweepHypothesisLedger ref-counted hypothesis cleanup when shared-cap sweeps downgrade.
+    {
+        auto makeHoledLayer = [](double z0) {
+            TopoDS_Shape s = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, z0), 40.0, 40.0, 15.0).Shape();
+            s = BRepAlgoAPI_Cut(
+                s,
+                BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(20.0, 20.0, z0 - 1.0), gp_Dir(0, 0, 1)), 0.75, 17.0).Shape()).Shape();
+            return s;
+        };
+        TopoDS_Shape s1 = makeHoledLayer(0.0);
+        TopoDS_Shape s2 = makeHoledLayer(15.0);
+        TopoDS_Shape s3 = BRepPrimAPI_MakeBox(gp_Pnt(-30.0, 0.0, 0.0), 30.0, 40.0, 30.0).Shape();
+
+        TopoDS_Compound compound;
+        BRep_Builder builder;
+        builder.MakeCompound(compound);
+        builder.Add(compound, s1);
+        builder.Add(compound, s2);
+        builder.Add(compound, s3);
+
+        const QString path = work.filePath(QStringLiteral("recovery_r2.brep"));
+        check(BRepTools::Write(compound, QFile::encodeName(path).constData()), "Write R.2 brep");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = path;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 30.0;
+        req.lenMin = 15.0;
+        req.fineness = 0.0;
+        req.nativeFineness = 0;
+        req.optimize = true;
+        req.surfaceCurvature = true;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("r2-root");
+
+        const auto res = generate(req);
+        check(res.regionCount == 3 && res.volumeElementCount > 0,
+              "R.2 shared-cap sweep assembly must succeed cleanly");
+        check(res.hexahedra > 0, "R.2 healthy MappedHex Solid 3 must keep hexahedra");
+        sharedNodes(res.grid);
+        std::cout << "PASS: R.2 shared-cap sweep ledger recovery (hex=" << res.hexahedra
+                  << ", prism=" << res.prisms << ", tet=" << res.tetrahedra << ")\n";
+    }
+
+    // R.3: Close-proximity sweep-vs-curved Tet interface (0.3 mm shell clearance next to tall box)
+    // under VeryCoarse sizing where coarse chord sagitta can overlap adjacent sweep side face.
+    {
+        TopoDS_Shape sweepWall = BRepPrimAPI_MakeBox(gp_Pnt(-10.0, -25.0, 0.0), 10.0, 50.0, 120.0).Shape();
+        TopoDS_Shape curvedSolid = BRepPrimAPI_MakeBox(gp_Pnt(0.0, -25.0, 0.0), 30.0, 50.0, 120.0).Shape();
+        curvedSolid = BRepAlgoAPI_Cut(
+            curvedSolid,
+            BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(10.35, 0.0, 60.0), gp_Dir(0, 1, 0)), 10.0, 60.0).Shape()).Shape();
+
+        TopoDS_Compound compound;
+        BRep_Builder builder;
+        builder.MakeCompound(compound);
+        builder.Add(compound, sweepWall);
+        builder.Add(compound, curvedSolid);
+
+        const QString path = work.filePath(QStringLiteral("recovery_r3.brep"));
+        check(BRepTools::Write(compound, QFile::encodeName(path).constData()), "Write R.3 brep");
+
+        SmeshMeshingRequest req;
+        req.inputGeometryPath = path;
+        req.dimension = 3;
+        req.elemType = 3;
+        req.elementOrder = 1;
+        req.conformalizeRegions = true;
+        req.automaticSweep = true;
+        req.allowTetFallback = true;
+        req.lenMax = 80.0;
+        req.lenMin = 8.0;
+        req.fineness = 0.0;
+        req.nativeFineness = 0;
+        req.optimize = true;
+        req.surfaceCurvature = true;
+        req.exportVtk = false;
+        req.exportNas = false;
+        req.workflow.meshUuid = QStringLiteral("r3-root");
+
+        const auto res = generate(req);
+        check(res.regionCount == 2 && res.volumeElementCount > 0 && res.minScaledJacobian > 0.0,
+              "R.3 close-proximity curved-vs-sweep assembly must recover cleanly");
+        sharedNodes(res.grid);
+        std::cout << "PASS: R.3 close-proximity curved-vs-sweep recovery (cells=" << res.volumeElementCount
+                  << ", hex=" << res.hexahedra << ", tet=" << res.tetrahedra
+                  << ", Jmin=" << res.minScaledJacobian << ")\n";
+    }
+
+    // R.4: Solid-surface-size-cap propagation from an ultra-complex thin-walled Tet solid
+    // onto shared vertical edges of an adjacent MappedHex / Sweep solid, while still
+    // respecting explicit hard user edgeSegments.
+    {
+        const TopoDS_Shape box1 = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), 10.0, 10.0, 400.0).Shape();
+        const TopoDS_Shape box2 = BRepPrimAPI_MakeBox(gp_Pnt(10.0, 0.0, 0.0), 10.0, 10.0, 400.0).Shape();
+        BOPAlgo_Builder fuse;
+        TopTools_ListOfShape args;
+        args.Append(box1);
+        args.Append(box2);
+        fuse.SetArguments(args);
+        fuse.SetNonDestructive(Standard_True);
+        fuse.Perform();
+        check(!fuse.HasErrors(), "Fuse R.4 conformal assembly");
+        const TopoDS_Shape assembly = fuse.Shape();
+
+        TopTools_IndexedMapOfShape r4Solids;
+        TopExp::MapShapes(assembly, TopAbs_SOLID, r4Solids);
+        check(r4Solids.Extent() == 2, "R.4 expected 2 solids");
+        const int sharedVertEdge = edgeAt(assembly, 10.0, 0.0, 200.0);
+        check(sharedVertEdge > 0, "R.4 shared vertical edge lookup failed");
+
+        auto runR4Plan = [&](bool excludeMapped, int hardEdgeSegs,
+                             SmeshAutoPlan& outPlan, std::vector<CaeSMESHSweepRequest>& outSweeps,
+                             QMap<int, QPair<int, double>>& outEdgeSegs) {
+            SmeshMeshingRequest planReq;
+            planReq.lenMin = 2.0;
+            planReq.lenMax = 450.0;
+            planReq.automaticSweep = true;
+            planReq.allowTetFallback = true;
+
+            SmeshAutoPlanner::Input pInput;
+            pInput.shape = assembly;
+            pInput.manualVolumes.insert(2);
+            pInput.solidSurfaceSizeCap.insert(2, 60.0);
+            if (excludeMapped)
+                pInput.excludedMappedSolids.insert(1);
+            if (hardEdgeSegs > 0)
+                pInput.edgeSegments.insert(sharedVertEdge, {hardEdgeSegs, 1.0});
+
+            outSweeps.clear();
+            outEdgeSegs.clear();
+            outPlan = SmeshAutoPlanner::plan(pInput, planReq, outSweeps, &outEdgeSegs);
+        };
+
+        auto plannedMethodR4 = [](const SmeshAutoPlan& plan, int solidId) {
+            for (const auto& r : plan.regions)
+                if (r.solidIndex == solidId) return r.method;
+            return SmeshAutoMethod::NeedsInput;
+        };
+
+        // 1) MappedHex path with surface cap -> 400 / 60 => >= 7 segments
+        SmeshAutoPlan planMapped;
+        std::vector<CaeSMESHSweepRequest> sweepsMapped;
+        QMap<int, QPair<int, double>> edgesMapped;
+        runR4Plan(false, 0, planMapped, sweepsMapped, edgesMapped);
+        check(planMapped.executable &&
+              (plannedMethodR4(planMapped, 1) == SmeshAutoMethod::MappedHex ||
+               plannedMethodR4(planMapped, 1) == SmeshAutoMethod::Sweep),
+              "R.4 MappedHex/Sweep must keep Solid 1 structured");
+        check(edgesMapped.value(sharedVertEdge).first >= 7,
+              "R.4 solidSurfaceSizeCap must subdivide 400 mm shared MappedHex vertical edge to >= 7 segments");
+
+        // 2) Sweep (Prism_3D) path with surface cap -> >= 7 layers
+        SmeshAutoPlan planSweep;
+        std::vector<CaeSMESHSweepRequest> sweepsOnly;
+        QMap<int, QPair<int, double>> edgesSweep;
+        runR4Plan(true, 0, planSweep, sweepsOnly, edgesSweep);
+        check(planSweep.executable &&
+              plannedMethodR4(planSweep, 1) == SmeshAutoMethod::Sweep &&
+              sweepsOnly.size() == 1 && sweepsOnly[0].layers >= 7,
+              "R.4 solidSurfaceSizeCap must enforce >= 7 axial layers on Sweep sharing 400 mm vertical edge");
+
+        // 3) Hard user edgeSegments must still win cleanly without failing or overriding
+        SmeshAutoPlan planHard;
+        std::vector<CaeSMESHSweepRequest> sweepsHard;
+        QMap<int, QPair<int, double>> edgesHard;
+        runR4Plan(true, 2, planHard, sweepsHard, edgesHard);
+        check(planHard.executable &&
+              plannedMethodR4(planHard, 1) == SmeshAutoMethod::Sweep &&
+              sweepsHard.size() == 1 && sweepsHard[0].layers == 2,
+              "R.4 hard user edgeSegments must still be honored over solidSurfaceSizeCap");
+
+        std::cout << "PASS: R.4 solidSurfaceSizeCap interface edge subdivision (mapped="
+                  << edgesMapped.value(sharedVertEdge).first << ", sweep=" << sweepsOnly[0].layers
+                  << ", hardOverride=" << sweepsHard[0].layers << ")\n";
+    }
+
+    // R.5: Sweep-Tet shared quad-face pyramid transition risk detection and policies
+    {
+        const gp_Ax2 zAxis(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0));
+        const gp_Ax2 zAxisCut(gp_Pnt(0.0, 0.0, -5.0), gp_Dir(0.0, 0.0, 1.0));
+        TopoDS_Shape core = BRepPrimAPI_MakeCylinder(zAxis, 60.0, 120.0).Shape();
+        TopoDS_Shape shell = BRepAlgoAPI_Cut(
+            BRepPrimAPI_MakeCylinder(zAxis, 65.0, 120.0).Shape(),
+            BRepPrimAPI_MakeCylinder(zAxisCut, 60.0, 130.0).Shape()).Shape();
+        // Small spherical dimple on top rim (away from theta=0 seam and strictly inside R in (60,65))
+        // forces shell to remain non-sweepable Tetrahedron while keeping both curved walls intact.
+        shell = BRepAlgoAPI_Cut(
+            shell, BRepPrimAPI_MakeSphere(gp_Pnt(0.0, 62.5, 120.0), 2.0).Shape()).Shape();
+        TopoDS_Shape outer = BRepAlgoAPI_Cut(
+            BRepPrimAPI_MakeCylinder(zAxis, 78.0, 120.0).Shape(),
+            BRepPrimAPI_MakeCylinder(zAxisCut, 65.0, 130.0).Shape()).Shape();
+
+        BOPAlgo_Builder bop;
+        bop.AddArgument(core);
+        bop.AddArgument(shell);
+        bop.AddArgument(outer);
+        bop.Perform();
+        check(!bop.HasErrors(), "R.5 BOPAlgo_Builder concentric thin shell");
+
+        const QString r5Path = work.filePath("r5_pyramid_risk.brep");
+        check(BRepTools::Write(bop.Shape(), QFile::encodeName(r5Path).constData()), "Write R.5 brep");
+
+        SmeshMeshingRequest prevReq;
+        prevReq.inputGeometryPath = r5Path;
+        prevReq.dimension = 3;
+        prevReq.elemType = 3;
+        prevReq.lenMin = 2.0;
+        prevReq.lenMax = 20.0;
+        prevReq.conformalizeRegions = false;
+        prevReq.automaticSweep = true;
+        prevReq.allowTetFallback = true;
+        prevReq.exportVtk = false;
+        prevReq.exportNas = false;
+        prevReq.previewAutomaticPlan = true;
+
+        SmeshMeshingResult prevRes;
+        QString err;
+        check(SmeshMeshGenerator::generate(prevReq, &prevRes, &err), "R.5 preview must succeed");
+        check(prevRes.automaticPlan.pyramidHighRiskCount >= 1 &&
+              !prevRes.automaticPlan.pyramidRiskSummary.isEmpty(),
+              "R.5 preview must detect High pyramid transition risk on thin perforated plate");
+
+        // StopForInput policy must halt cleanly before heavy 3D meshing
+        SmeshMeshingRequest stopReq = prevReq;
+        stopReq.previewAutomaticPlan = false;
+        stopReq.pyramidRiskPolicy = SmeshPyramidRiskPolicy::StopForInput;
+        SmeshMeshingResult stopRes;
+        QString stopErr;
+        check(!SmeshMeshGenerator::generate(stopReq, &stopRes, &stopErr) &&
+              stopErr.contains(QStringLiteral("共面")),
+              "R.5 StopForInput must stop cleanly with shared-face risk message");
+
+        // AskUser -> CancelForManualBlock must pause cleanly
+        SmeshMeshingRequest askReq = stopReq;
+        askReq.pyramidRiskPolicy = SmeshPyramidRiskPolicy::AskUser;
+        bool callbackCalled = false;
+        askReq.confirmPyramidRisk = [&](const SmeshAutoPlan& plan) {
+            callbackCalled = true;
+            check(plan.pyramidHighRiskCount >= 1, "R.5 AskUser callback expected High risk plan");
+            return SmeshPyramidRiskDecision::CancelForManualBlock;
+        };
+        SmeshMeshingResult askRes;
+        QString askErr;
+        check(!SmeshMeshGenerator::generate(askReq, &askRes, &askErr) && callbackCalled,
+              "R.5 AskUser CancelForManualBlock must invoke callback and pause cleanly");
+
+        // FallbackToTet policy must route cleanly to pure Tet with 0 hexes and 0 pyramids
+        SmeshMeshingRequest tetReq = stopReq;
+        tetReq.pyramidRiskPolicy = SmeshPyramidRiskPolicy::FallbackToTet;
+        SmeshMeshingResult tetRes;
+        QString tetErr;
+        check(SmeshMeshGenerator::generate(tetReq, &tetRes, &tetErr) &&
+              tetRes.volumeElementCount > 0 && tetRes.hexahedra == 0 && tetRes.pyramids == 0,
+              "R.5 FallbackToTet must route to pure Tet without pyramids");
+
+        std::cout << "PASS: R.5 Sweep-Tet pyramid risk detection & policies (high="
+                  << prevRes.automaticPlan.pyramidHighRiskCount
+                  << ", tetCells=" << tetRes.volumeElementCount << ")\n";
+    }
+}
+
 int main(int argc,char** argv)
 {
     QCoreApplication app(argc,argv);
@@ -4555,6 +4894,7 @@ int main(int argc,char** argv)
         checkPhase1And2Upgrades(work);
         checkHighsCoordinationEdgeCases(work);
         checkAagFeatureClassification();
+        checkStructuredRecoveryAndLedger(work);
         checkImmediateNativeCancellation(work);
         return 0;
     }catch(const std::exception& ex){std::cerr<<"FAIL: "<<ex.what()<<std::endl;return 1;}
