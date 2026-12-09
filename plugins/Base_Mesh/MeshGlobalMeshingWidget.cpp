@@ -2,6 +2,7 @@
 #include "core/MeshDomainClassifier.h"
 #include "core/MeshFaceSizePolicy.h"
 #include "core/MeshSmeshWorkflowState.h"
+#include "core/SmeshFailureExplanation.h"
 #include "MeshGlobalMeshingWidget.h"
 #include "MeshAutomaticPlanWidget.h"
 #include <MeshWorkingPaths.h>
@@ -10,6 +11,7 @@
 #include "MeshExporter.h"
 #include "MeshGridIO.h"
 #include "MeshModuleController.h"
+#include "MeshSmeshSubmeshWidget.h"
 #include "ui_MeshGlobalMeshingWidget.h"
 
 #include <ProjectNode.h>
@@ -277,6 +279,8 @@ void MeshGlobalWorker::run()
                      .arg(m_p.lenMin, 0, 'g', 8));
     }
 
+    QElapsedTimer runTimer;
+    runTimer.start();
     if (!m_p.previewAutomaticPlan)
         emit log(QStringLiteral("开始生成网格…"));
 
@@ -306,14 +310,16 @@ void MeshGlobalWorker::run()
         return;
     }
 
+    const QString elapsedSec = QString::number(runTimer.elapsed() / 1000.0, 'f', 2);
     if (m_p.elemType == kElemTypeHex8FromTet)
     {
         emit log(QStringLiteral(
-                     "网格生成完成：共 %1 个区域，%2 个节点，%3 个六面体单元，最小质量 %4。")
+                     "网格生成完成：共 %1 个区域，%2 个节点，%3 个六面体单元，最小质量 %4，耗时 %5 秒。")
                      .arg(result.regionCount)
                      .arg(result.pointCount)
                      .arg(result.volumeElementCount)
-                     .arg(result.minScaledJacobian, 0, 'g', 6));
+                     .arg(result.minScaledJacobian, 0, 'g', 6)
+                     .arg(elapsedSec));
     }
     else
     {
@@ -323,11 +329,12 @@ void MeshGlobalWorker::run()
         if (result.prisms > 0) parts << QStringLiteral("棱柱 %1").arg(result.prisms);
         if (result.pyramids > 0) parts << QStringLiteral("金字塔 %1").arg(result.pyramids);
         const QString detail = parts.isEmpty() ? QString() : QStringLiteral("（%1）").arg(parts.join(QStringLiteral("，")));
-        emit log(QStringLiteral("网格生成完成：共 %1 个区域，%2 个节点，%3 个体单元%4。")
+        emit log(QStringLiteral("网格生成完成：共 %1 个区域，%2 个节点，%3 个体单元%4，耗时 %5 秒。")
                      .arg(result.regionCount)
                      .arg(result.pointCount)
                      .arg(result.volumeElementCount)
-                     .arg(detail));
+                     .arg(detail)
+                     .arg(elapsedSec));
     }
     emit finishedOK(m_tempVtkPath, m_tempNasPath, std::move(result.grid));
 }
@@ -401,10 +408,10 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     m_createSchemeButton = new QPushButton(tr("生成方案"), quickGroup);
     m_createSchemeButton->setObjectName(QStringLiteral("createAutoMeshScheme"));
     m_createSchemeButton->setMinimumHeight(30);
-    m_createSchemeButton->setToolTip(tr("按当前粗细与几何特征创建「辅助分块」与分域节点，不立即划分网格；可在左侧树中调整或删除。"));
+    m_createSchemeButton->setToolTip(tr("按当前整体粗细与几何特征分析并生成「辅助分块」与分域节点（仅生成方案，不划分网格）；生成后各节点独立生效，可在左侧树自由修改或删除。"));
     ui->generateButton->setText(tr("生成网格"));
     ui->generateButton->setMinimumHeight(30);
-    ui->generateButton->setToolTip(tr("若尚未创建方案则自动生成并执行划分；若已调整或删除节点则按当前树配置划分。"));
+    ui->generateButton->setToolTip(tr("严格按当前整体设置与左侧树已有节点执行网格划分，不会自动重新分析或修改树节点。"));
     m_cancelButton = new QPushButton(tr("取消"), quickGroup);
     m_cancelButton->setObjectName(QStringLiteral("cancelMeshGeneration"));
     m_cancelButton->setMinimumHeight(30);
@@ -427,6 +434,14 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     m_taskStatusLabel->setTextFormat(Qt::PlainText);
     m_taskStatusLabel->hide();
     quickLayout->addWidget(m_taskStatusLabel);
+
+    m_schemeHintLabel = new QLabel(quickGroup);
+    m_schemeHintLabel->setObjectName(QStringLiteral("meshSchemeHintLabel"));
+    m_schemeHintLabel->setWordWrap(true);
+    m_schemeHintLabel->setTextFormat(Qt::PlainText);
+    m_schemeHintLabel->setStyleSheet(QStringLiteral("color: #475467; font-size: 12px;"));
+    m_schemeHintLabel->hide();
+    quickLayout->addWidget(m_schemeHintLabel);
 
     ui->contentLayout->insertWidget(insertIdx++, quickGroup);
 
@@ -551,8 +566,73 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
             setGlobalTaskStatus(tr("当前没有可用的三维几何实体。"), false, true);
             return;
         }
+        bool hasAnySchemeNode = false;
+        bool hasManualEdits = false;
+        if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>()) {
+            if (auto* selfNode = pm->findNodeByUuid(getUuid())) {
+                for (auto* ch : selfNode->getChildren()) {
+                    if (!ch) continue;
+                    const QString k = ch->data(0, ProjectNode::RoleKind).toString();
+                    if (k == QStringLiteral("SmeshSweep") || k == QStringLiteral("SmeshTet")) {
+                        hasAnySchemeNode = true;
+                        hasManualEdits = true;
+                    } else if (k == QStringLiteral("SmeshVolumeSubmesh")) {
+                        hasAnySchemeNode = true;
+                        if (auto* subPage = dynamic_cast<MeshSmeshSubmeshWidget*>(ch->getPage())) {
+                            if (!subPage->isAutoGenerated())
+                                hasManualEdits = true;
+                        } else {
+                            hasManualEdits = true;
+                        }
+                    } else if (k == QStringLiteral("SmeshPartition")) {
+                        hasAnySchemeNode = true;
+                        const auto cfg = MeshSmeshWorkflowState::autoDecomposeConfigForPlan(getUuid());
+                        if (!MeshSmeshWorkflowState::partitionRulesForPlan(getUuid()).isEmpty() ||
+                            cfg.strategies != SmeshMeshOptions::All ||
+                            !cfg.excludedVolumeUiIds.isEmpty()) {
+                            hasManualEdits = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        auto* controller = dynamic_cast<MeshModuleController*>(
+            ServiceRegistry::instance().getService<MeshModuleControllerService>());
+        if (!hasAnySchemeNode) {
+            syncAutoDomainNodes(true, true);
+            updateSchemeActionUi();
+            setGlobalTaskStatus(tr("已生成方案，请在左侧树中调整或删除节点，确认后点击「生成网格」。"));
+            return;
+        }
+
+        if (hasManualEdits) {
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Question);
+            box.setWindowTitle(tr("重新生成方案"));
+            box.setText(tr("左侧树中已有手动修改或新建的网格节点，请选择重新生成方式："));
+            auto* keepManualBtn = box.addButton(tr("仅更新未修改的自动节点"), QMessageBox::AcceptRole);
+            auto* resetAllBtn = box.addButton(tr("清空并全部重新生成"), QMessageBox::DestructiveRole);
+            box.addButton(tr("取消"), QMessageBox::RejectRole);
+            box.setDefaultButton(keepManualBtn);
+            box.exec();
+            if (box.clickedButton() == keepManualBtn) {
+                syncAutoDomainNodes(true, true);
+                updateSchemeActionUi();
+                setGlobalTaskStatus(tr("已保留手动修改节点，并更新其余自动方案节点。"));
+            } else if (box.clickedButton() == resetAllBtn) {
+                if (controller)
+                    controller->clearMeshSchemeNodes(getUuid());
+                syncAutoDomainNodes(true, true);
+                updateSchemeActionUi();
+                setGlobalTaskStatus(tr("已清空旧节点并按当前设置重新生成方案。"));
+            }
+            return;
+        }
+
         syncAutoDomainNodes(true, true);
-        setGlobalTaskStatus(QString());
+        updateSchemeActionUi();
+        setGlobalTaskStatus(tr("已按当前整体设置重新生成方案，可在左侧树修改后点击「生成网格」。"));
     });
 
     connect(m_cancelButton, &QPushButton::clicked, this, [this] {
@@ -579,7 +659,6 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
             }
             updateSizeModeIndicators();
         }
-        syncAutoDomainNodes(true);
     });
     connect(ui->dsMin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double val) {
         if (m_updatingSizes) return;
@@ -590,13 +669,11 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
                 ui->dsMin->setValue(ui->dsMax->value());
             updateSizeModeIndicators();
         }
-        syncAutoDomainNodes(true);
     });
     connect(m_resetAutoSize, &QPushButton::clicked, this, [this] {
         if (m_automaticMax) m_automaticMax->setChecked(true);
         if (m_automaticMin) m_automaticMin->setChecked(true);
         updateAutomaticSize();
-        syncAutoDomainNodes(true);
     });
 
     for (auto* field : {m_growthRate, m_segmentsPerEdge, m_segmentsPerRadius})
@@ -808,12 +885,11 @@ void MeshGlobalMeshingWidget::updateGeometryScope()
             strategyForm->setRowVisible(m_geometryStatus, showStatus);
     }
     m_geometryStatus->setVisible(showStatus);
-    ui->generateButton->setToolTip(error);
+    ui->generateButton->setToolTip(error.isEmpty()
+        ? tr("严格按当前整体设置与左侧树已有节点执行网格划分，不会自动重新分析或修改树节点。")
+        : error);
     ui->generateButton->setEnabled((!m_thread || m_threadIsPreview) && error.isEmpty());
-    if (m_createSchemeButton) {
-        m_createSchemeButton->setEnabled(
-            !m_thread && meshingDimension() == 3 && !m_availableGeometryIds.isEmpty() && error.isEmpty());
-    }
+    updateSchemeActionUi();
     QList<int> ids = all ? m_availableGeometryIds.values() : m_geometryIds[meshingDimension()];
     ids.removeIf([this](int id) { return !m_availableGeometryIds.contains(id); });
     std::sort(ids.begin(), ids.end());
@@ -1010,8 +1086,45 @@ void MeshGlobalMeshingWidget::updateFinenessControls()
     if (isCustom && m_advancedToggle && !m_advancedToggle->isChecked())
         m_advancedToggle->setChecked(true);
     updateAutomaticSize();
-    if (!m_loadingJson && !m_updatingSizes)
-        syncAutoDomainNodes(true);
+}
+
+void MeshGlobalMeshingWidget::updateSchemeActionUi()
+{
+    bool hasScheme = false;
+    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>()) {
+        if (auto* selfNode = pm->findNodeByUuid(getUuid())) {
+            for (auto* ch : selfNode->getChildren()) {
+                if (!ch) continue;
+                const QString k = ch->data(0, ProjectNode::RoleKind).toString();
+                if (k == QStringLiteral("SmeshPartition") ||
+                    k == QStringLiteral("SmeshVolumeSubmesh") ||
+                    k == QStringLiteral("SmeshSweep") ||
+                    k == QStringLiteral("SmeshTet")) {
+                    hasScheme = true;
+                    break;
+                }
+            }
+        }
+    }
+    const bool dim3 = (meshingDimension() == 3);
+    const QString error = geometryScopeError();
+    if (m_createSchemeButton) {
+        m_createSchemeButton->setVisible(dim3);
+        m_createSchemeButton->setText(hasScheme ? tr("重新生成方案") : tr("生成方案"));
+        m_createSchemeButton->setEnabled(!m_thread && dim3 && !m_availableGeometryIds.isEmpty() && error.isEmpty());
+    }
+    if (m_schemeHintLabel) {
+        const bool showHint = dim3 && m_availableGeometryIds.size() >= 2 && !hasScheme && error.isEmpty();
+        if (showHint) {
+            m_schemeHintLabel->setText(
+                tr("提示：当前包含 %1 个几何体，如需按特征自动分域或调整局部尺寸，请先点击「生成方案」，修改后再点击「生成网格」。")
+                    .arg(m_availableGeometryIds.size()));
+            m_schemeHintLabel->show();
+        } else {
+            m_schemeHintLabel->clear();
+            m_schemeHintLabel->hide();
+        }
+    }
 }
 
 double MeshGlobalMeshingWidget::currentGlobalSizeScale() const
@@ -1037,7 +1150,8 @@ double MeshGlobalMeshingWidget::currentGlobalSizeScale() const
     return std::clamp(ui->dsMax->value() / autoMax, 0.05, 20.0);
 }
 
-void MeshGlobalMeshingWidget::syncAutoDomainNodes(bool refreshUntouched, bool createNodes)
+void MeshGlobalMeshingWidget::syncAutoDomainNodes(bool refreshUntouched, bool createNodes,
+                                                  const QString& onlyNodeUuid)
 {
     if (m_loadingJson || meshingDimension() != 3 || !m_fineness)
         return;
@@ -1050,7 +1164,7 @@ void MeshGlobalMeshingWidget::syncAutoDomainNodes(bool refreshUntouched, bool cr
     const double totalScale = std::clamp(
         MeshAutoSizingFormula::tierScaleRelativeToNative(tier) * currentGlobalSizeScale(), 0.05, 20.0);
     const double manualMin = (m_automaticMin && !m_automaticMin->isChecked()) ? ui->dsMin->value() : 0.0;
-    controller->ensureAutoMeshNodes(nativeLevel, refreshUntouched, totalScale, manualMin, createNodes);
+    controller->ensureAutoMeshNodes(nativeLevel, refreshUntouched, totalScale, manualMin, createNodes, onlyNodeUuid);
 }
 
 void MeshGlobalMeshingWidget::updateSizeModeIndicators()
@@ -1339,22 +1453,6 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
     QString incrementalDomainName;
     if(auto* controller=dynamic_cast<MeshModuleController*>(ServiceRegistry::instance().getService<MeshModuleControllerService>())) {
         if (!preview && p.dimension == 3 && targetIncrementalUuid.isEmpty()) {
-            bool hasSchemeChild = false;
-            if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>()) {
-                if (auto* selfNode = pm->findNodeByUuid(getUuid())) {
-                    for (auto* ch : selfNode->getChildren()) {
-                        const QString k = ch ? ch->data(0, ProjectNode::RoleKind).toString() : QString();
-                        if (k == QStringLiteral("SmeshPartition") ||
-                            k == QStringLiteral("SmeshVolumeSubmesh") ||
-                            k == QStringLiteral("SmeshSweep") ||
-                            k == QStringLiteral("SmeshTet")) {
-                            hasSchemeChild = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            syncAutoDomainNodes(true, !hasSchemeChild);
             const auto freshCfg = MeshSmeshWorkflowState::autoDecomposeConfigForPlan(getUuid());
             p.autoDecomposeStrategies = freshCfg.strategies;
             p.autoDecomposeExcluded.clear();
@@ -1407,7 +1505,7 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
                 // are retained without destructive VTK replacement.
                 for (int sid : targetSub.entityIds)
                     incrementalSolidIds.insert(sid);
-                appendLog(tr("开始原生共形增量更新：「%1」（%2 个几何体，复用持久化父网格并保持共享界面共节点）…")
+                appendLog(tr("开始增量更新域「%1」（%2 个几何体）…")
                               .arg(incrementalDomainName).arg(targetSub.entityIds.size()));
             } else {
                 incrementalMerge = true;
@@ -1667,8 +1765,6 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
                     {
                         m_completedOutput = output;
                         emit meshGenerated(vtk, nas);
-                        appendLog(tr("网格已就绪，总耗时 %1 秒。")
-                                      .arg(totalTimer->elapsed() / 1000.0, 0, 'f', 2));
                         const QString doneMsg = (incrementalMerge || conformalIncremental)
                             ? tr("域「%1」已增量更新到当前网格").arg(incrementalDomainName)
                             : tr("网格生成完成");
@@ -1687,12 +1783,10 @@ void MeshGlobalMeshingWidget::runMeshing(QWidget* previewOrigin, MeshControlSele
             {
                 if (cancelled->load() || (preview && (!m_previewOrigin || !m_previewOrigin->isVisible())))
                     return;
-                QString message = err;
-                message.replace(QStringLiteral("SMESH NETGEN"), QStringLiteral("网格计算"), Qt::CaseInsensitive);
-                message.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
+                QString message = SmeshFailureExplanation::summarizeForUser(err);
                 const QString title = preview ? tr("自动网格规划失败") : tr("网格生成失败");
-                if (message.startsWith(QStringLiteral("网格划分失败：")) ||
-                    message.startsWith(QStringLiteral("网格生成失败：")))
+                if (message.startsWith(QStringLiteral("网格划分失败")) ||
+                    message.startsWith(QStringLiteral("网格生成失败")))
                     appendLog(message);
                 else
                     appendLog(QStringLiteral("%1：%2").arg(title, message));

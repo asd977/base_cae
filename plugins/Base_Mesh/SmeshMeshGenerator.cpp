@@ -395,10 +395,6 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             info.outputRegionCount = cache.outputRegionCount;
             info.sharedInterfaceCount = cache.sharedInterfaceCount;
             info.processed = true;
-            if (request.progress)
-                request.progress(QStringLiteral("已命中共享拓扑缓存（%1 个区域，%2 个共享界面）。")
-                    .arg(info.outputRegionCount)
-                    .arg(info.sharedInterfaceCount));
             return true;
         }
     }
@@ -2730,26 +2726,30 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                 }
             }
             if (!request.previewAutomaticPlan && request.progress) {
-                request.progress(QStringLiteral("已完成 %1 个区域的网格方案识别。")
-                    .arg(automaticPlan.regions.size()));
+                int hexSweepCount = 0;
+                int tetCount = 0;
+                int needsInputCount = 0;
+                for (const auto& r : automaticPlan.regions) {
+                    if (r.method == SmeshAutoMethod::MappedHex ||
+                        r.method == SmeshAutoMethod::Sweep ||
+                        r.method == SmeshAutoMethod::RadialPrism) {
+                        ++hexSweepCount;
+                    } else if (r.method == SmeshAutoMethod::NeedsInput) {
+                        ++needsInputCount;
+                    } else {
+                        ++tetCount;
+                    }
+                }
+                QString planMsg = QStringLiteral("网格方案识别完成：共 %1 个区域（六面体/扫掠 %2 个，四面体 %3 个")
+                    .arg(automaticPlan.regions.size())
+                    .arg(hexSweepCount)
+                    .arg(tetCount);
+                if (needsInputCount > 0)
+                    planMsg += QStringLiteral("，待指定 %1 个").arg(needsInputCount);
+                planMsg += QStringLiteral("）。");
+                request.progress(planMsg);
                 if (!automaticPlan.pyramidRiskSummary.isEmpty())
                     request.progress(automaticPlan.pyramidRiskSummary);
-                if (automaticPlan.sweepMipHighsComponents > 0 ||
-                    automaticPlan.sweepMipGreedyFallbackComponents > 0 ||
-                    automaticPlan.intervalHardConflictsResolved > 0) {
-                    request.progress(QStringLiteral(
-                        "HiGHS 规划诊断：扫掠分量 %1（MIP %2，最优 %3，超时 %4，贪心回退 %5，破环约束 %6），"
-                        "分段协调轮次 %7（%8），硬约束冲突消解 %9。")
-                        .arg(automaticPlan.sweepMipComponentsSolved)
-                        .arg(automaticPlan.sweepMipHighsComponents)
-                        .arg(automaticPlan.sweepMipOptimalComponents)
-                        .arg(automaticPlan.sweepMipTimeLimitComponents)
-                        .arg(automaticPlan.sweepMipGreedyFallbackComponents)
-                        .arg(automaticPlan.sweepMipCycleCutsAdded)
-                        .arg(automaticPlan.intervalCoordinationRounds)
-                        .arg(automaticPlan.intervalSolverOptimal ? QStringLiteral("最优") : QStringLiteral("可行/回退"))
-                        .arg(automaticPlan.intervalHardConflictsResolved));
-                }
             }
             if (request.previewAutomaticPlan) {
                 TopTools_IndexedMapOfShape planSolids;
@@ -2958,8 +2958,6 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                 return sweepVolumes.contains(scope.solidShapeIndex);
             }),scopes.end());
         }
-        if(overriddenSolidSettings>0&&request.progress)
-            request.progress(QStringLiteral("%1 个扫掠区域已继承所在域的细化程度与曲率设置。").arg(overriddenSolidSettings));
         if(!request.workflow.computeSubmeshUuid.isEmpty()) {
             if(!sweeps.empty()||request.dimension!=3||request.elementOrder!=1||request.elemType!=3||scopeDimensions.value(request.workflow.computeSubmeshUuid)!=3) {
                 setError(errMsg,QStringLiteral("单体划分仅支持一阶四面体；包含扫掠网格时请生成全部网格。"));return false;
@@ -3101,25 +3099,28 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                 return;
             static const char* const kInternalTracePrefixes[] = {
                 "SMESH mixed mesh:",
-                "NETGEN mixed hypothesis:",
+                "SMESH:",
+                "NETGEN",
                 "SALOME GUI hierarchy:",
-                "Sweep UI ",
+                "Sweep ",
                 "MappedHex ",
                 "CAD Partition",
                 "OCC Partition",
                 "Prism_3D ",
                 "Native parent Compute",
+                "Native failed domain:",
+                "Failed face ",
+                "FAILED:",
+                "WARNING:",
+                "SUCCESS:",
                 "Cell type check",
                 "One parent ",
                 "Interface check:",
                 "CAD volume audit:",
-                "WARNING: mixed CAD/mesh",
-                "SUCCESS: mixed mesh",
                 "Policy:",
-                "Sweep horizontal",
-                "Sweep source",
                 "SALOME Extrusion ",
                 "Shared source cap:",
+                "Shared cap:",
                 "Mixed local controls:",
                 "All local SubMeshes",
                 "SMESH geometry =",
@@ -3134,6 +3135,15 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
                 if (msg.startsWith(QLatin1String(prefix)))
                     return;
             }
+            bool hasChinese = false;
+            for (const QChar ch : msg) {
+                if (ch.unicode() >= 0x4E00 && ch.unicode() <= 0x9FFF) {
+                    hasChinese = true;
+                    break;
+                }
+            }
+            if (!hasChinese)
+                return;
             msg.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
             req->progress(msg);
         };

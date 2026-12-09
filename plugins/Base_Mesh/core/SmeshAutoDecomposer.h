@@ -3385,6 +3385,14 @@ inline Result decompose(const TopoDS_Shape& inputShape,
     };
 
     // Pass A & B: Stepped multi-layer and 360-deg off-axis revolved ring per original solid.
+    QSet<int> modifiedOwners;
+    int cleanupCount = 0;
+    int steppedCount = 0;
+    int revolvedCount = 0;
+    int curvedCount = 0;
+    int multiHoleCount = 0;
+    int crossSecCount = 0;
+    int ogridCount = 0;
     for (int sid = 1; sid <= nOrig; ++sid)
     {
         const TopoDS_Shape origSolid = origSolids(sid);
@@ -3454,9 +3462,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
                 applySplitHistory(sid, sMap1, sMap2, sMap3, split0);
                 for (const TopoDS_Shape& child : split0.solids)
                     pieces.push_back({child, sid, QStringLiteral("自动拓扑清理")});
-                if (log)
-                    log(QStringLiteral("自动拓扑清理：实体 %1 合并共面/共轴碎面与碎边后可直接映射六面体划分。")
-                            .arg(sid));
+                modifiedOwners.insert(sid);
+                ++cleanupCount;
                 continue;
             }
         }
@@ -3468,9 +3475,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
             applySplitHistory(sid, sMap1, sMap2, sMap3, splitA);
             for (const TopoDS_Shape& child : splitA.solids)
                 pieces.push_back({child, sid, QStringLiteral("自动台阶分块")});
-            if (log)
-                log(QStringLiteral("自动台阶分块：实体 %1 拆分为 %2 个规则/扫掠子域。")
-                        .arg(sid).arg(splitA.solids.size()));
+            modifiedOwners.insert(sid);
+            ++steppedCount;
             continue;
         }
 
@@ -3481,9 +3487,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
             applySplitHistory(sid, sMap1, sMap2, sMap3, splitB);
             for (const TopoDS_Shape& child : splitB.solids)
                 pieces.push_back({child, sid, QStringLiteral("自动旋转分块")});
-            if (log)
-                log(QStringLiteral("自动旋转分块：实体 %1（360°闭合回转体）拆分为 4 个结构化六面体域。")
-                        .arg(sid));
+            modifiedOwners.insert(sid);
+            ++revolvedCount;
             continue;
         }
 
@@ -3494,9 +3499,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
             applySplitHistory(sid, sMap1, sMap2, sMap3, splitB2);
             for (const TopoDS_Shape& child : splitB2.solids)
                 pieces.push_back({child, sid, QStringLiteral("自动路径分块")});
-            if (log)
-                log(QStringLiteral("自动路径分块：实体 %1 沿段间截面拆分为 %2 个连续扫掠子域。")
-                        .arg(sid).arg(splitB2.solids.size()));
+            modifiedOwners.insert(sid);
+            ++curvedCount;
             continue;
         }
 
@@ -3511,9 +3515,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
                 applySplitHistory(sid, sMap1, sMap2, sMap3, split0b);
                 for (const TopoDS_Shape& child : split0b.solids)
                     pieces.push_back({child, sid, QStringLiteral("自动拓扑清理")});
-                if (log)
-                    log(QStringLiteral("自动拓扑清理：实体 %1 合并碎面与碎边后恢复可扫掠拓扑。")
-                            .arg(sid));
+                modifiedOwners.insert(sid);
+                ++cleanupCount;
                 continue;
             }
         }
@@ -3557,9 +3560,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
                     : (p.tag + QStringLiteral(" + 自动多孔分块"));
                 for (const TopoDS_Shape& child : splitHole.solids)
                     sectionPieces.push_back({child, p.owner, tag});
-                if (log)
-                    log(QStringLiteral("自动多孔分块：实体 %1 拆分为 %2 个单孔/映射子域。")
-                            .arg(p.owner).arg(splitHole.solids.size()));
+                modifiedOwners.insert(p.owner);
+                ++multiHoleCount;
                 continue;
             }
 
@@ -3573,9 +3575,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
                     : (p.tag + QStringLiteral(" + 自动截面分块"));
                 for (const TopoDS_Shape& child : splitSec.solids)
                     sectionPieces.push_back({child, p.owner, tag});
-                if (log)
-                    log(QStringLiteral("自动截面分块：实体 %1 拆分为 %2 个规则截面域。")
-                            .arg(p.owner).arg(splitSec.solids.size()));
+                modifiedOwners.insert(p.owner);
+                ++crossSecCount;
                 continue;
             }
 
@@ -3715,9 +3716,8 @@ inline Result decompose(const TopoDS_Shape& inputShape,
                 : (p.tag + QStringLiteral(" + 自动 O-Grid"));
             for (const TopoDS_Shape& child : splitC.solids)
                 finalPieces.push_back({child, p.owner, tag});
-            if (log)
-                log(QStringLiteral("自动 O-Grid 分块：实体 %1 子域拆分为 %2 个纯六面体网格块。")
-                        .arg(p.owner).arg(splitC.solids.size()));
+            modifiedOwners.insert(p.owner);
+            ++ogridCount;
             continue;
         }
 
@@ -3726,6 +3726,31 @@ inline Result decompose(const TopoDS_Shape& inputShape,
 
     if (!result.modified)
         return result;
+
+    if (log && !modifiedOwners.isEmpty())
+    {
+        int decomposedPieces = 0;
+        for (const Piece& fp : finalPieces)
+        {
+            if (modifiedOwners.contains(fp.owner))
+                ++decomposedPieces;
+        }
+        QStringList strategyParts;
+        if (steppedCount > 0) strategyParts << QStringLiteral("台阶 %1 处").arg(steppedCount);
+        if (revolvedCount > 0) strategyParts << QStringLiteral("旋转 %1 处").arg(revolvedCount);
+        if (curvedCount > 0) strategyParts << QStringLiteral("路径 %1 处").arg(curvedCount);
+        if (multiHoleCount > 0) strategyParts << QStringLiteral("多孔 %1 处").arg(multiHoleCount);
+        if (crossSecCount > 0) strategyParts << QStringLiteral("截面 %1 处").arg(crossSecCount);
+        if (ogridCount > 0) strategyParts << QStringLiteral("O-Grid %1 处").arg(ogridCount);
+        if (cleanupCount > 0) strategyParts << QStringLiteral("拓扑清理 %1 处").arg(cleanupCount);
+        const QString detail = strategyParts.isEmpty()
+            ? QString()
+            : QStringLiteral("（%1）").arg(strategyParts.join(QStringLiteral("，")));
+        log(QStringLiteral("自动辅助分块完成：已将 %1 个实体拆分为 %2 个规则/六面体子域%3。")
+                .arg(modifiedOwners.size())
+                .arg(decomposedPieces)
+                .arg(detail));
+    }
 
     // If decomposition created > 1 piece total, run BOPAlgo_Builder (GeneralFuse) across
     // pieces derived from modified original solids so all cut sibling interfaces share exact topology.

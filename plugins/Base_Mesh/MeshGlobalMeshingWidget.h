@@ -116,7 +116,9 @@ class MeshGlobalMeshingWidget : public BasePage
     void previewAutomaticPlan(QWidget* origin = nullptr, MeshControlSelectionPresentation* presentation = nullptr);
     void restoreAutomaticPreview(QWidget* origin = nullptr, MeshControlSelectionPresentation* presentation = nullptr);
     void invalidateAutomaticPreviewCache();
-    void syncAutoDomainNodes(bool refreshUntouched, bool createNodes = false);
+    void syncAutoDomainNodes(bool refreshUntouched, bool createNodes = false,
+                             const QString& onlyNodeUuid = {});
+    void updateSchemeActionUi();
 
   signals:
     void meshGenerated(const QString& vtkPath, const QString& nasPath);
@@ -190,6 +192,7 @@ class MeshGlobalMeshingWidget : public BasePage
     QWidget* m_scopeDetailWidget = nullptr;
     QProgressBar* m_taskProgressBar = nullptr;
     QLabel* m_taskStatusLabel = nullptr;
+    QLabel* m_schemeHintLabel = nullptr;
     QToolButton* m_advancedToggle = nullptr;
     QWidget* m_advancedContainer = nullptr;
     bool m_updatingSizes = false;

@@ -119,7 +119,8 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     Q_INVOKABLE void addSmeshPartition();
     void ensureAutoMeshNodes(int targetFineness = -1, bool refreshUntouchedAutoNodes = false,
                              double globalSizeScale = 1.0, double manualGlobalMinSize = 0.0,
-                             bool createNodes = false);
+                             bool createNodes = false, const QString& onlyNodeUuid = {});
+    void clearMeshSchemeNodes(const QString& meshUuid);
     Q_INVOKABLE void addSmeshTet();
     Q_INVOKABLE void addMeshVolumeControl();
     Q_INVOKABLE void addMeshFaceControl();

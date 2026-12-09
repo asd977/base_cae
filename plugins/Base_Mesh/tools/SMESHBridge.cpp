@@ -2764,7 +2764,7 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                                         std::to_string(state->totalFaces) + u8" 个面，" +
                                         std::to_string(mesh->NbFaces()) + u8" 个面单元，开始划分体网格…";
                                 }
-                            } else if (state->totalFaces >= 20 && ms >= 2000 &&
+                            } else if (state->totalFaces >= 20 && ms >= 3000 &&
                                        (state->doneFaces - state->lastFaceCount) >= step) {
                                 state->lastFaceCount = state->doneFaces;
                                 state->lastFaceTime = now;
@@ -2792,12 +2792,9 @@ static int runNetgen(const CaeSMESHNetgenRequest* request,
                             state->lastActivityTime = now;
                             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 now - state->lastSolidTime).count();
-                            const int step = std::max(1, state->totalSolids / 10);
                             const bool shouldEmit =
-                                (state->totalSolids <= 8) ||
-                                (state->doneSolids >= state->totalSolids) ||
-                                (ms >= 2000 && state->doneSolids > state->lastSolidCount) ||
-                                ((state->doneSolids - state->lastSolidCount) >= step);
+                                (state->doneSolids >= state->totalSolids && ms >= 2000) ||
+                                (ms >= 3000 && state->doneSolids > state->lastSolidCount);
                             if (shouldEmit) {
                                 state->lastSolidCount = state->doneSolids;
                                 state->lastSolidTime = now;
@@ -6834,7 +6831,7 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                                     std::to_string(meshPtr->NbFaces()) + u8" 个面单元，开始划分体网格…";
                             }
                         }
-                        else if (wfProgress->totalFaces >= 20 && ms >= 2000 &&
+                        else if (wfProgress->totalFaces >= 20 && ms >= 3000 &&
                                  (wfProgress->doneFaces - wfProgress->lastFaceCount) >= step)
                         {
                             wfProgress->lastFaceCount = wfProgress->doneFaces;
@@ -6869,12 +6866,9 @@ static int runConformalMesh(const CaeSMESHMixedRequest* request,
                         wfProgress->lastActivityTime = now;
                         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now - wfProgress->lastSolidTime).count();
-                        const int step = std::max(1, wfProgress->totalSolids / 10);
                         const bool shouldEmit =
-                            (wfProgress->totalSolids <= 8) ||
-                            (done >= wfProgress->totalSolids) ||
-                            (ms >= 2000 && done > wfProgress->lastSolidCount) ||
-                            ((done - wfProgress->lastSolidCount) >= step);
+                            (done >= wfProgress->totalSolids && ms >= 2000) ||
+                            (ms >= 3000 && done > wfProgress->lastSolidCount);
                         if (shouldEmit)
                         {
                             wfProgress->lastSolidCount = done;

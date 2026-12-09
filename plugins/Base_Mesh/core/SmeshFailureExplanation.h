@@ -117,7 +117,18 @@ inline QString describe(const QString& nativeError, const QJsonArray& domains = 
         }
         if (count == 1 && !name.isEmpty()) names.append(name);
     }
-    if (!names.isEmpty()) details.append(QStringLiteral("失败域：%1。").arg(names.join(QStringLiteral("、"))));
+    if (!names.isEmpty())
+        details.append(QStringLiteral("失败域：%1。").arg(names.join(QStringLiteral("、"))));
+    else if (!ordered.isEmpty()) {
+        QStringList regionParts;
+        const int lim = std::min<int>(ordered.size(), 6);
+        for (int k = 0; k < lim; ++k)
+            regionParts << QStringLiteral("区域 %1").arg(ordered[k]);
+        QString summary = regionParts.join(QStringLiteral("、"));
+        if (ordered.size() > lim)
+            summary += QStringLiteral(" 等共 %1 个").arg(ordered.size());
+        details.append(QStringLiteral("失败区域：%1。").arg(summary));
+    }
     if (nativeError.contains(QStringLiteral("Native sweep cap topology mismatch")))
         details.append(QStringLiteral("所选起始面和目标面的 CAD 边数不同，不能直接一一对应扫掠。请明确改用四面体，或建立端面拓扑对应的分块；加密不能修复此处端面拓扑差异。"));
     if (nativeError.contains(QStringLiteral("native geometry applicability check rejected")))
@@ -127,6 +138,10 @@ inline QString describe(const QString& nativeError, const QJsonArray& domains = 
     if (nativeError.contains(QStringLiteral("Can't find regular quadrangle mesh on a side face")) ||
         nativeError.contains(QStringLiteral("More than 2 faces with not quadrangle elements")))
         details.append(QStringLiteral("扫掠侧面的网格不满足原生算法要求，需要核对源面、目标面及相邻网格任务。"));
+    if (nativeError.contains(QStringLiteral("Problem in Surface mesh generation")))
+        details.append(QStringLiteral("部分曲面表面网格生成失败，可检查薄壁/狭缝、适当调小最小尺寸或改用纯四面体。"));
+    if (nativeError.contains(QStringLiteral("overlaps face")))
+        details.append(QStringLiteral("检测到表面网格自交或重叠，建议检查共面接口、手动分块或调整尺寸。"));
     if (nativeError.contains(QStringLiteral("surface mesh not consistent")))
         details.append(QStringLiteral("体网格收到的表面网格不一致，需要检查共享面及边界离散。修改总体尺寸不能保证解决。"));
     if (nativeError.contains(QStringLiteral("boundary mesh is overlapping")))
@@ -134,5 +149,29 @@ inline QString describe(const QString& nativeError, const QJsonArray& domains = 
     if (nativeError.contains(QStringLiteral("Illegal position in Geomsearch")))
         details.append(QStringLiteral("NETGEN 在体填充过程中触发几何搜索异常；该提示本身不能证明表面重叠或几何损坏。若体精细度为“很粗”，可明确改用原生默认的“标准”再验证。本次未自动修改任何参数。"));
     return details.join(QLatin1Char('\n'));
+}
+
+inline QString summarizeForUser(const QString& rawError)
+{
+    const bool hasRawBridgeTokens =
+        rawError.contains(QStringLiteral("NgException"), Qt::CaseInsensitive) ||
+        rawError.contains(QStringLiteral("CAD shape="), Qt::CaseInsensitive) ||
+        rawError.contains(QStringLiteral("original solid="), Qt::CaseInsensitive) ||
+        rawError.contains(QStringLiteral("Native "), Qt::CaseInsensitive) ||
+        rawError.contains(QStringLiteral("parent Compute failed"), Qt::CaseInsensitive) ||
+        rawError.contains(QStringLiteral("parent Mesh failed"), Qt::CaseInsensitive) ||
+        rawError.contains(QStringLiteral("Failed face "), Qt::CaseInsensitive);
+    if (hasRawBridgeTokens) {
+        const QString explained = describe(rawError);
+        if (!explained.isEmpty())
+            return explained.startsWith(QStringLiteral("网格生成失败"))
+                ? explained
+                : QStringLiteral("网格生成失败：\n%1").arg(explained);
+        return QStringLiteral("网格生成失败：部分几何区域表面或体网格计算未通过，请检查薄壁/狭缝几何或调整网格尺寸后重试。");
+    }
+    QString cleaned = rawError;
+    cleaned.replace(QStringLiteral("SMESH NETGEN"), QStringLiteral("网格计算"), Qt::CaseInsensitive);
+    cleaned.replace(QStringLiteral("SMESH"), QStringLiteral("网格"), Qt::CaseInsensitive);
+    return cleaned;
 }
 }

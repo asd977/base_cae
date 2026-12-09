@@ -1366,10 +1366,17 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     check(autoGlobal->getChildren().isEmpty(),
           "opening GlobalMeshing does not auto-create scheme child nodes");
     auto* createSchemeBtn = autoGlobal->getPage()->findChild<QPushButton*>(QStringLiteral("createAutoMeshScheme"));
+    auto* generateGlobalBtn = autoGlobal->getPage()->findChild<QPushButton*>(QStringLiteral("generateButton"));
     auto* cancelAutoGlobalBtn = autoGlobal->getPage()->findChild<QPushButton*>(QStringLiteral("cancelMeshGeneration"));
     auto* globalFineness = autoGlobal->getPage()->findChild<QComboBox*>(QStringLiteral("smeshFineness"));
-    check(createSchemeBtn != nullptr && createSchemeBtn->isEnabled() && cancelAutoGlobalBtn != nullptr,
-          "create scheme button present and enabled");
+    auto* schemeHintLabel = autoGlobal->getPage()->findChild<QLabel*>(QStringLiteral("meshSchemeHintLabel"));
+    check(createSchemeBtn != nullptr && generateGlobalBtn != nullptr &&
+          createSchemeBtn->isEnabled() && cancelAutoGlobalBtn != nullptr && schemeHintLabel != nullptr,
+          "create scheme button, generate button, and scheme hint present");
+    check(createSchemeBtn->text() == QStringLiteral("生成方案"),
+          "before scheme creation button shows 生成方案");
+    check(schemeHintLabel->isVisible(),
+          "multi-solid GlobalMeshing without scheme displays non-blocking scheme hint");
     check(globalFineness != nullptr && globalFineness->count() == 10, "GlobalMeshing fineness combo has 9 presets + custom");
     check(!autoGlobal->getPage()->findChild<QSlider*>(QStringLiteral("smeshFinenessSlider")), "fineness slider removed");
     globalFineness->setCurrentIndex(globalFineness->findData(5));
@@ -1382,6 +1389,10 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     createSchemeBtn->click();
     app.processEvents();
     check(!cancelAutoGlobalBtn->isEnabled(), "create scheme does not launch mesh generation");
+    check(createSchemeBtn->text() == QStringLiteral("重新生成方案"),
+          "after scheme creation button switches to 重新生成方案");
+    check(!schemeHintLabel->isVisible(),
+          "scheme hint hides once scheme nodes exist");
     bool hasPartitionChild = false;
     int autoVolumeChildren = 0;
     for (auto* ch : autoGlobal->getChildren()) {
@@ -1417,26 +1428,25 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
           autoPartitionChk->isChecked() && tetFallbackChk->isChecked(),
           "shared topology and tet fallback moved into advanced container and enabled by default");
 
+    // Changing global coarseness must NOT silently overwrite existing scheme domain sizes.
     globalFineness->setCurrentIndex(globalFineness->findData(5)); // 较细
     app.processEvents();
-    const double mediumFineMax1 = autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
     globalFineness->setCurrentIndex(globalFineness->findData(8)); // 极细
     app.processEvents();
     check(autoSubNodes[0]->getUuid() == keptUuid0 && autoSubNodes[1]->getUuid() == keptUuid1,
-          "switching coarseness preserves untouched auto domain UUIDs in-place");
-    const double fineMax1 = autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
-    check(mediumFineMax1 < initialMax1 && fineMax1 > 0.0 && fineMax1 < mediumFineMax1,
-          "untouched auto domain max_size steps across intermediate and finest tiers");
+          "switching coarseness preserves scheme domain UUIDs in-place");
+    check(std::abs(autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - initialMax1) < 1e-6,
+          "switching global coarseness never silently overwrites existing scheme domain size");
     Q_UNUSED(initialMax0);
 
-    // Manually editing one domain protects only that domain while leaving other untouched auto domains reactive.
+    // Manually editing one domain marks only that domain while leaving others untouched.
     auto* manualMaxSpin = autoSubNodes[0]->getPage()->findChild<QDoubleSpinBox*>(QStringLiteral("submeshMaxSize"));
     auto* autoStateLabel = autoSubNodes[0]->getPage()->findChild<QLabel*>(QStringLiteral("submeshAutoStateLabel"));
     auto* restoreAutoBtn = autoSubNodes[0]->getPage()->findChild<QPushButton*>(QStringLiteral("submeshRestoreAuto"));
     check(manualMaxSpin != nullptr && autoStateLabel != nullptr && restoreAutoBtn != nullptr,
           "auto submesh max spinbox and auto-linkage controls present");
-    check(autoStateLabel->text().contains(QStringLiteral("跟随整体")) && !restoreAutoBtn->isEnabled(),
-          "fresh auto submesh displays auto-sync status and disables restore button");
+    check(autoStateLabel->text().contains(QStringLiteral("方案预设")) && !restoreAutoBtn->isEnabled(),
+          "fresh auto submesh displays scheme preset status and disables restore button");
     const double lockedManualMax = 3.21;
     manualMaxSpin->setValue(lockedManualMax);
     app.processEvents();
@@ -1449,20 +1459,42 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     app.processEvents();
     check(std::abs(autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - lockedManualMax) < 1e-6,
           "manually edited domain size stays protected across global coarseness changes");
-    check(autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool() &&
-          autoSubNodes[1]->getUuid() == keptUuid1 &&
-          autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() > fineMax1,
-          "remaining untouched auto domain still updates with global coarseness and preserves UUID");
+    check(std::abs(autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - initialMax1) < 1e-6,
+          "existing untouched scheme domain also stays independent across global coarseness changes");
 
+    // Clicking "重新生成方案" with manual edits asks the user; choosing "仅更新未修改的自动节点" preserves manual edits.
+    QTimer::singleShot(0, [] {
+        if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            for (auto* btn : box->buttons()) {
+                if (btn->text().contains(QStringLiteral("仅更新未修改"))) {
+                    btn->click();
+                    return;
+                }
+            }
+        }
+    });
+    createSchemeBtn->click();
+    app.processEvents();
+    check(std::abs(autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - lockedManualMax) < 1e-6,
+          "regenerating scheme keeping manual edits preserves lockedManualMax");
+    const double coarseMax1 = autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble();
+    check(coarseMax1 > initialMax1 && autoSubNodes[1]->getUuid() == keptUuid1,
+          "regenerating scheme updates remaining preset node to new 极粗 tier and preserves UUID");
+
+    // Clicking "恢复方案默认" on domain 0 updates ONLY domain 0 without touching domain 1.
+    globalFineness->setCurrentIndex(globalFineness->findData(6)); // 细
+    app.processEvents();
     restoreAutoBtn->click();
     app.processEvents();
     check(autoSubNodes[0]->getUuid() == keptUuid0 &&
           autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("auto_generated")).toBool(),
-          "clicking restore auto re-enables global linkage and preserves UUID");
+          "clicking restore auto re-enables scheme preset status and preserves UUID");
     check(std::abs(autoSubNodes[0]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - lockedManualMax) > 1e-4,
-          "clicking restore auto immediately resyncs domain size to global coarseness");
-    check(autoStateLabel->text().contains(QStringLiteral("跟随整体")) && !restoreAutoBtn->isEnabled(),
-          "restored domain displays auto-sync status again");
+          "clicking restore auto immediately resyncs domain 0 size to current global coarseness");
+    check(std::abs(autoSubNodes[1]->getPage()->saveJson().value(QStringLiteral("max_size")).toDouble() - coarseMax1) < 1e-6,
+          "clicking restore auto on domain 0 does not alter domain 1");
+    check(autoStateLabel->text().contains(QStringLiteral("方案预设")) && !restoreAutoBtn->isEnabled(),
+          "restored domain displays scheme preset status again");
 
     ProjectNode* partChild = nullptr;
     for (auto* ch : autoGlobal->getChildren()) {
@@ -1501,6 +1533,8 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     }
     app.processEvents();
     check(autoGlobal->getChildren().isEmpty(), "all child nodes deleted cleanly");
+    check(createSchemeBtn->text() == QStringLiteral("生成方案") && schemeHintLabel->isVisible(),
+          "deleting all scheme nodes switches button back to 生成方案 and shows hint");
     tree->setCurrentItem(cyl2);
     app.processEvents();
     tree->setCurrentItem(autoGlobal);
@@ -1509,6 +1543,23 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
     app.processEvents();
     check(autoGlobal->getChildren().isEmpty(),
           "entering GlobalMeshing or switching coarseness never recreates deleted scheme nodes");
+
+    // Clicking 生成网格 when tree is empty must NEVER auto-create SmeshPartition or domain scheme nodes.
+    generateGlobalBtn->click();
+    app.processEvents();
+    check(autoGlobal->getChildren().isEmpty(),
+          "clicking generateButton never auto-creates or resurrects scheme nodes");
+    if (cancelAutoGlobalBtn->isEnabled())
+        cancelAutoGlobalBtn->click();
+    QElapsedTimer waitMeshDone;
+    waitMeshDone.start();
+    while (!createSchemeBtn->isEnabled() && waitMeshDone.elapsed() < 15000) {
+        app.processEvents();
+        QThread::msleep(20);
+    }
+    check(createSchemeBtn->isEnabled(), "mesh worker stopped cleanly after test generate");
+    check(autoGlobal->getChildren().isEmpty(),
+          "after generate completes with empty tree, children remain empty");
 
     createSchemeBtn->click();
     app.processEvents();
