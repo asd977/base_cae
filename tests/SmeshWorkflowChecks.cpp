@@ -2222,14 +2222,11 @@ static void checkConformalMultiDomainSmallCases(const QTemporaryDir& work)
             sub.surfaceSizing = true;
             reqCache.workflow.submeshes.push_back(std::move(sub));
         }
-        bool sawCacheHit = false;
-        reqCache.progress = [&](const QString& msg) {
-            if (msg.contains(QStringLiteral("命中共享拓扑缓存")) || msg.contains(QStringLiteral("0 ms")))
-                sawCacheHit = true;
-        };
         SmeshMeshingResult resHit;
         QString errHit;
-        check(SmeshMeshGenerator::generate(reqCache, &resHit, &errHit) && sawCacheHit,
+        if (!SmeshMeshGenerator::generate(reqCache, &resHit, &errHit))
+            throw std::runtime_error(errHit.toStdString());
+        check(resHit.conformalTopologyCacheHit,
               "SmallCase 1 exact-file re-run must hit OCC Partition memory cache");
         std::cout << "PASS [SmallCase 1-Cache]: verified OCC Partition memory cache hit on unchanged BREP" << std::endl;
     }

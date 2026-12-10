@@ -143,6 +143,7 @@ struct SmeshMeshingResult
     int conformalRegionCount = 0;
     int sharedInterfaceCount = 0;
     bool conformalized = false;
+    bool conformalTopologyCacheHit = false;
     qint64 hexahedra = 0;
     qint64 tetrahedra = 0;
     qint64 prisms = 0;

@@ -126,6 +126,7 @@ struct ConformalGeometryInfo
     int outputRegionCount = 0;
     int sharedInterfaceCount = 0;
     bool processed = false;
+    bool topologyCacheHit = false;
     bool simplifiedTopologyPreview = false;
     // For free CAD shells (terrain), several geometric faces belong to one
     // calculation surface domain. Indexed by OCC face index minus one.
@@ -395,6 +396,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             info.outputRegionCount = cache.outputRegionCount;
             info.sharedInterfaceCount = cache.sharedInterfaceCount;
             info.processed = true;
+            info.topologyCacheHit = true;
             return true;
         }
     }
@@ -3404,6 +3406,7 @@ bool SmeshMeshGenerator::generateOnce(const SmeshMeshingRequest& originalRequest
         }
         output.sourceRegionCount = info.sourceRegionCount; output.conformalRegionCount = info.outputRegionCount;
         output.sharedInterfaceCount = info.sharedInterfaceCount; output.conformalized = info.processed;
+        output.conformalTopologyCacheHit = info.topologyCacheHit;
         output.regionCount = regionCount(regions); output.appliedLocalControlCount = request.localSizeControls.size()+request.workflow.submeshes.size();
         output.nativeSubmeshCount = targets.size();
         if (request.elemType == kElemTypeHex8FromTet) {
