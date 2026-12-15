@@ -49,6 +49,8 @@ class SliceSettingsWidget : public BasePage
 
     // 单切面位置变化后直接更新真实切面结果。
     void showCutPlane(int dummy = 0);
+    // 拖动滑块时轻量预览切面位置与坐标，松手后再执行完整切割。
+    void previewCutPlane(int sliderValue);
 
     // 多切面由按钮显式生成；单切面调用时仅做兼容刷新。
     void on_confirmButton_clicked();
@@ -98,6 +100,7 @@ class SliceSettingsWidget : public BasePage
     QString m_surfaceCacheKey;
     vtkSmartPointer<vtkPolyData> m_cachedSurface;
     void updateContextActors(vtkUnstructuredGrid* displayGrid);
+    bool refreshSliceAppearance(const QString& reason);
     bool m_hasPendingState{false};
     QVariantMap m_pendingState;
     QString m_dataPath;

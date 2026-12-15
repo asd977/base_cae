@@ -248,9 +248,7 @@ void MeshGroupingWidget::buildUnifiedGroupsUi()
 
     m_staleBanner = new QLabel(m_browseContainer);
     m_staleBanner->setWordWrap(true);
-    m_staleBanner->setStyleSheet(
-        QStringLiteral("QLabel { background: #FFF4E5; color: #8A4B08; border: 1px solid #F0C36D; "
-                       "border-radius: 3px; padding: 4px 6px; }"));
+    m_staleBanner->setProperty("warningBanner", true);
     m_staleBanner->setVisible(false);
     browseLayout->addWidget(m_staleBanner);
 
@@ -470,6 +468,8 @@ void MeshGroupingWidget::buildSelectionHudUi()
         btn->setToolTip(tip);
         btn->setCheckable(checkable);
         btn->setAutoRaise(true);
+        btn->setMinimumHeight(24);
+        btn->setCursor(Qt::PointingHandCursor);
         return btn;
     };
 

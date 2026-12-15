@@ -58,7 +58,23 @@ SeepageWidget::SeepageWidget(QWidget* parent)
                 emit requirementsChanged();
             });
     connect(ui->checkDrainWell, &QCheckBox::toggled, this,
-            [this](bool) { emit requirementsChanged(); });
+            [this](bool)
+            {
+                updateOptionalControls();
+                emit requirementsChanged();
+            });
+
+    m_btnNaturalSurface = new QPushButton(QStringLiteral("选择天然渗流面 →"), ui->groupBoxParameters);
+    m_btnNaturalSurface->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->gridLayoutParameters->addWidget(m_btnNaturalSurface, 6, 1, Qt::AlignLeft);
+    connect(m_btnNaturalSurface, &QPushButton::clicked, this,
+            [this]() { emit navigateToBoundaryRequested(QStringLiteral("SeepageBoundaryNaturalSeepage")); });
+
+    m_btnDrainWell = new QPushButton(QStringLiteral("选择排水井区域 →"), ui->groupBoxParameters);
+    m_btnDrainWell->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->gridLayoutParameters->addWidget(m_btnDrainWell, 7, 1, Qt::AlignLeft);
+    connect(m_btnDrainWell, &QPushButton::clicked, this,
+            [this]() { emit navigateToBoundaryRequested(QStringLiteral("SeepageBoundaryDrainWell")); });
 
     auto transientChanged = [this](double)
     {
@@ -257,6 +273,12 @@ void SeepageWidget::updateOptionalControls()
         if (index >= 0)
             ui->comboItagFree->setCurrentIndex(index);
     }
+    const bool naturalActive = effectiveNaturalFreeSurfaceEnabled();
+    ui->labelNaturalFreeHint->setVisible(naturalActive);
+    if (m_btnNaturalSurface)
+        m_btnNaturalSurface->setVisible(naturalActive);
+    if (m_btnDrainWell)
+        m_btnDrainWell->setVisible(drainWellEnabled());
 }
 
 void SeepageWidget::syncBoundaryTransientSettings()

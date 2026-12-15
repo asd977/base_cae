@@ -112,6 +112,7 @@ constexpr char kActionGeomAddShell[] = "geom_feature_shell";
 constexpr char kActionGeomAddEdgeBlend[] = "geom_modify_edgeblend";
 constexpr char kActionGeomAddOffset[] = "geom_modify_offset";
 constexpr char kActionGeomAddSplit[] = "geom_modify_split";
+constexpr char kActionGeomAddSew[] = "geom_modify_sew";
 constexpr char kActionGeomAddChamfer[] = "geom_modify_chamfer";
 constexpr char kActionGeomAddFillet[] = "geom_modify_fillet";
 
@@ -264,6 +265,7 @@ constexpr char kPageGeomPattern[] = "pattern";
 constexpr char kPageGeomTransform[] = "transform";
 constexpr char kPageGeomMirror[] = "mirror";
 constexpr char kPageGeomSplit[] = "split";
+constexpr char kPageGeomSew[] = "sew";
 constexpr char kPageGeomChamfer[] = "chamfer";
 constexpr char kPageGeomFillet[] = "fillet";
 constexpr char kPageGeomSketch2D[] = "sketch2d";

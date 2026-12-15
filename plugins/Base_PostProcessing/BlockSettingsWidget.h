@@ -2,8 +2,10 @@
 
 #include <BasePage.h>
 #include <vtkActor.h>
-#include <vtkDataSetMapper.h>
+#include <vtkActor2D.h>
+#include <vtkGeometryFilter.h>
 #include <vtkPlane.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkSmartPointer.h>
 #include <vtkTableBasedClipDataSet.h>
 #include <vtkUnstructuredGrid.h>
@@ -37,6 +39,8 @@ class BlockSettingsWidget : public BasePage
     void on_scalarComboBox_currentIndexChanged(int index);
     void on_planeComboBox_currentIndexChanged(int index);
     void on_blockSlider_valueChanged(int value);
+    void previewClipPlane(int sliderValue);
+    void clearPreviewPlane();
     void on_blockPositionSpin_valueChanged(double value);
     void on_flipCheckBox_toggled(bool checked);
 
@@ -78,12 +82,15 @@ class BlockSettingsWidget : public BasePage
     QString m_dataPath;
     double m_XRange[2]{}, m_YRange[2]{}, m_ZRange[2]{};
 
-    // Clip 管线
+    // Clip 管线（vtkGeometryFilter 多线程抽表面，大幅加速切块渲染与悬停拾取）
     vtkSmartPointer<vtkPlane> m_plane;
     vtkSmartPointer<vtkTableBasedClipDataSet> m_clipper;
-    vtkSmartPointer<vtkDataSetMapper> m_mapper;
+    vtkSmartPointer<vtkGeometryFilter> m_surfaceFilter;
+    vtkSmartPointer<vtkPolyDataMapper> m_mapper;
     vtkSmartPointer<vtkActor> m_actor;
     vtkSmartPointer<vtkActor> m_contourActor;
+    vtkSmartPointer<vtkActor2D> m_contourLabelActor;
+    vtkSmartPointer<vtkActor> m_previewPlaneActor;
     void loadFileName(QString dataPath);
     void refreshResultGroups();
 };

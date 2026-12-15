@@ -281,13 +281,12 @@ void ProjectManager::setNodeDimmed(const QString& uuid, bool dimmed)
     {
         return;
     }
-    const QIcon icon = dimmed ? QIcon(":/resources/icon/geom-unused.svg")
-                              : QIcon(":/resources/icon/geom-used.svg");
-    node->setIcon(0, icon);
     node->setData(0, ProjectNode::RoleDimmed, dimmed);
+    if (node->icon(0).isNull())
+        node->updateDefaultIcon();
     if (dimmed)
     {
-        node->setForeground(0, QBrush(QColor("#8a95a5")));
+        node->setForeground(0, QBrush(QColor("#94a3b8")));
     }
     else
     {

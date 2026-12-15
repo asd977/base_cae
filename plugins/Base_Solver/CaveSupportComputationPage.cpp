@@ -252,11 +252,21 @@ void CaveSupportComputationPage::setupBusinessUi()
     m_quietBoundaryStatus = m_quietBoundarySelection->statusLabel();
     ui->formLayoutDyna->addRow(QString(),m_quietBoundaryCheck);
     ui->formLayoutDyna->addRow(m_quietBoundarySelection);
+    m_btnQuietBoundary = new QPushButton(QStringLiteral("选择粘弹性边界 →"), ui->groupDyna);
+    m_btnQuietBoundary->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->formLayoutDyna->addRow(QString(), m_btnQuietBoundary);
+    ui->formLayoutDyna->setRowVisible(m_btnQuietBoundary, false);
+    connect(m_btnQuietBoundary, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("QuietBoundary")); });
     m_quietBoundarySelection->setEnabled(false);
     connect(m_quietBoundaryCheck,&QCheckBox::toggled,this,[this](bool enabled){
         if(!m_quietBoundarySelection)return;
         m_quietBoundarySelection->setEnabled(enabled);
         if(!enabled)m_quietBoundarySelection->stop();
+        if (m_btnQuietBoundary)
+            ui->formLayoutDyna->setRowVisible(
+                m_btnQuietBoundary,
+                enabled && (calculationTypeCode() == 2 || calculationTypeCode() == 3));
     });
 
     m_liningGroundwaterGroup = new QGroupBox(QStringLiteral("衬砌与地下水"), this);
@@ -271,6 +281,23 @@ void CaveSupportComputationPage::setupBusinessUi()
     m_liningStatusLabel = new QLabel(m_liningGroundwaterGroup);
     m_liningStatusLabel->setWordWrap(true);
     form->addRow(m_liningStatusLabel);
+
+    m_liningNavRow = new QWidget(m_liningGroundwaterGroup);
+    auto* liningNavLayout = new QHBoxLayout(m_liningNavRow);
+    liningNavLayout->setContentsMargins(0, 0, 0, 0);
+    liningNavLayout->setSpacing(6);
+    m_btnLiningInner = new QPushButton(QStringLiteral("选择内边界 →"), m_liningNavRow);
+    m_btnLiningOuter = new QPushButton(QStringLiteral("选择外边界 →"), m_liningNavRow);
+    m_btnLiningInner->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnLiningOuter->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    liningNavLayout->addWidget(m_btnLiningInner);
+    liningNavLayout->addWidget(m_btnLiningOuter);
+    liningNavLayout->addStretch();
+    form->addRow(QString(), m_liningNavRow);
+    connect(m_btnLiningInner, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningInnerBoundary")); });
+    connect(m_btnLiningOuter, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningOuterBoundary")); });
 
     m_groundwaterCheck = new QCheckBox(QStringLiteral("考虑地下水影响"),
                                        m_liningGroundwaterGroup);
@@ -345,6 +372,12 @@ void CaveSupportComputationPage::setupBusinessUi()
     m_craneBeamStatusLabel = new QLabel(m_craneBeamGroup);
     m_craneBeamStatusLabel->setWordWrap(true);
     craneForm->addRow(m_craneBeamStatusLabel);
+
+    m_btnCraneBeamArea = new QPushButton(QStringLiteral("选择吊车梁区域 →"), m_craneBeamGroup);
+    m_btnCraneBeamArea->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    craneForm->addRow(QString(), m_btnCraneBeamArea);
+    connect(m_btnCraneBeamArea, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveCraneBeamArea")); });
 
     ui->contentLayout->insertWidget(6, m_craneBeamGroup);
 
@@ -569,12 +602,45 @@ void CaveSupportComputationPage::refreshCraneBeamUi()
     if (m_craneBeamReleaseSpin)
         m_craneBeamReleaseSpin->setEnabled(enabled);
 
-    if (!m_craneBeamStatusLabel)
-        return;
-    m_craneBeamStatusLabel->setText(
-        craneBeamEnabled()
-            ? QStringLiteral("请在本节点下的“吊车梁区域”中选择实体区域。进入该节点后其余模型会半透明显示。")
-            : QStringLiteral("未启用。"));
+    if (auto* craneForm = m_craneBeamGroup ? qobject_cast<QFormLayout*>(m_craneBeamGroup->layout()) : nullptr)
+    {
+        if (m_craneBeamInstallStageCombo)
+            craneForm->setRowVisible(m_craneBeamInstallStageCombo, enabled);
+        if (m_craneBeamReleaseSpin)
+            craneForm->setRowVisible(m_craneBeamReleaseSpin, enabled);
+        if (m_craneBeamStatusLabel)
+            craneForm->setRowVisible(m_craneBeamStatusLabel, enabled);
+        if (m_btnCraneBeamArea)
+            craneForm->setRowVisible(m_btnCraneBeamArea, enabled);
+    }
+
+    if (m_craneBeamStatusLabel)
+    {
+        m_craneBeamStatusLabel->setText(
+            enabled
+                ? (m_craneBeamCount > 0
+                       ? QStringLiteral("吊车梁区域：已选 %1 个实体区域。").arg(m_craneBeamCount)
+                       : QStringLiteral("吊车梁区域：未选择，请点击下方按钮进入拾取。"))
+                : QStringLiteral("未启用。"));
+    }
+    if (m_btnCraneBeamArea)
+    {
+        m_btnCraneBeamArea->setText(m_craneBeamCount > 0 ? QStringLiteral("编辑吊车梁区域 →")
+                                                         : QStringLiteral("选择吊车梁区域 →"));
+    }
+}
+
+void CaveSupportComputationPage::setLiningSelectionCounts(int innerCount, int outerCount)
+{
+    m_liningInnerCount = innerCount;
+    m_liningOuterCount = outerCount;
+    refreshLiningStatus();
+}
+
+void CaveSupportComputationPage::setCraneBeamSelectionCount(int count)
+{
+    m_craneBeamCount = count;
+    refreshCraneBeamUi();
 }
 
 QVector<QVariantMap> CaveSupportComputationPage::availableSeepageResults() const
@@ -786,7 +852,15 @@ void CaveSupportComputationPage::refreshLiningStatus()
         return;
     }
     m_liningStatusLabel->setText(
-        QStringLiteral("请在本节点下的“衬砌内边界”和“衬砌外边界”中选择网格边或网格面。"));
+        QStringLiteral("内边界：已选 %1 个；外边界：已选 %2 个。")
+            .arg(m_liningInnerCount)
+            .arg(m_liningOuterCount));
+    if (m_btnLiningInner)
+        m_btnLiningInner->setText(m_liningInnerCount > 0 ? QStringLiteral("编辑内边界 →")
+                                                         : QStringLiteral("选择内边界 →"));
+    if (m_btnLiningOuter)
+        m_btnLiningOuter->setText(m_liningOuterCount > 0 ? QStringLiteral("编辑外边界 →")
+                                                         : QStringLiteral("选择外边界 →"));
 }
 
 void CaveSupportComputationPage::refreshGroundwaterStatus()
@@ -968,6 +1042,9 @@ void CaveSupportComputationPage::updateAnalysisModeUi()
         ui->groupDyna->setVisible(showDynamic);
     if (m_quietBoundaryStatus)
         m_quietBoundaryStatus->setText(m_quietBoundarySelection->summary());
+    if (m_btnQuietBoundary)
+        ui->formLayoutDyna->setRowVisible(
+            m_btnQuietBoundary, showDynamic && m_quietBoundaryCheck && m_quietBoundaryCheck->isChecked());
 
     updateDynamicDetailsUi();
     updateStaticDependenciesUi();
@@ -1008,12 +1085,19 @@ void CaveSupportComputationPage::updateStaticDependenciesUi()
     const bool groundwater = showStatic && groundwaterModeCode() != 0;
     if (m_liningEnabledCheck)
         m_liningEnabledCheck->setEnabled(showStatic);
-    if (m_liningStatusLabel)
-        m_liningStatusLabel->setVisible(lining);
+    if (auto* form = m_liningGroundwaterGroup ? qobject_cast<QFormLayout*>(m_liningGroundwaterGroup->layout()) : nullptr)
+    {
+        if (m_liningStatusLabel)
+            form->setRowVisible(m_liningStatusLabel, lining);
+        if (m_liningNavRow)
+            form->setRowVisible(m_liningNavRow, lining);
+        if (m_groundwaterCheck)
+            form->setRowVisible(m_groundwaterCheck, lining);
+        if (m_groundwaterStatusLabel)
+            form->setRowVisible(m_groundwaterStatusLabel, lining && groundwater);
+    }
     if (m_groundwaterCheck)
         m_groundwaterCheck->setEnabled(showStatic && liningEnabled());
-    if (m_groundwaterStatusLabel)
-        m_groundwaterStatusLabel->setVisible(groundwater);
 
     // 业务设置自动映射为求解器控制码。
     if (m_ifSeepCombo)

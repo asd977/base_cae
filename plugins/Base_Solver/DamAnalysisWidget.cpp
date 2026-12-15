@@ -71,11 +71,26 @@ DamAnalysisWidget::DamAnalysisWidget(QWidget* parent)
     m_quietBoundaryStatus = m_quietBoundarySelection->statusLabel();
     ui->formLayoutDynamic->addRow(QString(),m_quietBoundaryCheck);
     ui->formLayoutDynamic->addRow(m_quietBoundarySelection);
+    m_btnQuietBoundary = new QPushButton(QStringLiteral("选择粘弹性边界 →"), ui->groupDynamic);
+    m_btnQuietBoundary->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->formLayoutDynamic->addRow(QString(), m_btnQuietBoundary);
+    m_btnQuietBoundary->setVisible(false);
+    connect(m_btnQuietBoundary, &QPushButton::clicked, this,
+            [this]() { emit navigateToNodeRequested(QStringLiteral("QuietBoundary")); });
+
+    m_btnDynamicAnalysis = new QPushButton(QStringLiteral("进入动力分析设置 →"), ui->groupDynamic);
+    m_btnDynamicAnalysis->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->formLayoutDynamic->addRow(QString(), m_btnDynamicAnalysis);
+    connect(m_btnDynamicAnalysis, &QPushButton::clicked, this,
+            [this]() { emit navigateToNodeRequested(QStringLiteral("DamDynamicAnalysis")); });
+
     m_quietBoundarySelection->setEnabled(false);
     connect(m_quietBoundaryCheck,&QCheckBox::toggled,this,[this](bool enabled){
         if(!m_quietBoundarySelection)return;
         m_quietBoundarySelection->setEnabled(enabled);
         if(!enabled)m_quietBoundarySelection->stop();
+        if (m_btnQuietBoundary)
+            ui->formLayoutDynamic->setRowVisible(m_btnQuietBoundary, enabled && dynamicAnalysisEnabled());
     });
     SolverUiLayoutHelper::polishPage(this);
     SolverUiLayoutHelper::setupComputeControls(this);
@@ -210,10 +225,11 @@ void DamAnalysisWidget::setupConstructionLayerUi()
     m_constructionRegionTable->setHorizontalHeaderLabels(
         {QStringLiteral("网格区域"), QStringLiteral("当前识别"),
          QStringLiteral("单元数"), QStringLiteral("区域用途")});
-    m_constructionRegionTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_constructionRegionTable->horizontalHeader()->setMinimumSectionSize(66);
+    m_constructionRegionTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     m_constructionRegionTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     m_constructionRegionTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    m_constructionRegionTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_constructionRegionTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     m_constructionRegionTable->verticalHeader()->setVisible(false);
     m_constructionRegionTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_constructionRegionTable->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -804,14 +820,21 @@ void DamAnalysisWidget::initValueEditors()
     m_groupFreezeThaw->setCheckable(true);
     m_groupFreezeThaw->setChecked(false);
     auto* freezeForm = new QFormLayout(m_groupFreezeThaw);
-    auto* iceHint = new QLabel(
-        QStringLiteral("启用后，请在“结冰区域”选择受冰冻作用的节点。"),
-        m_groupFreezeThaw);
-    iceHint->setWordWrap(true);
-    freezeForm->addRow(iceHint);
     m_editIceExpansion = new QLineEdit(QStringLiteral("0.0357"), m_groupFreezeThaw);
     m_editIceExpansion->setObjectName(QStringLiteral("editLine37"));
     freezeForm->addRow(QStringLiteral("冰线膨胀率"), m_editIceExpansion);
+    m_iceNavRow = new QWidget(m_groupFreezeThaw);
+    auto* iceNavLayout = new QHBoxLayout(m_iceNavRow);
+    iceNavLayout->setContentsMargins(0, 0, 0, 0);
+    iceNavLayout->setSpacing(8);
+    m_iceSummaryLabel = new QLabel(QStringLiteral("未选择"), m_iceNavRow);
+    m_btnIceRegion = new QPushButton(QStringLiteral("选择结冰区域 →"), m_iceNavRow);
+    m_btnIceRegion->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    iceNavLayout->addWidget(m_iceSummaryLabel, 1);
+    iceNavLayout->addWidget(m_btnIceRegion);
+    freezeForm->addRow(QStringLiteral("作用区域"), m_iceNavRow);
+    connect(m_btnIceRegion, &QPushButton::clicked, this,
+            [this]() { emit navigateToNodeRequested(QStringLiteral("DamIceRegion")); });
     ui->contentLayout->insertWidget(ui->contentLayout->indexOf(ui->btnCompute),
                                     m_groupFreezeThaw);
 
@@ -953,8 +976,35 @@ void DamAnalysisWidget::initValueEditors()
 
 void DamAnalysisWidget::updateFreezeThawOptionState()
 {
+    const bool enabled = freezeThawEnabled();
     if (m_editIceExpansion)
-        m_editIceExpansion->setEnabled(freezeThawEnabled());
+        m_editIceExpansion->setEnabled(enabled);
+    if (m_groupFreezeThaw)
+    {
+        m_groupFreezeThaw->setProperty("collapsed", !enabled);
+        if (m_groupFreezeThaw->style())
+        {
+            m_groupFreezeThaw->style()->unpolish(m_groupFreezeThaw);
+            m_groupFreezeThaw->style()->polish(m_groupFreezeThaw);
+        }
+    }
+    if (auto* freezeForm = m_groupFreezeThaw ? qobject_cast<QFormLayout*>(m_groupFreezeThaw->layout()) : nullptr)
+    {
+        if (m_editIceExpansion)
+            freezeForm->setRowVisible(m_editIceExpansion, enabled);
+        if (m_iceNavRow)
+            freezeForm->setRowVisible(m_iceNavRow, enabled);
+    }
+}
+
+void DamAnalysisWidget::setIceRegionSelectionCount(int count)
+{
+    if (m_iceSummaryLabel)
+        m_iceSummaryLabel->setText(count > 0 ? QStringLiteral("已选 %1 个节点").arg(count)
+                                             : QStringLiteral("未选择"));
+    if (m_btnIceRegion)
+        m_btnIceRegion->setText(count > 0 ? QStringLiteral("编辑结冰区域 →")
+                                          : QStringLiteral("选择结冰区域 →"));
 }
 
 bool DamAnalysisWidget::freezeThawEnabled() const
@@ -1056,6 +1106,11 @@ void DamAnalysisWidget::updateAnalysisModeVisibility()
 
     if (m_quietBoundaryStatus)
         m_quietBoundaryStatus->setText(m_quietBoundarySelection->summary());
+    if (m_btnQuietBoundary)
+        ui->formLayoutDynamic->setRowVisible(
+            m_btnQuietBoundary, dynamicEnabled && m_quietBoundaryCheck && m_quietBoundaryCheck->isChecked());
+    if (m_btnDynamicAnalysis)
+        ui->formLayoutDynamic->setRowVisible(m_btnDynamicAnalysis, dynamicEnabled);
     updateDynamicOptionVisibility();
 }
 

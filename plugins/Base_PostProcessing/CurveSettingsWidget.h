@@ -2,6 +2,8 @@
 
 #include <BasePage.h>
 
+class QGroupBox;
+class QTableWidget;
 class VisualWidgetService;
 
 namespace Ui
@@ -22,6 +24,8 @@ class CurveSettingsWidget : public BasePage
     QJsonObject saveJson() override;
     void loadJson(const QJsonObject& obj) override;
 
+    bool exportCurveCsv(QWidget* parent = nullptr) const;
+
   private slots:
     void reloadAndShowCurve();
     void onResultDirChanged();
@@ -29,6 +33,7 @@ class CurveSettingsWidget : public BasePage
   private:
     void initResultDirectoryOptions();
     void refreshFilesForCurrentDir();
+    void populateTrialTable(const QString& traceFilePath);
     QString selectedResultDirectoryPath() const;
     QString selectedTraceFilePath() const;
     QStringList selectedYFields() const;
@@ -38,6 +43,8 @@ class CurveSettingsWidget : public BasePage
   private:
     Ui::CurveSettingsWidget* ui = nullptr;
     VisualWidgetService* m_visualService = nullptr;
+    QGroupBox* m_tableGroup = nullptr;
+    QTableWidget* m_trialTable = nullptr;
     bool m_initialized = false;
     bool m_loadingState = false;
 };

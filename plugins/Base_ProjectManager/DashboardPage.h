@@ -12,6 +12,8 @@
 #include <QPushButton>
 #include <QAction>
 #include <QList>
+#include <QPointer>
+#include <QAbstractItemModel>
 
 class DashboardPage : public BasePage
 {
@@ -27,9 +29,13 @@ private slots:
     void onChildDoubleClicked(QListWidgetItem* item);
 
 private:
+    void ensureTreeModelConnected();
+    void scheduleRefresh();
     void refreshDashboard();
 
     ProjectNode* m_node;
+    QPointer<QAbstractItemModel> m_watchedModel;
+    bool m_refreshQueued = false;
     
     QVBoxLayout* m_mainLayout;
     QLabel* m_titleLabel;

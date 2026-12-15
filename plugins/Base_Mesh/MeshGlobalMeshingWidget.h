@@ -197,6 +197,8 @@ class MeshGlobalMeshingWidget : public BasePage
     QWidget* m_advancedContainer = nullptr;
     bool m_updatingSizes = false;
     bool m_loadingJson = false;
+    bool m_userSelectedDimension = false;
+    bool m_autoDetectingDimension = false;
     bool m_threadIsPreview = false;
     bool m_pendingGenerate = false;
     QString m_pendingIncrementalUuid;

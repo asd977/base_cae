@@ -165,14 +165,18 @@ VectorSettingWidget::VectorSettingWidget(VisualWidgetService* postProcessingWidg
         postDisplaySettingsChangedEvent(), this,
         [this](const QVariantMap& data)
         {
+            const QString reason = data.value(QStringLiteral("reason")).toString();
+            if (reason == QStringLiteral("hover-readout"))
+                return;
             static const QStringList appearanceReasons{
                 QStringLiteral("range"), QStringLiteral("color-map"), QStringLiteral("scalar-bar"),
                 QStringLiteral("visibility"), QStringLiteral("representation"), QStringLiteral("contour"),
+                QStringLiteral("extrema"),
                 QStringLiteral("surface-lighting"), QStringLiteral("surface-normals"),
                 QStringLiteral("surface-outline"), QStringLiteral("context-outline"),
                 QStringLiteral("scalar-interpolation"),
                 QStringLiteral("threshold"), QStringLiteral("zero-display")};
-            m_displayDirty = m_displayDirty || !appearanceReasons.contains(data.value(QStringLiteral("reason")).toString());
+            m_displayDirty = m_displayDirty || !appearanceReasons.contains(reason);
             if (!property("postDisplayActive").toBool() || !m_grid)
                 return;
             const QSignalBlocker blocker(ui->showScalarBarCheckBox);

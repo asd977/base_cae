@@ -151,9 +151,6 @@
           <property name="text">
            <string>U --   V --</string>
           </property>
-          <property name="styleSheet">
-           <string notr="true">color:#475569;</string>
-          </property>
          </widget>
         </item>
         <item>
@@ -163,9 +160,6 @@
           </property>
           <property name="wordWrap">
            <bool>true</bool>
-          </property>
-          <property name="styleSheet">
-           <string notr="true">color:#475569;</string>
           </property>
          </widget>
         </item>

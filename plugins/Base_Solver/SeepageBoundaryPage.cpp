@@ -300,8 +300,11 @@ SeepageBoundaryPage::SeepageBoundaryPage(const QString& pageType,
         m_hydraulicRole = HydraulicRole::Downstream;
 
     ui->labelBoundaryTitle->setText(QStringLiteral("未选择"));
-    ui->boxSelectHintLabel->hide();
-    ui->checkEnablePointPick->setToolTip(QStringLiteral("开启后可在模型中单击选择节点。"));
+    ui->boxSelectHintLabel->setText(QStringLiteral("Shift 拖拽框选，Ctrl 拖拽取消选择"));
+    ui->boxSelectHintLabel->setProperty("secondary", true);
+    ui->boxSelectHintLabel->setVisible(true);
+    ui->checkEnablePointPick->setText(QStringLiteral("开启点选"));
+    ui->checkEnablePointPick->setToolTip(QStringLiteral("开启后可在模型中单击选择节点；Shift/Ctrl 可直接框选。"));
     ui->tableNodes->hide();
 
     setupBatchGroupCombo();
@@ -388,6 +391,16 @@ SeepageBoundaryPage::SeepageBoundaryPage(const QString& pageType,
                 updateWaterLevelSliderRange();
                 updateWaterLevelPreview();
             });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain == pickDomain() && uuid == m_uuid && ui->checkEnablePointPick &&
+                    ui->checkEnablePointPick->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(ui->checkEnablePointPick);
+                    ui->checkEnablePointPick->setChecked(enabled);
+                }
+            });
 
     updateSelectionSummary();
     refreshNaturalFreeUi();
@@ -435,7 +448,7 @@ void SeepageBoundaryPage::beforeUnload()
     clearWaterLevelPreview();
     PickManager& picker = PickManager::instance();
     picker.clearPreviewSelection(pickDomain(), m_uuid, PickMode::Node);
-    picker.setClickPickEnabled(pickDomain(), m_uuid, true);
+    picker.setClickPickEnabled(pickDomain(), m_uuid, false);
     picker.deactivate(pickDomain(), m_uuid, PickMode::Node);
 }
 

@@ -487,6 +487,9 @@ int main(int argc,char** argv) {
   EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshEdit);
   BasePage* page=nullptr;
   for(QTreeWidgetItemIterator i(&tree.tree);*i;++i)if(auto* n=dynamic_cast<ProjectNode*>(*i);n&&n->getPage()&&n->getPage()->getPageType()=="GridEditingWidget"){page=n->getPage();break;}
+  if(!page){
+   for(QWidget* w:QApplication::allWidgets())if(auto* candidate=dynamic_cast<BasePage*>(w);candidate&&candidate->getPageType()=="GridEditingWidget"){page=candidate;break;}
+  }
   if(!page)return 17;page->beforeLoad();
   auto* filters=page->findChild<QTreeWidget*>("treeWidgetFilterValues");auto* apply=page->findChild<QPushButton*>("pushButtonApplyFilter");
   auto* reset=page->findChild<QPushButton*>("pushButtonResetFilter");auto* automatic=page->findChild<QCheckBox*>("checkBoxAutoApply");

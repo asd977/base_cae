@@ -23,6 +23,10 @@ if(WIN32)
     else()
         message(WARNING "Application icon was not found: ${CAE_APP_ICON}")
     endif()
+    # Embed Per-Monitor V2 DPI awareness and Windows 10/11 compatibility manifest.
+    if(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
+        target_sources(CAE_BASE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
+    endif()
 endif()
 
 target_include_directories(CAE_BASE
@@ -38,6 +42,10 @@ target_link_libraries(CAE_BASE
         Qt6::Gui
         Qt6::Widgets
 )
+
+if(WIN32)
+    target_link_libraries(CAE_BASE PRIVATE shell32)
+endif()
 
 set_target_properties(CAE_BASE PROPERTIES
     OUTPUT_NAME "POWERCHINA-GEOCAE"

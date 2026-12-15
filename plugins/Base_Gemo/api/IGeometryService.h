@@ -130,4 +130,10 @@ public:
     virtual bool recreateSplit(const QString& uuid, const QString& name, const QString& sourceUuid, const QString& toolUuid) = 0;
     virtual bool recreateSplitPart(const QString& uuid, const QString& name,
                                    const QString& splitUuid, int partIndex) = 0;
+    virtual bool recreateSew(const QString& uuid, const QString& name,
+                             const QStringList& sourceUuids,
+                             bool createSolid = true,
+                             bool autoTolerance = true,
+                             double tolerance = 1.0e-5,
+                             QString* summary = nullptr) = 0;
 };

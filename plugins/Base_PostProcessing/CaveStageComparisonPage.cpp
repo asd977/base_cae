@@ -1,4 +1,5 @@
 #include "CaveStageComparisonPage.h"
+#include "PostVisualUtils.h"
 
 #include <PickManager.h>
 #include <PublicConstants.h>
@@ -424,6 +425,8 @@ CaveStageComparisonPage::CaveStageComparisonPage(VisualWidgetService* visual)
 void CaveStageComparisonPage::beforeLoad()
 {
     m_active = true;
+    clearPostDisplayContext();
+    setPostViewActive(false);
     if (m_visual)
         m_visual->showVisualizationView();
     refreshCases();

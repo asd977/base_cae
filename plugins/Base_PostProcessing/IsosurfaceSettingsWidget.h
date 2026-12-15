@@ -8,6 +8,7 @@
 #include <QWidget>
 
 class VisualWidgetService;
+class vtkDataSet;
 class vtkUnstructuredGrid;
 class vtkContourFilter;
 class vtkPolyDataNormals;
@@ -112,6 +113,10 @@ class IsosurfaceSettingsWidget : public BasePage
     vtkSmartPointer<vtkContourFilter> m_contourSingle;
     vtkSmartPointer<vtkPolyDataMapper> m_mapperSingle;
     vtkSmartPointer<vtkActor> m_actorSingle;
+    vtkDataSet* m_singleContourSourceGrid{nullptr};
+    vtkMTimeType m_singleContourSourceMTime{0};
+    QString m_singleContourFieldKey;
+    QString m_singleContourArrayName;
 
     // 多等值面（多路）
     QVector<vtkSmartPointer<vtkContourFilter>> m_multiContours;

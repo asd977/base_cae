@@ -5,13 +5,17 @@
 #include <ServiceRegistry.h>
 #include <services/MaterialManagerService.h>
 #include <StyleManager.h>
+#include <ThemedIcon.h>
 #include <SettingsLayout.h>
+#include <QEvent>
 #include <QFontMetrics>
+#include <QShowEvent>
 
 #include <DockAreaWidget.h>
 #include <DockAreaTitleBar.h>
 #include <DockAreaTabBar.h>
 #include <DockWidgetTab.h>
+#include <SARibbonSeparatorWidget.h>
 #include <QStyle>
 #include <QPointer>
 
@@ -98,11 +102,11 @@ ThemeColors currentThemeColors()
         return {theme,
                 QStringLiteral("#e7edf2"), QStringLiteral("#aeb8c1"),
                 QStringLiteral("#6aa6d1"), QStringLiteral("#1d2329"),
-                QStringLiteral("#181d22"), QStringLiteral("#242b32"),
-                QStringLiteral("#293139"), QStringLiteral("#293139"),
-                QStringLiteral("#3d4852"), QStringLiteral("#596672"),
+                QStringLiteral("#151a20"), QStringLiteral("#242b32"),
+                QStringLiteral("#28313a"), QStringLiteral("#28313a"),
+                QStringLiteral("#36414c"), QStringLiteral("#596672"),
                 QStringLiteral("#313b45"), QStringLiteral("#3a4856"),
-                QStringLiteral("#34506a"), QStringLiteral("#39444e"),
+                QStringLiteral("#34506a"), QStringLiteral("#2e3740"),
                 QStringLiteral("#5c6c79"), QStringLiteral("#2f78b7"),
                 QStringLiteral("#3b89c6"), QStringLiteral("#27689f"),
                 QStringLiteral("#dce5ec")};
@@ -111,34 +115,34 @@ ThemeColors currentThemeColors()
     {
         return {theme,
                 QStringLiteral("#103259"), QStringLiteral("#3b638f"),
-                QStringLiteral("#1e6bc0"), QStringLiteral("#9ec2e8"),
-                QStringLiteral("#88b1dc"), QStringLiteral("#dfecfa"),
-                QStringLiteral("#b6d2ef"), QStringLiteral("#dfecfa"),
-                QStringLiteral("#709bcb"), QStringLiteral("#367dc9"),
+                QStringLiteral("#1e6bc0"), QStringLiteral("#a3c4e6"),
+                QStringLiteral("#9cbde0"), QStringLiteral("#dfecfa"),
+                QStringLiteral("#cde0f5"), QStringLiteral("#dfecfa"),
+                QStringLiteral("#89afd8"), QStringLiteral("#367dc9"),
                 QStringLiteral("#bad8f6"), QStringLiteral("#9ec6ef"),
-                QStringLiteral("#b5d5f5"), QStringLiteral("#7ca5d1"),
+                QStringLiteral("#b5d5f5"), QStringLiteral("#9ec0e4"),
                 QStringLiteral("#1e6bc0"), QStringLiteral("#1b62b3"),
                 QStringLiteral("#2978d1"), QStringLiteral("#144d8f"), QString()};
     }
     return {QStringLiteral("light"),
-            QStringLiteral("#000000"), QStringLiteral("#68727c"),
-            QStringLiteral("#2c5368"), QStringLiteral("#f0f2f4"),
-            QStringLiteral("#edf0f2"), QStringLiteral("#ffffff"),
-            QStringLiteral("#f6f7f8"), QStringLiteral("#fbfcfc"),
-            QStringLiteral("#d7dcdf"), QStringLiteral("#bac5cc"),
-            QStringLiteral("#eef2f4"), QStringLiteral("#e0e8ec"),
-            QStringLiteral("#e6ecef"), QStringLiteral("#d9dee1"),
-            QStringLiteral("#aebac1"), QStringLiteral("#2f6f9f"),
-            QStringLiteral("#3b7eae"), QStringLiteral("#285f89"), QString()};
+            QStringLiteral("#1d2733"), QStringLiteral("#616e7c"),
+            QStringLiteral("#2a638f"), QStringLiteral("#eef1f5"),
+            QStringLiteral("#e2e7ed"), QStringLiteral("#ffffff"),
+            QStringLiteral("#f2f5f8"), QStringLiteral("#fafcfd"),
+            QStringLiteral("#cfd7df"), QStringLiteral("#b2beca"),
+            QStringLiteral("#e8eef4"), QStringLiteral("#dce5ed"),
+            QStringLiteral("#e3ebf2"), QStringLiteral("#d5dde5"),
+            QStringLiteral("#8fa3b5"), QStringLiteral("#2a638f"),
+            QStringLiteral("#3675a3"), QStringLiteral("#225277"), QString()};
 }
 
 QString dockFocusBorder(const ThemeColors& colors)
 {
     if (colors.id == QStringLiteral("dark"))
-        return QStringLiteral("#4b5e6b");
+        return QStringLiteral("#55728c");
     if (colors.id == QStringLiteral("blue"))
-        return QStringLiteral("#155b94");
-    return QStringLiteral("#98aab3");
+        return QStringLiteral("#3e7ec4");
+    return QStringLiteral("#8ba3b8");
 }
 
 QString themedStyle(QString style, const ThemeColors& c)
@@ -169,25 +173,7 @@ QString themedStyle(QString style, const ThemeColors& c)
 
 QIcon themedIcon(const QString& path)
 {
-    const ThemeColors colors = currentThemeColors();
-    if (path.isEmpty() || colors.iconTint.isEmpty())
-        return QIcon(path);
-
-    const QIcon source(path);
-    QIcon result;
-    const QList<int> sizes = {16, 20, 24, 32, 48, 64};
-    for (int size : sizes)
-    {
-        QPixmap pixmap = source.pixmap(size, size);
-        if (pixmap.isNull())
-            continue;
-        QPainter painter(&pixmap);
-        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-        painter.fillRect(pixmap.rect(), QColor(colors.iconTint));
-        painter.end();
-        result.addPixmap(pixmap);
-    }
-    return result.isNull() ? QIcon(path) : result;
+    return ThemedIcon::icon(path);
 }
 
 inline void bindEvent(UiFrame* ctx, QAction* act, const char* eventKey)
@@ -248,6 +234,15 @@ QString dockActionIconPath(const QString& name)
     if (lower.contains(QStringLiteral("模型")) || lower.contains(QStringLiteral("工程")) ||
         lower.contains(QStringLiteral("tree")) || lower.contains(QStringLiteral("manager")))
         return QStringLiteral(":/resources/menu/concept/view-model.svg");
+
+    if (lower.contains(QStringLiteral("质量")) || lower.contains(QStringLiteral("quality")))
+        return QStringLiteral(":/resources/menu/minimal/mesh-quality.svg");
+
+    if (lower.contains(QStringLiteral("结果显示")))
+        return QStringLiteral(":/resources/menu/minimal/post-config.svg");
+
+    if (lower.contains(QStringLiteral("显示控制")))
+        return QStringLiteral(":/resources/menu/minimal/mesh-edit.svg");
 
     if (lower.contains(QStringLiteral("物理")) || lower.contains(QStringLiteral("量")) ||
         lower.contains(QStringLiteral("probe")) || lower.contains(QStringLiteral("result")))
@@ -347,9 +342,32 @@ UiFrame::UiFrame(QWidget* parent, SARibbonMainWindowStyles style)
                                                  this->storeUiState();
                                              });
 
-    // 常驻状态栏求解进度与一键停止条（空闲自动隐藏）
+    // 常驻状态栏：左侧轻量就绪提示 + 右侧静默视角快捷键提示 + 求解进度条（空闲自动隐藏）
     {
         auto* bar = statusBar();
+        bar->setSizeGripEnabled(true);
+        bar->showMessage(QStringLiteral("就绪"));
+
+        auto* navHint = new QLabel(
+            QStringLiteral("左键旋转  ·  中键平移  ·  滚轮缩放  ·  空格自适应"), bar);
+        navHint->setObjectName(QStringLiteral("statusNavHintLabel"));
+        navHint->setProperty("secondary", true);
+        navHint->setContentsMargins(0, 0, 10, 0);
+        bar->addPermanentWidget(navHint);
+
+        // 实时显示当前拾取状态与快捷键，空闲时恢复默认就绪状态。
+        const QPointer<QStatusBar> safeBar(bar);
+        connect(&PickManager::instance(), &PickManager::interactionStatusChanged, this,
+                [safeBar](const QString& statusText, bool pickingActive)
+                {
+                    if (!safeBar)
+                        return;
+                    if (pickingActive && !statusText.isEmpty())
+                        safeBar->showMessage(statusText);
+                    else
+                        safeBar->showMessage(QStringLiteral("就绪"));
+                });
+
         auto* solverBar = new QWidget(bar);
         auto* sLayout = new QHBoxLayout(solverBar);
         sLayout->setContentsMargins(6, 0, 6, 0);
@@ -410,7 +428,7 @@ UiFrame::UiFrame(QWidget* parent, SARibbonMainWindowStyles style)
     //        m_dockManager->setStyleSheet("ads--CDockContainerWidget {
     //        background-color: white; }");
     //    }
-    setWindowIcon(QIcon(":/resources/icon.ico"));
+    setWindowIcon(StyleManager::appIcon());
 }
 
 UiFrame::~UiFrame()
@@ -425,17 +443,34 @@ void UiFrame::closeEvent(QCloseEvent* event)
     SARibbonMainWindow::closeEvent(event);
 }
 
+void UiFrame::showEvent(QShowEvent* event)
+{
+    SARibbonMainWindow::showEvent(event);
+    StyleManager::applyNativeWindowIcon(this);
+}
+
+void UiFrame::changeEvent(QEvent* event)
+{
+    SARibbonMainWindow::changeEvent(event);
+    if (event && (event->type() == QEvent::WinIdChange ||
+                  event->type() == QEvent::DevicePixelRatioChange))
+    {
+        StyleManager::applyNativeWindowIcon(this);
+    }
+}
+
 void UiFrame::initDockManager()
 {
     ads::CDockManager::setConfigFlag(ads::CDockManager::DockAreaHasCloseButton, false);
     ads::CDockManager::setConfigFlag(ads::CDockManager::ActiveTabHasCloseButton, false);
     ads::CDockManager::setConfigFlag(ads::CDockManager::DockAreaHasTabsMenuButton, true);
+    ads::CDockManager::setConfigFlag(ads::CDockManager::DockAreaDynamicTabsMenuButtonVisibility, true);
     ads::CDockManager::setConfigFlag(ads::CDockManager::DockAreaHasUndockButton, false);
 
     ads::CDockManager::setConfigFlag(ads::CDockManager::OpaqueSplitterResize, true);
     ads::CDockManager::setConfigFlag(ads::CDockManager::XmlCompressionEnabled, false);
     ads::CDockManager::setConfigFlag(ads::CDockManager::FocusHighlighting, true);
-    ads::CDockManager::setAutoHideConfigFlags(ads::CDockManager::DefaultAutoHideConfig);
+    ads::CDockManager::setAutoHideConfigFlags(ads::CDockManager::AutoHideFlags());
     ads::CDockManager::setConfigFlag(ads::CDockManager::AlwaysShowTabs, true);
 
     m_dockManager = new ads::CDockManager(this);
@@ -504,7 +539,25 @@ QAction* UiFrame::addWidget(QWidget* widget, QString name)
     if (name == QStringLiteral("模型管理"))
         m_modelDockWidget = dockWidget;
     else if (name == QStringLiteral("设置"))
+    {
         m_settingsDockWidget = dockWidget;
+        if (widget)
+        {
+            connect(widget, &QWidget::windowTitleChanged, dockWidget,
+                    [dockWidget](const QString& title)
+                    {
+                        const QString clean = title.trimmed();
+                        const QString dockTitle =
+                            (clean.isEmpty() || clean == QStringLiteral("设置") ||
+                             clean == QStringLiteral("参数"))
+                                ? QStringLiteral("设置")
+                                : QStringLiteral("设置 · %1").arg(clean);
+                        dockWidget->setWindowTitle(dockTitle);
+                        if (QAction* toggleAct = dockWidget->toggleViewAction())
+                            toggleAct->setText(QStringLiteral("设置"));
+                    });
+        }
+    }
     else if (name == QStringLiteral("可视化"))
         m_visualDockWidget = dockWidget;
     else if (name == QStringLiteral("物理量"))
@@ -589,6 +642,19 @@ void UiFrame::setWidgetVisible(QWidget* widget, bool visible)
     dockWidget->toggleView(visible);
     if (visible)
         dockWidget->raise();
+}
+
+bool UiFrame::isWidgetVisible(QWidget* widget) const
+{
+    if (!widget)
+        return false;
+
+    QObject* dockObject = widget->property("uiFrameDockWidget").value<QObject*>();
+    auto* dockWidget = qobject_cast<ads::CDockWidget*>(dockObject);
+    if (!dockWidget)
+        return false;
+
+    return !dockWidget->isClosed();
 }
 
 void UiFrame::showWidgetInLogArea(QWidget* widget, QString name)
@@ -754,9 +820,14 @@ void UiFrame::setDockWidgetStyle()
             background: @manager@;
         }
 
+        ads--CDockContainerWidget {
+            padding: 3px;
+        }
+
         ads--CDockAreaWidget {
             background: @surface@;
             border: 1px solid @border@;
+            border-radius: 4px;
         }
 
         ads--CDockAreaWidget[focused="true"] {
@@ -766,7 +837,7 @@ void UiFrame::setDockWidgetStyle()
         QSplitter::handle {
             width: 3px;
             height: 3px;
-            background: @splitter@;
+            background: transparent;
         }
 
         QSplitter::handle:hover {
@@ -855,28 +926,32 @@ void UiFrame::updateAreaTabStyle(ads::CDockAreaWidget* area)
             background: @surfaceAlt@;
             border: none;
             border-bottom: 1px solid @border@;
-            min-height: 31px;
-            max-height: 31px;
+            border-top-left-radius: 3px;
+            border-top-right-radius: 3px;
+            min-height: 30px;
+            max-height: 30px;
         }
 
         ads--CDockAreaTitleBar ads--CTitleBarButton {
             background: transparent;
-            border: none;
-            border-radius: 2px;
-            min-width: 21px;
-            min-height: 21px;
-            max-width: 21px;
-            max-height: 21px;
-            margin: 5px 2px;
+            border: 1px solid transparent;
+            border-radius: 3px;
+            min-width: 22px;
+            min-height: 22px;
+            max-width: 22px;
+            max-height: 22px;
+            margin: 4px 2px;
             padding: 3px;
         }
 
         ads--CDockAreaTitleBar ads--CTitleBarButton:hover {
             background: @hover@;
+            border-color: @border@;
         }
 
         ads--CDockAreaTitleBar ads--CTitleBarButton:pressed {
             background: @pressed@;
+            border-color: @borderStrong@;
         }
 
         ads--CDockAreaTitleBar #dockAreaCloseButton {
@@ -940,13 +1015,17 @@ void UiFrame::updateAreaTabStyle(ads::CDockAreaWidget* area)
         titleStyle += QString::fromUtf8(R"(
             ads--CDockAreaTitleBar {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                            stop:0 #d4e6f9, stop:0.48 #bad5f2, stop:1 #9cc2ea);
-                border-bottom: 1px solid #6b96c7;
+                                            stop:0 #dfecfa, stop:1 #cde0f5);
+                border-bottom: 1px solid #8eb4da;
             }
         )");
     }
 
     titleBar->setStyleSheet(themedStyle(titleStyle, c));
+    if (auto* tabsMenuBtn = titleBar->findChild<QAbstractButton*>(QStringLiteral("tabsMenuButton")))
+    {
+        tabsMenuBtn->setVisible(!isSingle);
+    }
 
     auto* tabBar = titleBar->tabBar();
     if (!tabBar)
@@ -962,10 +1041,10 @@ void UiFrame::updateAreaTabStyle(ads::CDockAreaWidget* area)
             color: @text@;
             background: transparent;
             border: none;
-            min-height: 30px;
-            max-height: 30px;
+            min-height: 29px;
+            max-height: 29px;
             margin: 0px;
-            padding: 0px 11px;
+            padding: 0px 10px;
         }
 
         ads--CDockWidgetTab QLabel#dockWidgetTabLabel,
@@ -974,14 +1053,13 @@ void UiFrame::updateAreaTabStyle(ads::CDockAreaWidget* area)
         ads--CDockWidgetTab[focused="true"] QLabel#dockWidgetTabLabel {
             color: @text@;
             background: transparent;
-            font-family: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "Segoe UI";
-            font-size: 9.5pt;
+            font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "微软雅黑", sans-serif;
+            font-size: 10pt;
             font-weight: 600;
         }
     )"), c);
 
-    // 多标签停靠区采用轻量的“文字 + 下划线”样式。旧样式中的渐变块、
-    // 右侧竖线和整块白色选中背景会让合并后的标签显得厚重、割裂。
+    // 多标签停靠区采用克制的“文字 + 齐底 2px 强调线”样式，干练无台阶。
     QString multiTabStyle = themedStyle(QString::fromUtf8(R"(
         ads--CDockWidgetTab {
             color: @secondaryText@;
@@ -989,16 +1067,16 @@ void UiFrame::updateAreaTabStyle(ads::CDockAreaWidget* area)
             border: none;
             border-bottom: 2px solid transparent;
             border-radius: 0px;
-            min-height: 30px;
-            max-height: 30px;
+            min-height: 29px;
+            max-height: 29px;
             margin: 0px;
-            padding: 0px 14px;
+            padding: 0px 13px;
         }
 
         ads--CDockWidgetTab:hover {
             color: @accent@;
             background: @hover@;
-            border-bottom-color: @border@;
+            border-bottom-color: transparent;
         }
 
         ads--CDockWidgetTab[focused="true"] {
@@ -1014,9 +1092,9 @@ void UiFrame::updateAreaTabStyle(ads::CDockAreaWidget* area)
         ads--CDockWidgetTab QLabel#dockWidgetTabLabel {
             color: @secondaryText@;
             background: transparent;
-            font-family: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "Segoe UI";
-            font-size: 9pt;
-            font-weight: 500;
+            font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "微软雅黑", sans-serif;
+            font-size: 10pt;
+            font-weight: 400;
         }
 
         ads--CDockWidgetTab:hover QLabel#dockWidgetTabLabel {
@@ -1054,10 +1132,10 @@ void UiFrame::applyThemeToUi()
 
     if (m_ribbon)
     {
-        m_ribbon->setTabBarBaseLineColor(QColor(c.borderStrong));
+        m_ribbon->setTabBarBaseLineColor(QColor(c.border));
         m_ribbon->setStyleSheet(themedStyle(QString::fromUtf8(R"(
             SARibbonBar#geoCaeRibbonBar {
-                background: @surface@;
+                background: @surfaceAlt@;
                 border: none;
                 border-bottom: 1px solid @border@;
             }
@@ -1093,6 +1171,14 @@ void UiFrame::applyThemeToUi()
                 border-radius: 0px;
             }
 
+            SARibbonBar#geoCaeRibbonBar SARibbonSeparatorWidget {
+                background: @border@;
+                border: none;
+                min-width: 1px;
+                max-width: 1px;
+                margin: 10px 3px;
+            }
+
             SARibbonBar#geoCaeRibbonBar SARibbonCategoryScrollButton,
             SARibbonBar#geoCaeRibbonBar SARibbonButtonGroupWidget {
                 color: @text@;
@@ -1103,21 +1189,31 @@ void UiFrame::applyThemeToUi()
             SARibbonBar#geoCaeRibbonBar QToolButton {
                 color: @text@;
                 background: transparent;
-                border: none;
+                border: 1px solid transparent;
                 border-radius: 4px;
-                padding: 3px 6px;
-                margin: 1px;
+                padding: 4px 10px;
+                margin: 2px 3px;
+                font-size: 9.5pt;
+                font-weight: 400;
             }
 
             SARibbonBar#geoCaeRibbonBar QToolButton:hover {
                 color: @accent@;
                 background: @hover@;
+                border-color: @border@;
             }
 
             SARibbonBar#geoCaeRibbonBar QToolButton:pressed,
             SARibbonBar#geoCaeRibbonBar QToolButton:checked {
                 color: @accent@;
                 background: @pressed@;
+                border-color: @borderStrong@;
+            }
+
+            SARibbonBar#geoCaeRibbonBar QToolButton:disabled {
+                color: @secondaryText@;
+                background: transparent;
+                border-color: transparent;
             }
 
             SARibbonBar#geoCaeRibbonBar QToolButton::menu-button {
@@ -1145,28 +1241,31 @@ void UiFrame::applyThemeToUi()
                 }
 
                 QTabBar::tab {
-                    color: @text@;
+                    color: @secondaryText@;
                     background: transparent;
-                    border: none;
-                    border-radius: 0px;
+                    border: 1px solid transparent;
+                    border-bottom: none;
+                    border-top-left-radius: 4px;
+                    border-top-right-radius: 4px;
                     min-width: 0px;
-                    min-height: 30px;
-                    padding: 0px 10px;
-                    margin: 0px;
-                    font-size: 10.5pt;
+                    min-height: 28px;
+                    padding: 0px 13px;
+                    margin: 0px 1px;
+                    font-size: 10pt;
+                    font-weight: 400;
                 }
 
                 QTabBar::tab:hover:!selected {
-                    color: @accent@;
+                    color: @text@;
                     background: @hover@;
                 }
 
                 QTabBar::tab:selected {
                     color: @accent@;
                     background: @surface@;
-                    border-left: 1px solid @borderStrong@;
-                    border-top: 1px solid @borderStrong@;
-                    border-right: 1px solid @borderStrong@;
+                    border-left: 1px solid @border@;
+                    border-top: 2px solid @accent@;
+                    border-right: 1px solid @border@;
                     border-bottom: none;
                     margin-bottom: 0px;
                     font-weight: 600;
@@ -1177,20 +1276,30 @@ void UiFrame::applyThemeToUi()
             {
                 m_ribbon->setStyleSheet(m_ribbon->styleSheet() + QStringLiteral(
                     "SARibbonBar#geoCaeRibbonBar { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                    "stop:0 #bdd7f2, stop:1 #9bc0e8); border-bottom: 1px solid #6b96c7; }"
+                    "stop:0 #d4e6f8, stop:1 #c0d8f2); border-bottom: 1px solid #86add6; }"
                     "SARibbonBar#geoCaeRibbonBar QStackedWidget, "
                     "SARibbonBar#geoCaeRibbonBar QStackedWidget > QWidget, "
                     "SARibbonBar#geoCaeRibbonBar SARibbonCategory, "
                     "SARibbonBar#geoCaeRibbonBar SARibbonPannel { "
-                    "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #e5f1fc, stop:1 #c7ddf5); }"));
+                    "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #eef6fe, stop:1 #d9e9fa); }"
+                    "SARibbonBar#geoCaeRibbonBar SARibbonSeparatorWidget { background: #a4c3e2; }"));
                 categoryTabBar->setStyleSheet(categoryTabBar->styleSheet() + QStringLiteral(
-                    "QTabBar::tab { color: #0f3663; background: transparent; }"
-                    "QTabBar::tab:hover:!selected { color: #0b3a70; background: #cfe3f8; }"
-                    "QTabBar::tab:selected { color: #0e3d75; background: #e5f1fc; "
-                    "border-left: 1px solid #6b96c7; border-top: 1px solid #6b96c7; border-right: 1px solid #6b96c7; }"));
+                    "QTabBar::tab { color: #244a75; background: transparent; }"
+                    "QTabBar::tab:hover:!selected { color: #0e3a6e; background: #d6e7f9; }"
+                    "QTabBar::tab:selected { color: #0e3d75; background: #eef6fe; "
+                    "border-left: 1px solid #86add6; border-top: 2px solid #1e6bc0; border-right: 1px solid #86add6; }"));
             }
 
-
+            // 隐藏每个 Ribbon 页签最后一个分组右侧多余的悬空竖线（用样式置透明，避免布局重排时被 SARibbonCategoryLayout 重新 show()）
+            for (SARibbonCategory* cat : m_ribbon->categoryPages())
+            {
+                if (!cat)
+                    continue;
+                const auto seps = cat->findChildren<SARibbonSeparatorWidget*>(
+                    QString(), Qt::FindDirectChildrenOnly);
+                if (!seps.isEmpty() && seps.size() == cat->pannelList().size())
+                    seps.last()->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+            }
         }
 
         if (QAbstractButton* button = m_ribbon->applicationButton())
@@ -1200,10 +1309,10 @@ void UiFrame::applyThemeToUi()
                     color: #ffffff;
                     background: @file@;
                     border: none;
-                    border-radius: 0px;
+                    border-radius: 3px;
                     padding: 0px 15px;
-                    margin-top: 2px;
-                    font-size: 10.5pt;
+                    margin: 3px 6px 2px 6px;
+                    font-size: 10pt;
                     font-weight: 600;
                 }
 
@@ -1222,17 +1331,22 @@ void UiFrame::applyThemeToUi()
 
     }
 
-    const QString menuStyle = themedStyle(QString::fromUtf8(R"(
+    QString menuStyle = themedStyle(QString::fromUtf8(R"(
         QMenu {
             color: @text@;
             background: @surface@;
             border: 1px solid @border@;
+            border-radius: 5px;
             padding: 5px;
         }
 
+        QMenu::icon {
+            padding-left: 8px;
+        }
+
         QMenu::item {
-            min-height: 20px;
-            padding: 5px 30px 5px 25px;
+            min-height: 22px;
+            padding: 5px 20px 5px 26px;
             background: transparent;
             border: none;
             border-left: 3px solid transparent;
@@ -1254,7 +1368,18 @@ void UiFrame::applyThemeToUi()
             margin: 5px 8px;
             background: @border@;
         }
+
+        QMenu::right-arrow {
+            image: url(:/resources/style/@menuArrow@);
+            width: 11px;
+            height: 11px;
+            right: 6px;
+        }
     )"), c);
+    menuStyle.replace(QStringLiteral("@menuArrow@"),
+                      c.id == QStringLiteral("dark")
+                          ? QStringLiteral("chevron_right_light.svg")
+                          : QStringLiteral("chevron_right.svg"));
     for (QMenu* menu : findChildren<QMenu*>())
     {
         if (!menu)
@@ -1310,6 +1435,7 @@ void UiFrame::updateThemeActionChecks()
 
 void UiFrame::updateThemedActionIcons()
 {
+    ThemedIcon::clearCache();
     const QList<QAction*> actions = findChildren<QAction*>();
     for (QAction* action : actions)
     {
@@ -1318,6 +1444,11 @@ void UiFrame::updateThemedActionIcons()
         const QString path = action->property("themeIconPath").toString();
         if (!path.isEmpty())
             action->setIcon(themedIcon(path));
+    }
+    for (QWidget* w : QApplication::allWidgets())
+    {
+        if (w && w->isVisible())
+            w->update();
     }
 }
 
@@ -1466,7 +1597,7 @@ void UiFrame::arrangeDefaultDockLayout()
 
     // Initial proportions follow the current font; users remain free to resize.
     const QFontMetrics metrics(font());
-    const int modelWidth=metrics.horizontalAdvance(QStringLiteral("地质模型 / 分析工况"))+2*metrics.height();
+    const int modelWidth=metrics.horizontalAdvance(QStringLiteral("地质模型 / 分析工况示例"))+4*metrics.height();
     const int settingsWidth=metrics.horizontalAdvance(QStringLiteral("参考参数 / 单位 -000000.000000"))+4*metrics.height();
     m_dockManager->setSplitterSizes(modelArea, {modelWidth,settingsWidth,3*settingsWidth});
     const int outputHeight=6*metrics.lineSpacing();
@@ -1481,7 +1612,6 @@ void UiFrame::arrangeDefaultDockLayout()
 
 void UiFrame::initSARibbon()
 {
-    SARibbonBar::initHighDpi();
     setWindowTitle(QStringLiteral("POWERCHINA-GEOCAE"));
 
     auto* ribbon = new RibbonTabGapBar(this);
@@ -1664,7 +1794,7 @@ void UiFrame::buildRibbonTabs()
                 makeAction(this, ":/resources/menu/minimal/polygon.svg", "&多边形");
 
             profileMenu->addAction(actSketch);
-            auto* actTerrain = makeAction(this, ":/resources/menu/minimal/analysis-slope.svg", "等高线地形");
+            auto* actTerrain = makeAction(this, ":/resources/menu/geometry/terrain.svg", "等高线地形");
             actTerrain->setToolTip("导入带高程的等高线，构建三维地形面");
             profileMenu->addAction(actTerrain);
             bindEvent(this, actTerrain, PublicConstants::kActionGeomTerrainSurface);
@@ -1684,14 +1814,14 @@ void UiFrame::buildRibbonTabs()
             bindEvent(this, actProfilePolygon, PublicConstants::kActionGeomCreatePlanarPolygon);
 
             auto* actTemplateMain =
-                makeAction(this, ":/resources/menu/minimal/analysis-slope.svg", "模板");
+                makeAction(this, ":/resources/menu/geometry/template.svg", "模板");
             actTemplateMain->setToolTip("创建重力坝、土石坝、边坡或洞室模板");
             auto* templateMenu = new SARibbonMenu(this);
 
             auto* actGravityDam =
                 makeAction(this, ":/resources/menu/minimal/analysis-dam.svg", "&重力坝");
             auto* actEarthRockfillDam =
-                makeAction(this, ":/resources/menu/minimal/mat-soil-eb.svg", "&土石坝");
+                makeAction(this, ":/resources/menu/geometry/dam-earth.svg", "&土石坝");
             auto* actSlopeTemplate =
                 makeAction(this, ":/resources/menu/minimal/analysis-slope.svg", "&边坡");
             auto* actCavernTemplate =
@@ -1731,14 +1861,16 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(panel, actBuildMain, 3);
 
             auto* actModifyMain = makeAction(this, ":/resources/menu/geometry/fillet.svg", "修饰");
-            actModifyMain->setToolTip("圆角、倒角及分割");
+            actModifyMain->setToolTip("圆角、倒角、分割及缝合");
             auto* modifyMenu = new SARibbonMenu(this);
             auto* actFillet = makeAction(this, ":/resources/menu/geometry/fillet.svg", "&圆角");
             auto* actChamfer = makeAction(this, ":/resources/menu/geometry/chamfer.svg", "&倒角");
             auto* actSplit = makeAction(this, ":/resources/menu/geometry/split.svg", "&分割");
+            auto* actSew = makeAction(this, ":/resources/menu/geometry/sew.svg", "&缝合");
             modifyMenu->addAction(actFillet);
             modifyMenu->addAction(actChamfer);
             modifyMenu->addAction(actSplit);
+            modifyMenu->addAction(actSew);
             actModifyMain->setMenu(modifyMenu);
             addActionToPanel(panel, actModifyMain, 3);
 
@@ -1762,6 +1894,7 @@ void UiFrame::buildRibbonTabs()
             bindEvent(this, actChamfer, PublicConstants::kActionGeomAddChamfer);
             bindEvent(this, actFillet, PublicConstants::kActionGeomAddFillet);
             bindEvent(this, actSplit, PublicConstants::kActionGeomAddSplit);
+            bindEvent(this, actSew, PublicConstants::kActionGeomAddSew);
             bindEvent(this, actFuse, PublicConstants::kActionGeomFuse);
             bindEvent(this, actCut, PublicConstants::kActionGeomCut);
             bindEvent(this, actCommon, PublicConstants::kActionGeomCommon);
@@ -1843,8 +1976,8 @@ void UiFrame::buildRibbonTabs()
             auto* actVolume = makeAction(this, ":/resources/menu/minimal/mesh-vol.svg", "体网格设置");
             auto* actFace = makeAction(this, ":/resources/menu/minimal/mesh-face.svg", "面网格设置");
             auto* actEdge = makeAction(this, ":/resources/menu/minimal/mesh-edge.svg", "边网格设置");
-            auto* actSweep = makeAction(this, ":/resources/menu/geometry/sweep.svg", "扫掠网格");
-            auto* actPartition = makeAction(this, ":/resources/menu/minimal/mesh-vol.svg", "扫掠分块");
+            auto* actSweep = makeAction(this, ":/resources/menu/minimal/mesh-sweep.svg", "扫掠网格");
+            auto* actPartition = makeAction(this, ":/resources/menu/minimal/mesh-partition.svg", "扫掠分块");
             addActionToPanel(panel, actVolume, 2);
             addActionToPanel(panel, actFace, 2);
             addActionToPanel(panel, actEdge, 2);
@@ -1866,11 +1999,15 @@ void UiFrame::buildRibbonTabs()
             auto* actBarElements =
                 makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "&锚杆");
             auto* barMenu = new QMenu(this);
-            auto* actNewBarPlacement = barMenu->addAction(tr("新建锚杆布置"));
+            auto* actNewBarPlacement =
+                barMenu->addAction(themedIcon(QStringLiteral(":/resources/actions/act-add.svg")),
+                                   tr("新建锚杆布置"));
+            actNewBarPlacement->setProperty("themeIconPath",
+                                            QStringLiteral(":/resources/actions/act-add.svg"));
             actBarElements->setMenu(barMenu);
             actBarElements->setToolTip(tr("打开上次的锚杆布置；用下拉菜单新建布置。"));
             auto* actMeshGrouping =
-                makeAction(this, ":/resources/menu/minimal/mesh-edit.svg", "&网格分组");
+                makeAction(this, ":/resources/menu/minimal/mesh-group.svg", "&网格分组");
             auto* actQuality =
                 makeAction(this, ":/resources/menu/minimal/mesh-quality.svg", "&质量检查");
 
@@ -1914,9 +2051,9 @@ void UiFrame::buildRibbonTabs()
             auto* actSoilEb =
                 makeAction(this, ":/resources/menu/minimal/mat-soil-eb.svg", "E-B本构");
             auto* actMohrCoulomb =
-                makeAction(this, ":/resources/menu/minimal/mat-dagangshan.svg", "摩尔-库仑本构");
+                makeAction(this, ":/resources/menu/minimal/mat-mohr-coulomb.svg", "摩尔-库仑本构");
             auto* actHoekBrown =
-                makeAction(this, ":/resources/menu/minimal/mat-dagangshan.svg", "霍克-布朗本构");
+                makeAction(this, ":/resources/menu/minimal/mat-hoek-brown.svg", "霍克-布朗本构");
             auto* actSoilEmu =
                 makeAction(this, ":/resources/menu/minimal/mat-soil-emu.svg", "E-μ本构");
             auto* actSoilEmuCrush =
@@ -1926,7 +2063,7 @@ void UiFrame::buildRibbonTabs()
             auto* actKg =
                 makeAction(this, ":/resources/menu/minimal/mat-kg.svg", "K-G本构");
             auto* actDp =
-                makeAction(this, ":/resources/menu/minimal/mat-dagangshan.svg", "Drucker–Prager本构");
+                makeAction(this, ":/resources/menu/minimal/mat-drucker-prager.svg", "Drucker–Prager本构");
             auto* actHjp =
                 makeAction(this, ":/resources/menu/minimal/mat-hjp.svg", "围岩开挖模型");
             auto* actDynamic =
@@ -2174,11 +2311,11 @@ void UiFrame::buildRibbonTabs()
             auto* actXY =
                 makeAction(this, ":/resources/menu/minimal/post-curve.svg", "&曲线");
             auto* actComparison =
-                makeAction(this, ":/resources/menu/minimal/post-curve.svg", "工况对比");
+                makeAction(this, ":/resources/menu/minimal/post-comparison.svg", "工况对比");
             auto* actProbe =
-                makeAction(this, ":/resources/menu/minimal/post-config.svg", "&点探针");
+                makeAction(this, ":/resources/menu/minimal/post-probe.svg", "&点探针");
             auto* actExport =
-                makeAction(this, ":/resources/menu/minimal/app-save.svg", "&数据导出");
+                makeAction(this, ":/resources/menu/minimal/post-export.svg", "&数据导出");
 
             addActionToPanel(panel, actIso, 3);
             addActionToPanel(panel, actIsoS, 3);
@@ -2217,9 +2354,11 @@ void UiFrame::buildRibbonTabs()
         {
             auto* panel = cate->addPannel(QStringLiteral("布局"));
             auto* actShowAll =
-                makeAction(this, ":/resources/menu/concept/view-show-all.svg", "显示全部窗口");
+                makeAction(this, ":/resources/menu/concept/view-show-all.svg", "全部窗口");
+            actShowAll->setToolTip(QStringLiteral("显示全部停靠窗口"));
             auto* actReset =
-                makeAction(this, ":/resources/menu/concept/view-reset-layout.svg", "恢复默认布局");
+                makeAction(this, ":/resources/menu/concept/view-reset-layout.svg", "重置布局");
+            actReset->setToolTip(QStringLiteral("恢复默认窗口布局"));
 
             addActionToPanel(panel, actShowAll, 3);
             addActionToPanel(panel, actReset, 3);
@@ -2232,15 +2371,22 @@ void UiFrame::buildRibbonTabs()
         {
             auto* panel = cate->addPannel(QStringLiteral("界面"));
             auto* actTheme =
-                makeAction(this, ":/resources/menu/concept/view-theme.svg", "界面主题");
+                makeAction(this, ":/resources/menu/concept/view-theme.svg", "主题");
+            actTheme->setToolTip(QStringLiteral("切换界面主题（浅灰 / 深蓝 / 暗色）"));
             auto* themeMenu = new SARibbonMenu(this);
 
             m_themeActionGroup = new QActionGroup(this);
             m_themeActionGroup->setExclusive(true);
 
-            m_themeLightAction = themeMenu->addAction(QStringLiteral("浅灰"));
-            m_themeBlueAction = themeMenu->addAction(QStringLiteral("深蓝"));
-            m_themeDarkAction = themeMenu->addAction(QStringLiteral("暗色"));
+            m_themeLightAction = themeMenu->addAction(
+                ThemedIcon::swatchIcon(QColor("#f6f7f8"), QColor("#2f6f9f"), QColor("#bac5cc")),
+                QStringLiteral("浅灰"));
+            m_themeBlueAction = themeMenu->addAction(
+                ThemedIcon::swatchIcon(QColor("#dfecfa"), QColor("#1e6bc0"), QColor("#709bcb")),
+                QStringLiteral("深蓝"));
+            m_themeDarkAction = themeMenu->addAction(
+                ThemedIcon::swatchIcon(QColor("#242b32"), QColor("#6aa6d1"), QColor("#596672")),
+                QStringLiteral("暗色"));
 
             const QList<QPair<QAction*, QString>> themeActions = {
                 {m_themeLightAction, QStringLiteral("light")},

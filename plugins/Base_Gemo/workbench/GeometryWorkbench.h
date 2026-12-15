@@ -160,6 +160,7 @@ class GeometryWorkbench : public QObject, public PreProcessingService
     void newFilletWidget(const QString& sourceUuid = QString());
     void newChamferWidget(const QString& sourceUuid = QString());
     void newSplitWidget(const QString& sourceUuid = QString(), const QString& toolUuid = QString());
+    void newSewWidget(const QStringList& sourceUuids = {});
     bool exportGeom();
 
     // 非建模工具：不写入模型树，用于检查、修复和测量。

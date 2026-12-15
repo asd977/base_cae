@@ -1,4 +1,6 @@
 ﻿#include "GeoStressFitFacePage.h"
+#include "BoundarySelectionFeedback.h"
+#include "LoadArrowPreview.h"
 
 #include <PublicConstants.h>
 #include <PublicVariables.h>
@@ -14,11 +16,13 @@
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QHBoxLayout>
 #include <QLineEdit>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTimer>
 
 #include "PickManager.h"
 #include "ui_GeoStressFitFacePage.h"
@@ -96,7 +100,10 @@ static MeshTagSet findBoundarySet(MeshModuleControllerService* meshSvc, const Me
 GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
     : BasePage("GeoStressFitFacePage"), ui(new Ui::GeoStressFitFacePage)
 {
+    Q_UNUSED(parent);
     ui->setupUi(this);
+    ui->boxSelectHintLabel->setWordWrap(true);
+    ui->boxSelectHintLabel->setProperty("secondary", true);
 
     // 梯形边界最常见的是对一个完整平面施加荷载。复用 PickManager 的面拾取，
     // 单击一个小网格面后自动扩展为当前可见表面中的同一连续共面区域；
@@ -105,17 +112,60 @@ GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
     m_wholeFaceCheckBox->setChecked(true);
     m_wholeFaceCheckBox->setToolTip(
         QStringLiteral("单击任意一个网格面时，自动选择与它连续且共面的整片表面；框选仍按框内网格面选择。"));
-    m_selectionStatusLabel = new QLabel(this);
+
+    auto* statusRow = new QWidget(this);
+    auto* statusLayout = new QHBoxLayout(statusRow);
+    statusLayout->setContentsMargins(0, 0, 0, 0);
+    statusLayout->setSpacing(8);
+    m_selectionStatusLabel = new QLabel(statusRow);
     m_selectionStatusLabel->setWordWrap(true);
-    m_selectionStatusLabel->setText(QStringLiteral("尚未选择边界。"));
+    m_selectionStatusLabel->setProperty("secondary", true);
+    m_selectionStatusLabel->setText(QStringLiteral("尚未选择网格面"));
+    m_clearSelectionBtn = new QPushButton(QStringLiteral("清空选区"), statusRow);
+    m_clearSelectionBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_clearSelectionBtn->setEnabled(false);
+    m_clearSelectionBtn->setToolTip(QStringLiteral("清空当前梯形荷载所选的网格面或网格边。"));
+    statusLayout->addWidget(m_selectionStatusLabel, 1);
+    statusLayout->addWidget(m_clearSelectionBtn, 0, Qt::AlignRight | Qt::AlignVCenter);
+
+    m_showPreviewCheckBox = new QCheckBox(QStringLiteral("显示荷载方向预览"), this);
+    m_showPreviewCheckBox->setChecked(true);
+    m_showPreviewCheckBox->setToolTip(
+        QStringLiteral("在三维视图中按 p = ρg·max(H-z, 0) + p₀ 绘制梯度荷载方向箭头。"));
+
     if (ui->contentLayout)
     {
-        ui->contentLayout->insertWidget(0, m_selectionStatusLabel);
+        ui->contentLayout->insertWidget(0, statusRow);
         ui->contentLayout->insertWidget(0, m_wholeFaceCheckBox);
+        ui->contentLayout->addWidget(m_showPreviewCheckBox);
     }
+
+    m_previewTimer = new QTimer(this);
+    m_previewTimer->setSingleShot(true);
+    m_previewTimer->setInterval(60);
+    connect(m_previewTimer, &QTimer::timeout, this, &GeoStressFitFacePage::updateArrowPreview);
 
     // 默认值：2D 默认选边，3D 默认选面（用户仍可改）
     ensureDefaultPickTarget();
+
+    connect(m_clearSelectionBtn, &QPushButton::clicked, this,
+            [this]()
+            {
+                PickManager& pm = PickManager::instance();
+                const PickMode mode = decidePickMode();
+                pm.clearSelection(getPageType(), m_uuid, mode);
+                pm.clearPreviewSelection(getPageType(), m_uuid, mode);
+                refreshSelectionSummary();
+                updateArrowPreview();
+            });
+    connect(m_showPreviewCheckBox, &QCheckBox::toggled, this,
+            [this](bool) { updateArrowPreview(); });
+
+    const auto onParamChanged = [this]() { scheduleArrowPreview(); };
+    connect(ui->spinHeight, qOverload<double>(&QDoubleSpinBox::valueChanged), this, onParamChanged);
+    connect(ui->spinRou, qOverload<double>(&QDoubleSpinBox::valueChanged), this, onParamChanged);
+    connect(ui->spinPgrout, qOverload<double>(&QDoubleSpinBox::valueChanged), this, onParamChanged);
+    connect(ui->comboIdir, qOverload<int>(&QComboBox::currentIndexChanged), this, onParamChanged);
 
     connect(ui->radionButtonEdge, &QRadioButton::toggled, this,
             &GeoStressFitFacePage::onPickTargetChanged);
@@ -128,13 +178,23 @@ GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
             [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
             {
                 if (domain == getPageType() && uuid == m_uuid && mode == m_activeMode)
+                {
                     refreshSelectionSummary();
+                    scheduleArrowPreview();
+                }
             });
 }
 
 GeoStressFitFacePage::~GeoStressFitFacePage()
 {
+    m_pageActive = false;
+    LoadArrowPreview::clear(previewPropId(), false);
     delete ui;
+}
+
+QString GeoStressFitFacePage::previewPropId() const
+{
+    return QStringLiteral("physical.load.preview.trapezoid.%1").arg(m_uuid);
 }
 
 void GeoStressFitFacePage::ensureDefaultPickTarget()
@@ -159,6 +219,7 @@ PickMode GeoStressFitFacePage::decidePickMode() const
 
 void GeoStressFitFacePage::beforeLoad()
 {
+    m_pageActive = true;
     ensureDefaultPickTarget();
     m_activeMode = decidePickMode();
 
@@ -173,6 +234,7 @@ void GeoStressFitFacePage::beforeLoad()
     if (m_wholeFaceCheckBox)
         m_wholeFaceCheckBox->setVisible(pickFace());
     refreshSelectionSummary();
+    updateArrowPreview();
 
     // 1) 先刷新下拉框内容（按当前模式：Edge / Face）
     refreshGroupCombo();
@@ -244,6 +306,7 @@ void GeoStressFitFacePage::refreshGroupCombo()
         ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, false), QVariant::fromValue(set.key));
     }
     ui->comboBoxGroup->blockSignals(false);
+    PhysicalFieldUi::updateGroupControlsAvailability(ui->comboBoxGroup, ui->btnBatchAdd);
 }
 
 
@@ -302,6 +365,10 @@ void GeoStressFitFacePage::onGroupComboChanged(int idx)
 
 void GeoStressFitFacePage::beforeUnload()
 {
+    m_pageActive = false;
+    if (m_previewTimer)
+        m_previewTimer->stop();
+    LoadArrowPreview::clear(previewPropId(), false);
     PickManager::instance().deactivate(getPageType(), m_uuid, m_activeMode);
 }
 
@@ -381,18 +448,48 @@ void GeoStressFitFacePage::refreshSelectionSummary()
         pm.getIdList(getPageType(), m_uuid, mode, GridKind::Line).size();
     const int total = solidCount + lineCount;
 
+    if (m_clearSelectionBtn)
+        m_clearSelectionBtn->setEnabled(total > 0);
+
     if (mode == PickMode::Face)
     {
-        m_selectionStatusLabel->setText( total > 0
-            ? QStringLiteral("已选择 %1 个网格面。可继续单击、框选或取消选择。").arg(total)
-            : QStringLiteral("请选择荷载作用面；勾选“点选整面”后，单击一个小面即可选择整片共面区域。"));
+        m_selectionStatusLabel->setText(
+            total > 0 ? QStringLiteral("已选择 %1 个网格面").arg(total)
+                      : QStringLiteral("尚未选择网格面"));
     }
     else
     {
-        m_selectionStatusLabel->setText(total > 0
-            ? QStringLiteral("已选择 %1 条网格边。可继续单击、框选或取消选择。").arg(total)
-            : QStringLiteral("请选择荷载作用边。"));
+        m_selectionStatusLabel->setText(
+            total > 0 ? QStringLiteral("已选择 %1 条网格边").arg(total)
+                      : QStringLiteral("尚未选择网格边"));
     }
+    m_selectionStatusLabel->setProperty("secondary", total == 0);
+    m_selectionStatusLabel->style()->unpolish(m_selectionStatusLabel);
+    m_selectionStatusLabel->style()->polish(m_selectionStatusLabel);
+}
+
+void GeoStressFitFacePage::scheduleArrowPreview()
+{
+    if (m_pageActive && m_previewTimer)
+        m_previewTimer->start();
+}
+
+void GeoStressFitFacePage::updateArrowPreview()
+{
+    if (!m_pageActive || !m_showPreviewCheckBox || !m_showPreviewCheckBox->isChecked())
+    {
+        LoadArrowPreview::clear(previewPropId(), m_pageActive);
+        return;
+    }
+    int vAxis = 2;
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        vAxis = meshSvc->verticalAxis();
+    if (PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt() == 2)
+        vAxis = 2;
+    LoadArrowPreview::showTrapezoidalPreview(
+        previewPropId(), QStringLiteral("梯形荷载方向预览"),
+        getPageType(), m_uuid, decidePickMode(),
+        idir(), height(), rou(), pgrout(), vAxis);
 }
 
 QString GeoStressFitFacePage::fname() const

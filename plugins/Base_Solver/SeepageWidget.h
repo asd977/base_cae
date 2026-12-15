@@ -13,6 +13,7 @@ namespace Ui
 class SeepageWidget;
 }
 
+class QPushButton;
 class SeepageBoundaryPage;
 
 class SeepageWidget : public BasePage
@@ -49,6 +50,7 @@ class SeepageWidget : public BasePage
     void computeRequested();
     void stopRequested();
     void requirementsChanged();
+    void navigateToBoundaryRequested(const QString& pageType);
 
   private slots:
     void onComputeClicked();
@@ -63,6 +65,8 @@ class SeepageWidget : public BasePage
     void syncBoundaryTransientSettings();
 
     Ui::SeepageWidget* ui;
+    QPushButton* m_btnNaturalSurface = nullptr;
+    QPushButton* m_btnDrainWell = nullptr;
     SeepageBoundaryPage* upstreamBoundaryPage_ = nullptr;
     SeepageBoundaryPage* downstreamBoundaryPage_ = nullptr;
 

@@ -505,6 +505,16 @@ GeoStressSideFacePage::GeoStressSideFacePage(QWidget* parent)
                     schedulePressurePreview();
                 }
             });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain == pickDomain() && uuid == m_uuid && ui->pickEnableCheckBox &&
+                    ui->pickEnableCheckBox->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(ui->pickEnableCheckBox);
+                    ui->pickEnableCheckBox->setChecked(enabled);
+                }
+            });
 }
 
 GeoStressSideFacePage::~GeoStressSideFacePage()
@@ -548,7 +558,7 @@ void GeoStressSideFacePage::beforeUnload()
         m_pressurePreviewTimer->stop();
     clearPressurePreview();
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
-    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, true);
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().deactivate(pickDomain(), m_uuid, currentPickMode());
 }
 
@@ -855,12 +865,8 @@ void GeoStressSideFacePage::refreshGroupCombo()
     const bool selectFaces = currentPickMode() == PickMode::Face;
     ui->selectionGroup->setTitle(selectFaces ? QStringLiteral("网格面选择")
                                               : QStringLiteral("网格边选择"));
-    ui->pickHintLabel->setText(
-        selectFaces
-            ? QStringLiteral("提示：Shift 框选网格面，Ctrl 取消选择。")
-            : QStringLiteral("提示：Shift 框选网格边，Ctrl 取消选择。"));
-    ui->pickEnableCheckBox->setText(selectFaces ? QStringLiteral("开启面点选")
-                                                 : QStringLiteral("开启边点选"));
+    ui->pickHintLabel->setText(QStringLiteral("Shift 拖拽框选，Ctrl 拖拽取消选择"));
+    ui->pickEnableCheckBox->setText(QStringLiteral("开启点选"));
 
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshSvc || !ui->groupCombo)
@@ -879,6 +885,10 @@ void GeoStressSideFacePage::refreshGroupCombo()
         ui->groupCombo->addItem(boundaryDisplayText(meshSvc, set), QVariant::fromValue(set.key));
     }
     ui->groupCombo->blockSignals(false);
+    const bool hasGroups = ui->groupCombo->count() > 0;
+    ui->groupCombo->setEnabled(hasGroups);
+    if (ui->batchAddButton)
+        ui->batchAddButton->setEnabled(hasGroups);
 }
 
 void GeoStressSideFacePage::schedulePressurePreview()

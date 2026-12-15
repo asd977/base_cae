@@ -55,10 +55,6 @@
 #include <QStringList>
 #include <QVector>
 #include <QLabel>
-#include <vtkPointSet.h>
-#include <QGroupBox>
-#include <QHBoxLayout>
-#include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
@@ -159,7 +155,12 @@ NephogramSettingWidget::NephogramSettingWidget(VisualWidgetService* postProcessi
     m_preparationStatus=new QLabel(QStringLiteral("正在准备结果显示…"),this);
     m_preparationStatus->setObjectName(QStringLiteral("postPreparationStatus"));
     m_preparationStatus->setWordWrap(true);m_preparationStatus->hide();
-    if(auto* layout=qobject_cast<QVBoxLayout*>(this->layout()))layout->insertWidget(0,m_preparationStatus);
+    if(ui->contentLayout) ui->contentLayout->insertWidget(0,m_preparationStatus);
+    m_emptyHintLabel = new QLabel(QStringLiteral("暂无可用计算结果，请先运行分析或导入结果文件。"), ui->dataGroupBox);
+    m_emptyHintLabel->setProperty("secondary", true);
+    m_emptyHintLabel->setWordWrap(true);
+    if (ui->dataGridLayout)
+        ui->dataGridLayout->addWidget(m_emptyHintLabel, 6, 0, 1, 2);
     m_surfacePipeline=new PostSurfacePipeline(this);
     m_surfacePipeline->stateChanged=[this]{updatePreparationStatus();};
     m_surfacePipeline->ready=[this](const PostPreparedSurface& result) {
@@ -169,65 +170,6 @@ NephogramSettingWidget::NephogramSettingWidget(VisualWidgetService* postProcessi
         else refreshCurrentVisualization();
         updatePreparationStatus();
     };
-    // 快捷变形显示与色标锁定栏
-    {
-        auto* quickBox = new QGroupBox(QStringLiteral("变形显示与色标快捷控制"), this);
-        auto* qv = new QVBoxLayout(quickBox);
-        qv->setContentsMargins(8, 6, 8, 6);
-        qv->setSpacing(6);
-
-        auto* warpRow = new QHBoxLayout();
-        m_warpCheck = new QCheckBox(QStringLiteral("变形云图"), quickBox);
-        m_warpScaleSpin = new QDoubleSpinBox(quickBox);
-        m_warpScaleSpin->setRange(0.0, 1.0e6);
-        m_warpScaleSpin->setDecimals(2);
-        m_warpScaleSpin->setValue(10.0);
-        m_warpScaleSpin->setPrefix(QStringLiteral("放大 "));
-        m_warpScaleSpin->setSuffix(QStringLiteral("x"));
-        m_warpScaleSpin->setEnabled(false);
-        m_undeformedWireCheck = new QCheckBox(QStringLiteral("原网格线框"), quickBox);
-        m_undeformedWireCheck->setEnabled(false);
-        warpRow->addWidget(m_warpCheck);
-        warpRow->addWidget(m_warpScaleSpin, 1);
-        warpRow->addWidget(m_undeformedWireCheck);
-        qv->addLayout(warpRow);
-
-        m_lockColorRangeCheck = new QCheckBox(QStringLiteral("锁定当前色标极值（切换施工步不重算范围）"), quickBox);
-        qv->addWidget(m_lockColorRangeCheck);
-
-        if (auto* layout = qobject_cast<QVBoxLayout*>(this->layout()))
-            layout->addWidget(quickBox);
-
-        connect(m_warpCheck, &QCheckBox::toggled, this, [this](bool on) {
-            if (m_warpScaleSpin) m_warpScaleSpin->setEnabled(on);
-            if (m_undeformedWireCheck) m_undeformedWireCheck->setEnabled(on);
-            updateNephogram(currentScalarName());
-        });
-        connect(m_warpScaleSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) {
-            if (m_warpCheck && m_warpCheck->isChecked())
-                updateNephogram(currentScalarName());
-        });
-        connect(m_undeformedWireCheck, &QCheckBox::toggled, this, [this](bool) {
-            if (m_warpCheck && m_warpCheck->isChecked())
-                updateNephogram(currentScalarName());
-        });
-        connect(m_lockColorRangeCheck, &QCheckBox::toggled, this, [this](bool locked) {
-            if (m_currentArrayName.isEmpty()) return;
-            double lo = ui->rangeMinSpinBox->value();
-            double hi = ui->rangeMaxSpinBox->value();
-            PostFieldRangeStyle& rs = postFieldRangeStyle(m_currentArrayName, lo, hi);
-            rs.automatic = !locked;
-            if (locked)
-            {
-                rs.initialized = true;
-                rs.minimum = lo;
-                rs.maximum = hi;
-            }
-            const QSignalBlocker b(ui->autoRangeCheckBox);
-            ui->autoRangeCheckBox->setChecked(!locked);
-            updateNephogram(currentScalarName());
-        });
-    }
 
     // 色标、等值线和显示范围统一由“结果显示”窗口控制。
     ui->displayGroupBox->setVisible(false);
@@ -335,14 +277,17 @@ NephogramSettingWidget::NephogramSettingWidget(VisualWidgetService* postProcessi
             if (!property("postDisplayActive").toBool())
                 return;
             const QString reason = data.value(QStringLiteral("reason")).toString();
+            if (reason == QStringLiteral("hover-readout"))
+                return;
             if(reason==QStringLiteral("surface-normals") || reason==QStringLiteral("domain-filter")
                || reason==QStringLiteral("mesh-filter")) {
                 m_surfacePipeline->cancel();
                 if(!m_grid && !m_loadedFileName.isEmpty()) {readTecplot(m_loadedFileName);return;}
             }
             if(reason==QStringLiteral("surface-lighting")) {
-                applyPostSurfaceLighting(m_actor);
-                applyPostSurfaceLighting(m_belowThresholdActor);
+                const bool mono = postContourIsMonochrome();
+                applyPostMonochromeSurfaceStyle(m_actor, mono);
+                applyPostMonochromeSurfaceStyle(m_belowThresholdActor, mono);
                 if(m_visualService)m_visualService->render();
                 return;
             }
@@ -415,9 +360,7 @@ bool NephogramSettingWidget::applyThresholdDisplay(vtkUnstructuredGrid* grid, bo
         if(prepareOnly)return true;
         clearThresholdDisplay();m_visibleVolumeGrid=grid;
         m_retainedThresholdGrid=nullptr;m_belowThresholdGrid=nullptr;m_thresholdSource=nullptr;
-        vtkSmartPointer<vtkDataSet> shown = buildWarpedDisplayData(display);
-        m_mapper->SetInputData(shown ? shown.GetPointer() : display);
-        updateUndeformedWireframeOverlay(display);
+        m_mapper->SetInputData(display);
         return true;
     }
     if(m_thresholdSource!=grid || m_thresholdSourceTime!=grid->GetMTime()
@@ -433,11 +376,7 @@ bool NephogramSettingWidget::applyThresholdDisplay(vtkUnstructuredGrid* grid, bo
     if(!retained || (showBelow && !below))return false;
     if(prepareOnly)return true;
     clearThresholdDisplay();m_visibleVolumeGrid=m_retainedThresholdGrid;
-    {
-        vtkSmartPointer<vtkDataSet> shownRet = buildWarpedDisplayData(retained);
-        m_mapper->SetInputData(shownRet ? shownRet.GetPointer() : retained);
-        updateUndeformedWireframeOverlay(retained);
-    }
+    m_mapper->SetInputData(retained);
     if(!showBelow)return true;
     auto mapper = vtkSmartPointer<vtkDataSetMapper>::New();
     mapper->SetInputData(below);
@@ -446,12 +385,7 @@ bool NephogramSettingWidget::applyThresholdDisplay(vtkUnstructuredGrid* grid, bo
     configureMapper(mapper, m_currentArrayName, usePointData, range[0], range[1], lut);
     m_belowThresholdActor = vtkSmartPointer<vtkActor>::New();
     m_belowThresholdActor->SetMapper(mapper);
-    if (postContourStyle().enabled && postContourStyle().monochrome)
-    {
-        mapper->ScalarVisibilityOff();
-        m_belowThresholdActor->GetProperty()->SetColor(0.97, 0.97, 0.97);
-    }
-    applyPostSurfaceLighting(m_belowThresholdActor);
+    applyPostMonochromeSurfaceStyle(m_belowThresholdActor, postContourIsMonochrome());
     m_belowThresholdActor->GetProperty()->SetOpacity(1.0 - style.belowTransparency / 100.0);
     applyPostActorRepresentation(m_belowThresholdActor);
     addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("threshold-below")),
@@ -671,6 +605,7 @@ bool NephogramSettingWidget::syncScalarBarFromResolved(vtkUnstructuredGrid* disp
     applyStandardPostScalarBar(scalarBar);
     const QString legendTitle = resolvedPostScalarBarTitle(currentScalarDisplayName());
     m_visualService->setScalarBarTitle(legendTitle, false);
+    updatePostMonochromeTitleBadge(m_visualService, legendTitle, minV, maxV);
     scalarBar->Modified();
 
     // Mapper 的输入由 updateNephogram 统一切到域感知显示面；
@@ -1171,20 +1106,8 @@ void NephogramSettingWidget::updateNephogram(const QString& selectedScalarName,
     // 复用已准备好的完整显示面；透明度变化不重建外表面。
     if(!applyThresholdDisplay(displayGrid, usePointData))return;
     m_actor->SetMapper(m_mapper);
-    auto* surfaceProperty = m_actor->GetProperty();
-    const bool monochromeContours = postContourStyle().enabled && postContourStyle().monochrome;
-    if (monochromeContours)
-    {
-        m_mapper->ScalarVisibilityOff();
-        surfaceProperty->SetColor(0.97, 0.97, 0.97);
-    }
-    else
-    {
-        m_mapper->ScalarVisibilityOn();
-        surfaceProperty->SetColor(1.0, 1.0, 1.0);
-    }
+    applyPostMonochromeSurfaceStyle(m_actor, postContourIsMonochrome());
     applyPostActorRepresentation(m_actor);
-    applyPostSurfaceLighting(m_actor);
     ensureActorAttached();
     updateSurfaceOutline(m_retainedThresholdGrid ? m_retainedThresholdGrid.GetPointer() : displayGrid.GetPointer());
 
@@ -1192,6 +1115,9 @@ void NephogramSettingWidget::updateNephogram(const QString& selectedScalarName,
     double maxV = dataRange[1];
     resolvePostDisplayRange(selectedScalarName, dataRange[0], dataRange[1], minV, maxV);
     updateContourOverlay(selectedScalarName, usePointData, minV, maxV);
+    updatePostExtremaMarkers(m_visualService,
+                             m_mapper ? m_mapper->GetInput() : nullptr,
+                             selectedScalarName, usePointData);
 
     if(m_frameCameraOnReady && m_visualService && m_visualService->renderer()) {
         m_visualService->renderer()->ResetCamera();m_frameCameraOnReady=false;
@@ -1233,6 +1159,8 @@ void NephogramSettingWidget::initResultDirectoryOptions()
         ui->resultDirComboBox, groups,
         PostResultSelectionUtils::selectedAnalysisKey(ui->analysisComboBox),
         previousDir);
+    if (m_emptyHintLabel)
+        m_emptyHintLabel->setVisible(ui->analysisComboBox->count() == 0);
 }
 
 QString NephogramSettingWidget::selectedResultDirectoryPath() const
@@ -1385,6 +1313,8 @@ void NephogramSettingWidget::invalidateContourCache()
     m_contourCacheLevels = 0;
     m_contourCacheMin = 0.0;
     m_contourCacheMax = 0.0;
+    m_contourCacheTickMode = 0;
+    m_contourCacheTickStep = 0.0;
 }
 
 void NephogramSettingWidget::configureMapper(vtkDataSetMapper* mapper, const QString& scalarName,
@@ -1616,6 +1546,9 @@ void NephogramSettingWidget::updateContourOverlay(const QString& scalarName,
     if (!surface || surface->GetNumberOfPoints() <= 0 || surface->GetNumberOfCells() <= 0)
         return;
 
+    const int tickMode = postScalarBarStyle().tickMode;
+    const double tickStep = postScalarBarStyle().tickStep;
+
     const QByteArray scalarNameUtf8 = scalarName.toUtf8();
     const int levels = std::max(1, postContourStyle().levels);
     const vtkMTimeType surfaceMTime = surface->GetMTime();
@@ -1627,6 +1560,8 @@ void NephogramSettingWidget::updateContourOverlay(const QString& scalarName,
         m_contourCacheSurfaceMTime == surfaceMTime &&
         m_contourCacheScalarName == scalarName &&
         m_contourCacheLevels == levels &&
+        m_contourCacheTickMode == tickMode &&
+        (tickMode != 2 || std::abs(m_contourCacheTickStep - tickStep) <= 1.0e-12) &&
         std::abs(m_contourCacheMin - minV) <= cacheTol &&
         std::abs(m_contourCacheMax - maxV) <= cacheTol;
 
@@ -1685,6 +1620,13 @@ void NephogramSettingWidget::updateContourOverlay(const QString& scalarName,
             return;
         }
 
+        const QVector<double> contourValues = computePostContourLevels(minV, maxV, levels);
+        if (contourValues.isEmpty())
+        {
+            invalidateContourCache();
+            return;
+        }
+
         // 保持 VTK 官方常规管线：直接在显示 Surface 上 Contour。
         // 不再提前强制三角化；强制三角化会把 Quad 的插值人为固定到某条对角线，
         // 容易在鞍点附近出现小三角、尖折和不自然的短线。
@@ -1699,21 +1641,9 @@ void NephogramSettingWidget::updateContourOverlay(const QString& scalarName,
         contour->ComputeScalarsOn();
         // 同一张表面一次通常要生成多条等值线，ScalarTree 可减少重复单元搜索。
         contour->UseScalarTreeOn();
-        contour->SetNumberOfContours(levels);
-
-        if (levels == 1)
-        {
-            contour->SetValue(0, 0.5 * (minV + maxV));
-        }
-        else
-        {
-            // 不画 min/max 两端线，减少模型边界上的脏线。
-            for (int i = 0; i < levels; ++i)
-            {
-                const double t = double(i + 1) / double(levels + 1);
-                contour->SetValue(i, minV + (maxV - minV) * t);
-            }
-        }
+        contour->SetNumberOfContours(contourValues.size());
+        for (int i = 0; i < contourValues.size(); ++i)
+            contour->SetValue(i, contourValues.at(i));
 
         contour->Update();
 
@@ -1740,6 +1670,8 @@ void NephogramSettingWidget::updateContourOverlay(const QString& scalarName,
         m_contourCacheLevels = levels;
         m_contourCacheMin = minV;
         m_contourCacheMax = maxV;
+        m_contourCacheTickMode = tickMode;
+        m_contourCacheTickStep = tickStep;
     }
 
     vtkPolyData* contourData = m_contourDataCache;
@@ -1758,269 +1690,18 @@ void NephogramSettingWidget::updateContourOverlay(const QString& scalarName,
 
     m_contourActor->SetMapper(contourMapper);
     m_contourActor->PickableOff();
-
-    auto* contourProperty = m_contourActor->GetProperty();
-    contourProperty->LightingOff();
-    contourProperty->SetColor(0.10, 0.10, 0.10);
-    contourProperty->SetOpacity(1.0);
-    contourProperty->SetLineWidth(1.0);
+    applyPostContourLineStyle(m_contourActor);
     // 等值线只负责正常绘制；与云图面的共面关系由后处理视图级策略统一处理。
 
     addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("contour")),
                       m_contourActor, QStringLiteral("等值线"), false);
 
-    if (!postContourStyle().labels)
-        return;
-
-    vtkDataArray* contourScalars = contourData->GetPointData()
-                                       ? contourData->GetPointData()->GetArray(scalarNameUtf8.constData())
-                                       : nullptr;
-    if (!contourScalars)
-        return;
-
-    auto labelPoly = vtkSmartPointer<vtkPolyData>::New();
-    auto labelPts = vtkSmartPointer<vtkPoints>::New();
-    auto labelVals = vtkSmartPointer<vtkDoubleArray>::New();
-    labelVals->SetName("ContourLabels");
-
-    // 每一个实际生成的等值级都保留一个数值标签，不再把 10/20/30 级
-    // 二次抽样压缩成最多 8 个标签。
-    const double labelSpan = std::max(std::abs(maxV - minV), 1e-12);
-    const double tol = labelSpan * 1e-5;
-
-    struct LabelCandidate
+    m_contourLabelActor = createPostContourLabelActor(
+        contourData, scalarName, minV, maxV, m_visualService->renderer(), true);
+    if (m_contourLabelActor)
     {
-        double value{0.0};
-        vtkIdType pointId{-1};
-        double length{0.0};
-    };
-
-    QVector<LabelCandidate> candidates;
-    candidates.reserve(levels);
-
-    const vtkIdType cellCount = contourData->GetNumberOfCells();
-    for (vtkIdType ci = 0; ci < cellCount; ++ci)
-    {
-        vtkCell* cell = contourData->GetCell(ci);
-        if (!cell)
-            continue;
-
-        vtkIdList* ids = cell->GetPointIds();
-        if (!ids || ids->GetNumberOfIds() < 2)
-            continue;
-
-        const vtkIdType midId = ids->GetId(ids->GetNumberOfIds() / 2);
-        const double v = contourScalars->GetComponent(midId, 0);
-
-        double lineLength = 0.0;
-        double p0[3];
-        contourData->GetPoint(ids->GetId(0), p0);
-        for (vtkIdType pi = 1; pi < ids->GetNumberOfIds(); ++pi)
-        {
-            double p1[3];
-            contourData->GetPoint(ids->GetId(pi), p1);
-            const double dx = p1[0] - p0[0];
-            const double dy = p1[1] - p0[1];
-            const double dz = p1[2] - p0[2];
-            lineLength += std::sqrt(dx * dx + dy * dy + dz * dz);
-            p0[0] = p1[0];
-            p0[1] = p1[1];
-            p0[2] = p1[2];
-        }
-
-        int existing = -1;
-        for (int i = 0; i < candidates.size(); ++i)
-        {
-            if (std::abs(candidates[i].value - v) <= tol)
-            {
-                existing = i;
-                break;
-            }
-        }
-
-        if (existing < 0)
-        {
-            candidates.push_back({v, midId, lineLength});
-        }
-        else if (lineLength > candidates[existing].length)
-        {
-            // 同一等值级只在最长的一条连续线附近标一个值，减少标签堆叠。
-            candidates[existing] = {v, midId, lineLength};
-        }
+        addPostPropByService(m_visualService,
+                             postActorId(getUuid(), QStringLiteral("contour-labels")),
+                             m_contourLabelActor, QStringLiteral("等值线数值"), false);
     }
-
-    std::sort(candidates.begin(), candidates.end(),
-              [](const LabelCandidate& a, const LabelCandidate& b) {
-                  return a.value < b.value;
-              });
-
-    for (const auto& candidate : candidates)
-    {
-        double p[3];
-        contourData->GetPoint(candidate.pointId, p);
-        labelPts->InsertNextPoint(p);
-        labelVals->InsertNextValue(candidate.value);
-    }
-
-    if (labelPts->GetNumberOfPoints() <= 0)
-        return;
-
-    labelPoly->SetPoints(labelPts);
-    labelPoly->GetPointData()->SetScalars(labelVals);
-
-    // 标签数据直接使用全部等值级。标签数量本身与等值级数量一致（UI 最大 30），
-    // 不再额外做“可见点采样”，避免同一组等值线因为视角不同丢掉部分数值。
-    auto labelMapper = vtkSmartPointer<vtkLabeledDataMapper>::New();
-    labelMapper->SetInputData(labelPoly);
-    labelMapper->SetLabelModeToLabelScalars();
-    const QByteArray contourLabelFormat =
-        QStringLiteral("%.%1g").arg(postScalarBarStyle().precision).toLatin1();
-    labelMapper->SetLabelFormat(contourLabelFormat.constData());
-    labelMapper->GetLabelTextProperty()->SetFontSize(postContourStyle().labelFont);
-    labelMapper->GetLabelTextProperty()->SetColor(0.08, 0.08, 0.08);
-    labelMapper->GetLabelTextProperty()->SetBold(0);
-    labelMapper->GetLabelTextProperty()->SetShadow(0);
-    labelMapper->GetLabelTextProperty()->SetBackgroundColor(1.0, 1.0, 1.0);
-    labelMapper->GetLabelTextProperty()->SetBackgroundOpacity(0.72);
-    labelMapper->GetLabelTextProperty()->SetJustificationToCentered();
-    labelMapper->GetLabelTextProperty()->SetVerticalJustificationToCentered();
-
-    m_contourLabelActor->SetMapper(labelMapper);
-    addPostPropByService(m_visualService,
-                         postActorId(getUuid(), QStringLiteral("contour-labels")),
-                         m_contourLabelActor, QStringLiteral("等值线数值"), false);
-}
-
-vtkSmartPointer<vtkDataSet> NephogramSettingWidget::buildWarpedDisplayData(vtkDataSet* input) const
-{
-    if (!input || !m_warpCheck || !m_warpCheck->isChecked() || !m_warpScaleSpin)
-        return nullptr;
-    const double userScale = m_warpScaleSpin->value();
-    if (userScale <= 0.0)
-        return nullptr;
-
-    auto* ps = vtkPointSet::SafeDownCast(input);
-    if (!ps || !ps->GetPoints() || !ps->GetPointData())
-        return nullptr;
-
-    vtkPointData* pd = ps->GetPointData();
-    vtkDataArray* vecArr = nullptr;
-    vtkDataArray* ux = nullptr;
-    vtkDataArray* uy = nullptr;
-    vtkDataArray* uz = nullptr;
-    double unitFactor = 1.0;
-
-    auto unitFromName = [](const QString& n) -> double {
-        if (n.contains(QStringLiteral("(cm)"), Qt::CaseInsensitive)) return 0.01;
-        if (n.contains(QStringLiteral("(mm)"), Qt::CaseInsensitive)) return 0.001;
-        return 1.0;
-    };
-
-    for (int i = 0; i < pd->GetNumberOfArrays(); ++i)
-    {
-        vtkDataArray* arr = pd->GetArray(i);
-        if (!arr || !arr->GetName()) continue;
-        const QString name = QString::fromUtf8(arr->GetName());
-        const QString upper = name.toUpper();
-        if (upper.contains(QStringLiteral("MM/S")) || upper.contains(QStringLiteral("M/S")))
-            continue; // skip velocity
-        if (arr->GetNumberOfComponents() == 3 &&
-            (upper == QStringLiteral("U") || upper.contains(QStringLiteral("DISP")) || name.contains(QStringLiteral("位移"))))
-        {
-            vecArr = arr;
-            unitFactor = unitFromName(name);
-            break;
-        }
-        if (!ux && (upper.startsWith(QStringLiteral("UX")) || upper == QStringLiteral("DX") || upper == QStringLiteral("U1")))
-        {
-            ux = arr;
-            unitFactor = unitFromName(name);
-        }
-        else if (!uy && (upper.startsWith(QStringLiteral("UY")) || upper == QStringLiteral("DY") || upper == QStringLiteral("U2")))
-        {
-            uy = arr;
-        }
-        else if (!uz && (upper.startsWith(QStringLiteral("UZ")) || upper == QStringLiteral("DZ") || upper == QStringLiteral("U3")))
-        {
-            uz = arr;
-        }
-    }
-
-    if (!vecArr && !ux && !uy && !uz)
-        return nullptr;
-
-    vtkSmartPointer<vtkPointSet> warped;
-    warped.TakeReference(vtkPointSet::SafeDownCast(ps->NewInstance()));
-    if (!warped)
-        return nullptr;
-    warped->ShallowCopy(ps);
-
-    const vtkIdType nPts = ps->GetNumberOfPoints();
-    auto newPts = vtkSmartPointer<vtkPoints>::New();
-    newPts->SetDataTypeToDouble();
-    newPts->SetNumberOfPoints(nPts);
-
-    const double s = userScale * unitFactor;
-    for (vtkIdType i = 0; i < nPts; ++i)
-    {
-        double p[3]{};
-        ps->GetPoint(i, p);
-        double dx = 0.0, dy = 0.0, dz = 0.0;
-        if (vecArr)
-        {
-            double v[3]{};
-            vecArr->GetTuple(i, v);
-            dx = v[0]; dy = v[1]; dz = v[2];
-        }
-        else
-        {
-            if (ux) dx = ux->GetComponent(i, 0);
-            if (uy) dy = uy->GetComponent(i, 0);
-            if (uz) dz = uz->GetComponent(i, 0);
-        }
-        newPts->SetPoint(i, p[0] + dx * s, p[1] + dy * s, p[2] + dz * s);
-    }
-    warped->SetPoints(newPts);
-    return warped;
-}
-
-void NephogramSettingWidget::updateUndeformedWireframeOverlay(vtkDataSet* originalSurface)
-{
-    const bool show = m_visualService && originalSurface &&
-                      m_warpCheck && m_warpCheck->isChecked() &&
-                      m_undeformedWireCheck && m_undeformedWireCheck->isChecked();
-    if (!show)
-    {
-        clearUndeformedWireframeOverlay();
-        return;
-    }
-
-    const QString propId = QStringLiteral("post.nephogram.undeformed-wireframe");
-    if (!m_undeformedActor)
-    {
-        auto mapper = vtkSmartPointer<vtkDataSetMapper>::New();
-        mapper->ScalarVisibilityOff();
-        m_undeformedActor = vtkSmartPointer<vtkActor>::New();
-        m_undeformedActor->SetMapper(mapper);
-        m_undeformedActor->PickableOff();
-        auto* prop = m_undeformedActor->GetProperty();
-        prop->SetRepresentationToWireframe();
-        prop->SetColor(0.55, 0.55, 0.55);
-        prop->SetOpacity(0.35);
-        prop->SetLineWidth(1.0);
-        prop->LightingOff();
-    }
-    if (auto* mapper = vtkDataSetMapper::SafeDownCast(m_undeformedActor->GetMapper()))
-        mapper->SetInputData(originalSurface);
-
-    if (!m_visualService->getProp(propId))
-        m_visualService->addProp(propId, m_undeformedActor, QStringLiteral("后处理"), QStringLiteral("未变形线框"), false, false);
-    m_visualService->setVisible(propId, true, false);
-}
-
-void NephogramSettingWidget::clearUndeformedWireframeOverlay()
-{
-    if (m_visualService)
-        m_visualService->removeProp(QStringLiteral("post.nephogram.undeformed-wireframe"), false);
-    m_undeformedActor = nullptr;
 }

@@ -64,6 +64,30 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
         notifyRefresh(QStringLiteral("context-outline"));
     });
 
+    m_showExtremaCheckBox = new QCheckBox(QStringLiteral("显示极值 (Max / Min)"), ui->visibilityGroupBox);
+    m_showExtremaCheckBox->setObjectName(QStringLiteral("postShowExtremaCheck"));
+    m_showExtremaCheckBox->setToolTip(QStringLiteral("在三维视图中标出当前显示结果的最大值与最小值位置。"));
+    ui->visibilityLayout->insertWidget(3, m_showExtremaCheckBox);
+    connect(m_showExtremaCheckBox, &QCheckBox::toggled, this, [this](bool enabled)
+    {
+        if (m_syncing)
+            return;
+        postSceneStyle().showExtrema = enabled;
+        notifyRefresh(QStringLiteral("extrema"));
+    });
+
+    m_hoverReadoutCheckBox = new QCheckBox(QStringLiteral("悬停实时读数"), ui->visibilityGroupBox);
+    m_hoverReadoutCheckBox->setObjectName(QStringLiteral("postHoverReadoutCheck"));
+    m_hoverReadoutCheckBox->setToolTip(QStringLiteral("鼠标悬停在三维结果模型上时，实时浮层显示当前位置坐标与物理量数值。"));
+    ui->visibilityLayout->insertWidget(4, m_hoverReadoutCheckBox);
+    connect(m_hoverReadoutCheckBox, &QCheckBox::toggled, this, [this](bool enabled)
+    {
+        if (m_syncing)
+            return;
+        postSceneStyle().hoverReadout = enabled;
+        notifyRefresh(QStringLiteral("hover-readout"));
+    });
+
     m_meshEdgeSettings=new QWidget(ui->visibilityGroupBox);
     m_meshEdgeForm=new QFormLayout(m_meshEdgeSettings);
     m_meshEdgeForm->setContentsMargins(0,0,0,0);
@@ -78,7 +102,7 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
     m_meshEdgeOpacity->setToolTip(QStringLiteral("仅控制单元边线；0% 不显示，100% 完全不透明，不改变云图表面的透明度。"));
     m_meshEdgeForm->addRow(QStringLiteral("边线粗细"),m_meshEdgeWidth);
     m_meshEdgeForm->addRow(QStringLiteral("边线不透明度"),m_meshEdgeOpacity);
-    ui->visibilityLayout->insertWidget(3,m_meshEdgeSettings);
+    ui->visibilityLayout->insertWidget(5,m_meshEdgeSettings);
 
     const auto updateMeshEdges=[this] {
         m_meshEdgeSettings->setVisible(postSceneStyle().representationMode!=0);
@@ -114,18 +138,25 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
     m_normalsFeatureAngleSpinBox->setDecimals(1);
     m_normalsFeatureAngleSpinBox->setSuffix(QStringLiteral("°"));
     m_normalsFeatureAngleSpinBox->setKeyboardTracking(false);
+    m_colorMapComboBox = new QComboBox(ui->scalarBarGroupBox);
+    m_colorMapComboBox->setObjectName(QStringLiteral("postColorMapPreset"));
+    m_colorMapComboBox->addItem(QStringLiteral("经典彩虹"), 0);
+    m_colorMapComboBox->addItem(QStringLiteral("蓝白红（发散）"), 1);
+    m_colorMapComboBox->addItem(QStringLiteral("蓝绿暖黄"), 2);
+    m_colorMapComboBox->addItem(QStringLiteral("灰度"), 3);
+    ui->scalarBarFormLayout->insertRow(1, QStringLiteral("色带方案"), m_colorMapComboBox);
     m_reverseColorsCheckBox = new QCheckBox(QStringLiteral("反转颜色"), ui->scalarBarGroupBox);
-    ui->scalarBarFormLayout->insertRow(1, m_reverseColorsCheckBox);
+    ui->scalarBarFormLayout->insertRow(2, m_reverseColorsCheckBox);
     m_tickModeComboBox = new QComboBox(ui->scalarBarGroupBox);
     m_tickModeComboBox->addItem(QStringLiteral("自动刻度"), 0);
     m_tickModeComboBox->addItem(QStringLiteral("等分数量"), 1);
     m_tickModeComboBox->addItem(QStringLiteral("固定步长"), 2);
-    ui->scalarBarFormLayout->insertRow(2, QStringLiteral("刻度模式"), m_tickModeComboBox);
+    ui->scalarBarFormLayout->insertRow(3, QStringLiteral("刻度模式"), m_tickModeComboBox);
     m_tickStepSpinBox = new CompactDoubleSpinBox(ui->scalarBarGroupBox);
     m_tickStepSpinBox->setRange(1.0e-12, 1.0e100);
     m_tickStepSpinBox->setDecimals(12);
     m_tickStepSpinBox->setKeyboardTracking(false);
-    ui->scalarBarFormLayout->insertRow(3, QStringLiteral("刻度步长"), m_tickStepSpinBox);
+    ui->scalarBarFormLayout->insertRow(4, QStringLiteral("刻度步长"), m_tickStepSpinBox);
 
     m_thresholdGroup = new QGroupBox(QStringLiteral("阈值透明显示（云图）"), this);
     m_thresholdGroup->setObjectName(QStringLiteral("postThresholdGroup"));
@@ -162,9 +193,28 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
     connect(m_belowTransparency, &QSpinBox::valueChanged, this, commitThreshold);
 
     m_contourModeComboBox = new QComboBox(ui->contourGroupBox);
-    m_contourModeComboBox->addItem(QStringLiteral("叠加云图"), 0);
-    m_contourModeComboBox->addItem(QStringLiteral("黑白等值线"), 1);
+    m_contourModeComboBox->setObjectName(QStringLiteral("postContourModeCombo"));
+    m_contourModeComboBox->addItem(QStringLiteral("连续云图 + 等值线"), 0);
+    m_contourModeComboBox->addItem(QStringLiteral("离散色带 + 等值线"), 1);
+    m_contourModeComboBox->addItem(QStringLiteral("黑白等值线"), 2);
     ui->contourFormLayout->insertRow(1, QStringLiteral("显示方式"), m_contourModeComboBox);
+
+    m_contourLineWidthSpinBox = new CompactDoubleSpinBox(ui->contourGroupBox);
+    m_contourLineWidthSpinBox->setObjectName(QStringLiteral("postContourLineWidth"));
+    m_contourLineWidthSpinBox->setRange(0.5, 4.0);
+    m_contourLineWidthSpinBox->setDecimals(1);
+    m_contourLineWidthSpinBox->setSingleStep(0.5);
+    m_contourLineWidthSpinBox->setSuffix(QStringLiteral(" px"));
+    m_contourLineWidthSpinBox->setKeyboardTracking(false);
+    ui->contourFormLayout->insertRow(3, QStringLiteral("线宽"), m_contourLineWidthSpinBox);
+
+    // 将“等值线”分组上移到“色标”上方（紧邻数据范围/阈值），避免沉底不易发现。
+    const int scalarBarIdx = ui->verticalLayout->indexOf(ui->scalarBarGroupBox);
+    if (scalarBarIdx >= 0)
+    {
+        ui->verticalLayout->removeWidget(ui->contourGroupBox);
+        ui->verticalLayout->insertWidget(scalarBarIdx, ui->contourGroupBox);
+    }
 
     m_scalarBarDragCallback = vtkSmartPointer<vtkCallbackCommand>::New();
     m_scalarBarDragCallback->SetClientData(this);
@@ -283,6 +333,8 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
             }
         }
         applyScalarBarAppearance();
+        if (postContourStyle().enabled)
+            notifyRefresh(QStringLiteral("contour"));
     });
     connect(m_tickStepSpinBox, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
             this, [this](double step)
@@ -291,7 +343,19 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
             return;
         postScalarBarStyle().tickStep = step;
         applyScalarBarAppearance();
+        if (postContourStyle().enabled && postScalarBarStyle().tickMode == 2)
+            notifyRefresh(QStringLiteral("contour"));
     });
+
+    connect(m_colorMapComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int index)
+            {
+                if (m_syncing || index < 0)
+                    return;
+                postScalarBarStyle().colorMapPreset =
+                    m_colorMapComboBox->itemData(index).toInt();
+                notifyRefresh(QStringLiteral("color-map"));
+            });
 
     connect(m_reverseColorsCheckBox, &QCheckBox::toggled, this, [this](bool checked)
     {
@@ -306,8 +370,7 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
             {
                 if (m_syncing || index < 0)
                     return;
-                postContourStyle().monochrome =
-                    m_contourModeComboBox->itemData(index).toInt() == 1;
+                setPostContourDisplayMode(m_contourModeComboBox->itemData(index).toInt());
                 notifyRefresh(QStringLiteral("contour"));
             });
 
@@ -342,8 +405,18 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
         if (m_syncing)
             return;
         postContourStyle().enabled = checked;
+        syncContourSubControls();
         notifyRefresh(QStringLiteral("contour"));
     });
+
+    connect(m_contourLineWidthSpinBox, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, [this](double value)
+            {
+                if (m_syncing)
+                    return;
+                postContourStyle().lineWidth = qBound(0.5, value, 4.0);
+                notifyRefresh(QStringLiteral("contour"));
+            });
 
     connect(ui->autoRangeCheckBox, &QCheckBox::toggled, this, [this](bool automatic)
     {
@@ -435,6 +508,23 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
         applyScalarBarAppearance();
     });
 
+    m_resetDisplayButton = new QPushButton(QStringLiteral("恢复默认显示"), this);
+    m_resetDisplayButton->setObjectName(QStringLiteral("postResetDisplayButton"));
+    m_resetDisplayButton->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    const int spacerIdx = ui->verticalLayout->count() - 1;
+    ui->verticalLayout->insertWidget(qMax(0, spacerIdx), m_resetDisplayButton);
+    connect(m_resetDisplayButton, &QPushButton::clicked, this, [this]()
+    {
+        postScalarBarStyle() = PostScalarBarStyle{};
+        postContourStyle() = PostContourStyle{};
+        postSceneStyle() = PostSceneStyle{};
+        postFieldRangeStyles().clear();
+        postFieldDisplayStyles().clear();
+        syncFromState();
+        notifyRefresh(QStringLiteral("reset"));
+        EventManager::instance().sendEvent(postDisplayContextChangedEvent());
+    });
+
     connect(ui->contourLevelSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [this](int value)
             {
@@ -448,8 +538,7 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
         if (m_syncing)
             return;
         postContourStyle().labels = checked;
-        ui->contourLabelFontSpinBox->setEnabled(
-            checked && postDisplayFieldContext().supportsContourLabels);
+        syncContourSubControls();
         notifyRefresh(QStringLiteral("contour"));
     });
     connect(ui->contourLabelFontSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this,
@@ -469,12 +558,30 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
             applyScalarBarAppearance(false);
         });
     EventManager::instance().registerHandler(
+        postDisplaySettingsChangedEvent(), this,
+        [this](const QVariantMap& data)
+        {
+            if (data.value(QStringLiteral("reason")).toString() == QStringLiteral("hover-readout") &&
+                m_hoverReadoutCheckBox)
+            {
+                const QSignalBlocker blocker(m_hoverReadoutCheckBox);
+                m_hoverReadoutCheckBox->setChecked(postSceneStyle().hoverReadout);
+            }
+        });
+    EventManager::instance().registerHandler(
         PublicConstants::kEventBrandingVisibilityChanged, this,
         [this](const QVariantMap& data)
         {
             const QSignalBlocker blocker(ui->showBrandingCheckBox);
             ui->showBrandingCheckBox->setChecked(
                 data.value(QStringLiteral("visible"), true).toBool());
+        });
+    EventManager::instance().registerHandler(
+        PublicConstants::kEventUiThemeChanged, this,
+        [this](const QVariantMap&)
+        {
+            if (isPostViewActive() && (postContourStyle().enabled || postSceneStyle().showExtrema))
+                notifyRefresh(QStringLiteral("contour"));
         });
 
     syncFromState();
@@ -501,6 +608,11 @@ void PostDisplayControlWidget::syncFromState()
     ui->followMeshFilterCheckBox->setChecked(postSceneStyle().followMeshFilter);
     ui->showScalarBarCheckBox->setChecked(bar.visible);
     ui->scalarBarTitleEdit->setText(bar.customTitle);
+    if (m_colorMapComboBox)
+    {
+        const int cmIdx = m_colorMapComboBox->findData(bar.colorMapPreset);
+        m_colorMapComboBox->setCurrentIndex(cmIdx >= 0 ? cmIdx : 0);
+    }
     m_reverseColorsCheckBox->setChecked(bar.reverseColors);
     m_meshEdgeWidth->setValue(postSceneStyle().meshEdgeWidth);
     m_meshEdgeOpacity->setValue(qRound(postSceneStyle().meshEdgeOpacity*100));
@@ -512,6 +624,10 @@ void PostDisplayControlWidget::syncFromState()
         m_showContextOutlineCheckBox->setChecked(postSceneStyle().showContextOutline);
     if (m_showContextLinesCheckBox)
         m_showContextLinesCheckBox->setChecked(postSceneStyle().showContextLines);
+    if (m_showExtremaCheckBox)
+        m_showExtremaCheckBox->setChecked(postSceneStyle().showExtrema);
+    if (m_hoverReadoutCheckBox)
+        m_hoverReadoutCheckBox->setChecked(postSceneStyle().hoverReadout);
     m_surfaceInterpolationComboBox->setCurrentIndex(m_surfaceInterpolationComboBox->findData(postSceneStyle().surfaceInterpolation));
     m_scalarInterpolationCheckBox->setChecked(postSceneStyle().interpolateScalarsBeforeMapping);
     m_computeNormalsCheckBox->setChecked(postSceneStyle().computePointNormals);
@@ -524,7 +640,8 @@ void PostDisplayControlWidget::syncFromState()
     m_tickStepSpinBox->setEnabled(bar.tickMode == 2);
     ui->tickCountSpinBox->setEnabled(bar.tickMode != 2);
     ui->showContourCheckBox->setChecked(contour.enabled);
-    const int contourModeIndex = m_contourModeComboBox->findData(contour.monochrome ? 1 : 0);
+    const int modeVal = contour.monochrome ? 2 : qBound(0, contour.displayMode, 2);
+    const int contourModeIndex = m_contourModeComboBox->findData(modeVal);
     m_contourModeComboBox->setCurrentIndex(contourModeIndex >= 0 ? contourModeIndex : 0);
 
     ui->titleFontSpinBox->setValue(bar.titleFont);
@@ -535,6 +652,8 @@ void PostDisplayControlWidget::syncFromState()
     ui->barHeightSpinBox->setValue(bar.heightPercent);
 
     ui->contourLevelSpinBox->setValue(contour.levels);
+    if (m_contourLineWidthSpinBox)
+        m_contourLineWidthSpinBox->setValue(qBound(0.5, contour.lineWidth, 4.0));
     ui->contourLabelsCheckBox->setChecked(contour.labels);
     ui->contourLabelFontSpinBox->setValue(contour.labelFont);
 
@@ -565,7 +684,7 @@ void PostDisplayControlWidget::syncRangeControls()
     ui->showScalarBarCheckBox->setEnabled(context.valid && context.supportsScalarBar);
     ui->contourGroupBox->setEnabled(context.valid && context.supportsContours);
     ui->showContourCheckBox->setEnabled(context.valid && context.supportsContours);
-    m_contourModeComboBox->setEnabled(context.valid && context.supportsContours);
+    syncContourSubControls();
 
     const PostMeshFilterReport& filterReport = postMeshFilterReport();
     const bool showFilterStatus = postSceneStyle().followMeshFilter &&
@@ -598,7 +717,20 @@ void PostDisplayControlWidget::syncRangeControls()
     ui->rangeMinSpinBox->setEnabled(!range.automatic);
     ui->rangeMaxSpinBox->setEnabled(!range.automatic);
 
-    const bool labelsAvailable = context.supportsContours && context.supportsContourLabels;
+    syncContourSubControls();
+}
+
+void PostDisplayControlWidget::syncContourSubControls()
+{
+    const PostDisplayFieldContext& context = postDisplayFieldContext();
+    const bool contoursActive =
+        context.valid && context.supportsContours && postContourStyle().enabled;
+    if (m_contourModeComboBox)
+        m_contourModeComboBox->setEnabled(contoursActive);
+    ui->contourLevelSpinBox->setEnabled(contoursActive);
+    if (m_contourLineWidthSpinBox)
+        m_contourLineWidthSpinBox->setEnabled(contoursActive);
+    const bool labelsAvailable = contoursActive && context.supportsContourLabels;
     ui->contourLabelsCheckBox->setEnabled(labelsAvailable);
     ui->contourLabelFontSpinBox->setEnabled(labelsAvailable && postContourStyle().labels);
 }
@@ -616,6 +748,15 @@ void PostDisplayControlWidget::applyScalarBarAppearance(bool renderNow)
                                            : QString();
         const QString title = resolvedPostScalarBarTitle(automaticTitle);
         m_visualService->setScalarBarTitle(title, false);
+        if (auto* lut = scalarBar->GetLookupTable())
+        {
+            const double* r = lut->GetRange();
+            updatePostMonochromeTitleBadge(m_visualService, title, r[0], r[1]);
+        }
+        else
+        {
+            clearPostMonochromeTitleBadge(m_visualService);
+        }
         scalarBar->Modified();
     }
     m_visualService->showScalarBar(postScalarBarShouldBeVisible(), false);

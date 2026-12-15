@@ -31,6 +31,9 @@ void SurrogateModel::newLatinHypercubeSamplingWidget()
     LatinHypercubeSampling* tmp = new LatinHypercubeSampling();
     ProjectNode* node =
         new ProjectNode("拉丁超立方采样", QUuid::createUuid().toString(), (BasePage*)tmp);
+    node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+    node->setData(0, ProjectNode::RoleModule, QStringLiteral("SurrogateModel"));
+    node->setData(0, ProjectNode::RoleKind, QStringLiteral("LatinHypercubeSampling"));
 
     m_root->addChild(node);
     if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
@@ -43,6 +46,9 @@ void SurrogateModel::newOrthogonalSamplingWidget()
         return;
     OrthogonalSampling* tmp = new OrthogonalSampling();
     ProjectNode* node = new ProjectNode("正交采样", QUuid::createUuid().toString(), (BasePage*)tmp);
+    node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+    node->setData(0, ProjectNode::RoleModule, QStringLiteral("SurrogateModel"));
+    node->setData(0, ProjectNode::RoleKind, QStringLiteral("OrthogonalSampling"));
 
     m_root->addChild(node);
     if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
@@ -55,6 +61,9 @@ void SurrogateModel::newDNNModel()
         return;
     DNNModel* tmp = new DNNModel();
     ProjectNode* node = new ProjectNode("DNN模型", QUuid::createUuid().toString(), (BasePage*)tmp);
+    node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+    node->setData(0, ProjectNode::RoleModule, QStringLiteral("SurrogateModel"));
+    node->setData(0, ProjectNode::RoleKind, QStringLiteral("DNNModel"));
 
     m_root->addChild(node);
     if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
@@ -68,6 +77,9 @@ void SurrogateModel::newDatasetEvaluation()
     DatasetEvaluation* tmp = new DatasetEvaluation();
     ProjectNode* node =
         new ProjectNode("数据集评估", QUuid::createUuid().toString(), (BasePage*)tmp);
+    node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+    node->setData(0, ProjectNode::RoleModule, QStringLiteral("SurrogateModel"));
+    node->setData(0, ProjectNode::RoleKind, QStringLiteral("DatasetEvaluation"));
 
     m_root->addChild(node);
     if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
@@ -79,6 +91,9 @@ void SurrogateModel::newProject()
     if (m_root)
         return;
     m_root = new ProjectNode("代理模型");
+    m_root->setData(0, ProjectNode::RoleUuid, m_root->getUuid());
+    m_root->setData(0, ProjectNode::RoleModule, QStringLiteral("SurrogateModel"));
+    m_root->setData(0, ProjectNode::RoleKind, QStringLiteral("SurrogateModelRoot"));
     ProjectManagerService* projectManagerService =
         ServiceRegistry::instance().getService<ProjectManagerService>();
     projectManagerService->addTreeItem(m_root);
@@ -171,6 +186,9 @@ bool SurrogateModel::loadProject()
         auto* node =
             new ProjectNode(obj.value("title").toString("未命名"),
                             obj.value("uuid").toString(QUuid::createUuid().toString()), page);
+        node->setData(0, ProjectNode::RoleUuid, node->getUuid());
+        node->setData(0, ProjectNode::RoleModule, QStringLiteral("SurrogateModel"));
+        node->setData(0, ProjectNode::RoleKind, obj.value("type").toString());
         m_root->addChild(node);
         page->loadJson(obj.value("state").toObject());
     }

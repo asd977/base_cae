@@ -136,6 +136,13 @@ IsosurfaceSettingsWidget::IsosurfaceSettingsWidget(VisualWidgetService* ppw, QWi
     ui->isoSlider->setRange(0, 100);
     ui->isoSlider->setTracking(false);
     ui->isoSlider->setValue(50);
+    connect(ui->isoSlider, &QSlider::sliderMoved, this, [this](int value) {
+        if (!ui->percentModeRadioButton || !ui->percentModeRadioButton->isChecked())
+            return;
+        const double t = std::clamp(value / 100.0, 0.0, 1.0);
+        const QSignalBlocker blocker(ui->isoSpin);
+        ui->isoSpin->setValue(m_scalarRange[0] + t * (m_scalarRange[1] - m_scalarRange[0]));
+    });
     ui->isoSpin->setDecimals(6);
     ui->isoSpin->setSingleStep(0.001);
     ui->isoSlider->setEnabled(true);
@@ -166,13 +173,15 @@ IsosurfaceSettingsWidget::IsosurfaceSettingsWidget(VisualWidgetService* ppw, QWi
         postDisplaySettingsChangedEvent(), this,
         [this](const QVariantMap& data)
         {
-            if (!property("postDisplayActive").toBool())
+            const QString reason = data.value(QStringLiteral("reason")).toString();
+            if (!property("postDisplayActive").toBool() ||
+                reason == QStringLiteral("hover-readout"))
                 return;
             {
                 const QSignalBlocker scalarBarBlocker(ui->showScalarBarCheckBox);
                 ui->showScalarBarCheckBox->setChecked(postScalarBarStyle().visible);
             }
-            if (data.value(QStringLiteral("reason")).toString() == QStringLiteral("mesh-filter"))
+            if (reason == QStringLiteral("mesh-filter"))
                 setIsoSpinRangeFromScalar();
             updateOverallColoring();
             if (m_singleDisplayed)
@@ -712,27 +721,49 @@ bool IsosurfaceSettingsWidget::ensureSinglePipeline()
     {
         m_contourSingle = vtkSmartPointer<vtkContourFilter>::New();
         m_contourSingle->ComputeNormalsOn();
+        m_contourSingle->UseScalarTreeOn();
         m_contourSingle->SetNumberOfContours(1);
     }
 
-    if (field.association == vtkDataObject::FIELD_ASSOCIATION_CELLS)
+    const QString fieldKey = QStringLiteral("%1|%2").arg(field.association).arg(field.name);
+    const vtkMTimeType gridMTime = displayGrid->GetMTime();
+    const bool contourInputChanged =
+        (m_singleContourSourceGrid != displayGrid.GetPointer()) ||
+        (m_singleContourSourceMTime != gridMTime) ||
+        (m_singleContourFieldKey != fieldKey);
+
+    if (contourInputChanged)
     {
-        if (!m_cellToPoint)
+        if (field.association == vtkDataObject::FIELD_ASSOCIATION_CELLS)
         {
-            m_cellToPoint = vtkSmartPointer<vtkCellDataToPointData>::New();
-            m_cellToPoint->PassCellDataOn();
+            if (!m_cellToPoint)
+            {
+                m_cellToPoint = vtkSmartPointer<vtkCellDataToPointData>::New();
+                m_cellToPoint->PassCellDataOn();
+            }
+            auto preparedGrid = PostFieldUtils::prepareCellScalarForPointConversion(
+                displayGrid, field, &contourArrayName);
+            if (!preparedGrid)
+                return false;
+            m_cellToPoint->ProcessAllArraysOff();
+            m_cellToPoint->ClearCellDataArrays();
+            m_cellToPoint->AddCellDataArray(contourArrayName.toUtf8().constData());
+            m_cellToPoint->SetInputData(preparedGrid);
+            m_cellToPoint->Update();
+            m_contourSingle->SetInputConnection(m_cellToPoint->GetOutputPort());
         }
-        auto preparedGrid = PostFieldUtils::prepareCellScalarForPointConversion(
-            displayGrid, field, &contourArrayName);
-        if (!preparedGrid)
-            return false;
-        m_cellToPoint->SetInputData(preparedGrid);
-        m_cellToPoint->Update();
-        m_contourSingle->SetInputConnection(m_cellToPoint->GetOutputPort());
+        else
+        {
+            m_contourSingle->SetInputData(displayGrid);
+        }
+        m_singleContourSourceGrid = displayGrid.GetPointer();
+        m_singleContourSourceMTime = gridMTime;
+        m_singleContourFieldKey = fieldKey;
+        m_singleContourArrayName = contourArrayName;
     }
     else
     {
-        m_contourSingle->SetInputData(displayGrid);
+        contourArrayName = m_singleContourArrayName;
     }
     const QByteArray contourArray = contourArrayName.toUtf8();
     m_contourSingle->SetInputArrayToProcess(0, 0, 0, vtkDataObject::FIELD_ASSOCIATION_POINTS,
@@ -836,6 +867,7 @@ void IsosurfaceSettingsWidget::buildMultiIsoResult()
     const QVector<double> values = multiIsoValuesFromUI();
     auto contour = vtkSmartPointer<vtkContourFilter>::New();
     contour->ComputeNormalsOn();
+    contour->UseScalarTreeOn();
     contour->SetNumberOfContours(values.size());
     for (int i = 0; i < values.size(); ++i)
         contour->SetValue(i, values.at(i));
@@ -851,6 +883,9 @@ void IsosurfaceSettingsWidget::buildMultiIsoResult()
             displayGrid, field, &contourArrayName);
         if (!preparedGrid)
             return;
+        m_cellToPoint->ProcessAllArraysOff();
+        m_cellToPoint->ClearCellDataArrays();
+        m_cellToPoint->AddCellDataArray(contourArrayName.toUtf8().constData());
         m_cellToPoint->SetInputData(preparedGrid);
         m_cellToPoint->Update();
         contour->SetInputConnection(m_cellToPoint->GetOutputPort());

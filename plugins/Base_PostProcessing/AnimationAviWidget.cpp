@@ -15,11 +15,12 @@
 #include <vtkCellData.h>
 #include <vtkDataArray.h>
 #include <vtkDataSetAttributes.h>
-#include <vtkDataSetMapper.h>
+#include <vtkGeometryFilter.h>
 #include <vtkIdList.h>
 #include <vtkLookupTable.h>
 #include <vtkPointData.h>
 #include <vtkPoints.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
@@ -133,9 +134,11 @@ AnimationAviWidget::AnimationAviWidget(VisualWidgetService* postProcessingWidget
         postDisplaySettingsChangedEvent(), this,
         [this](const QVariantMap& data)
         {
-            if (!property("postDisplayActive").toBool() || !m_grid)
+            const QString reason = data.value(QStringLiteral("reason")).toString();
+            if (!property("postDisplayActive").toBool() || !m_grid ||
+                reason == QStringLiteral("hover-readout"))
                 return;
-            if (data.value(QStringLiteral("reason")).toString() == QStringLiteral("mesh-filter"))
+            if (reason == QStringLiteral("mesh-filter"))
                 m_rangeCache.clear();
             applyScalar(m_grid, currentScalarName());
             renderNow();
@@ -685,7 +688,8 @@ void AnimationAviWidget::applyScalar(vtkUnstructuredGrid* grid,
     if (!displayGrid || displayGrid->GetNumberOfCells() <= 0)
     {
         clearPostDisplayContext();
-        m_mapper->SetInputData(displayGrid);
+        if (m_surfaceFilter)
+            m_surfaceFilter->SetInputData(displayGrid);
         m_mapper->ScalarVisibilityOff();
         m_visualService->showScalarBar(false, false);
         return;
@@ -739,7 +743,12 @@ void AnimationAviWidget::applyScalar(vtkUnstructuredGrid* grid,
 
     applyPostFieldLookupTable(lookupTable, scalarName, displayMin, displayMax);
 
-    m_mapper->SetInputData(displayGrid);
+    if (m_surfaceFilter)
+    {
+        if (m_surfaceFilter->GetInputDataObject(0, 0) != displayGrid)
+            m_surfaceFilter->SetInputData(displayGrid);
+        m_surfaceFilter->Update();
+    }
     m_mapper->SetLookupTable(lookupTable);
     m_mapper->SetScalarRange(displayMin, displayMax);
     if (pointData)
@@ -762,7 +771,9 @@ void AnimationAviWidget::buildPipelineIfNeeded()
     if (m_mapper)
         return;
 
-    m_mapper = vtkSmartPointer<vtkDataSetMapper>::New();
+    m_surfaceFilter = vtkSmartPointer<vtkGeometryFilter>::New();
+    m_mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    m_mapper->SetInputConnection(m_surfaceFilter->GetOutputPort());
     m_actor = vtkSmartPointer<vtkActor>::New();
     m_actor->SetMapper(m_mapper);
     applyPostActorRepresentation(m_actor);

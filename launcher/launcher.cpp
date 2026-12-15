@@ -3,6 +3,8 @@
 #include <PublicConstants.h>
 #include <StyleManager.h>
 
+#include <QAbstractScrollArea>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QColor>
 #include <QComboBox>
@@ -10,17 +12,30 @@
 #include <QDir>
 #include <QEvent>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QIcon>
 #include <QPluginLoader>
 #include <QPainter>
 #include <QPainterPath>
 #include <QProxyStyle>
 #include <QSettings>
+#include <QSlider>
 #include <QStyleOption>
 #include <QSurfaceFormat>
 #include <QTranslator>
 #include <QLibraryInfo>
 #include <QtGlobal>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shobjidl.h>
+#endif
 
 #include <vtkObjectFactory.h>
 #include <vtkOutputWindow.h>
@@ -62,169 +77,91 @@ void onAppAboutToQuit()
     EventManager::instance().sendEvent(PublicConstants::kEventQuitApp);
 }
 
-class NeutralCheckStyle final : public QProxyStyle
-{
-  public:
-    NeutralCheckStyle() : QProxyStyle(nullptr) {}
-
-    void drawPrimitive(PrimitiveElement element, const QStyleOption* option, QPainter* painter,
-                       const QWidget* widget = nullptr) const override
-    {
-        if (!option || !painter)
-        {
-            QProxyStyle::drawPrimitive(element, option, painter, widget);
-            return;
-        }
-
-        const bool isCheck =
-            element == PE_IndicatorCheckBox || element == PE_IndicatorItemViewItemCheck;
-        const bool isRadio = element == PE_IndicatorRadioButton;
-        if (!isCheck && !isRadio)
-        {
-            QProxyStyle::drawPrimitive(element, option, painter, widget);
-            return;
-        }
-
-        const bool enabled = option->state.testFlag(State_Enabled);
-        const bool hovered = option->state.testFlag(State_MouseOver);
-        const bool pressed = option->state.testFlag(State_Sunken);
-        const bool checked = option->state.testFlag(State_On);
-        const bool partial = option->state.testFlag(State_NoChange);
-
-        const QString theme =
-            qApp ? qApp->property("uiTheme").toString().trimmed().toLower() : QString();
-
-        QColor borderColor;
-        QColor fillColor;
-        QColor markColor;
-        if (theme == QStringLiteral("dark"))
-        {
-            borderColor = !enabled   ? QColor(QStringLiteral("#4b535c"))
-                          : hovered ? QColor(QStringLiteral("#91a0ad"))
-                                    : QColor(QStringLiteral("#6f7a84"));
-            fillColor = !enabled   ? QColor(QStringLiteral("#252a30"))
-                        : pressed ? QColor(QStringLiteral("#353d45"))
-                                  : QColor(QStringLiteral("#22272d"));
-            markColor = enabled ? QColor(QStringLiteral("#79b4dc"))
-                                : QColor(QStringLiteral("#737e87"));
-        }
-        else if (theme == QStringLiteral("blue"))
-        {
-            borderColor = !enabled   ? QColor(QStringLiteral("#afc4d2"))
-                          : hovered ? QColor(QStringLiteral("#3f82b2"))
-                                    : QColor(QStringLiteral("#739bb7"));
-            fillColor = !enabled   ? QColor(QStringLiteral("#e8f1f6"))
-                        : pressed ? QColor(QStringLiteral("#d2e5f2"))
-                                  : QColor(QStringLiteral("#ffffff"));
-            markColor = enabled ? QColor(QStringLiteral("#2878b0"))
-                                : QColor(QStringLiteral("#9aaab6"));
-        }
-        else
-        {
-            borderColor = !enabled   ? QColor(QStringLiteral("#c5cbd0"))
-                          : hovered ? QColor(QStringLiteral("#66727a"))
-                                    : QColor(QStringLiteral("#8b959c"));
-            fillColor = !enabled   ? QColor(QStringLiteral("#f2f4f5"))
-                        : pressed ? QColor(QStringLiteral("#eef1f2"))
-                                  : QColor(QStringLiteral("#ffffff"));
-            markColor = enabled ? QColor(QStringLiteral("#30383d"))
-                                : QColor(QStringLiteral("#9ea6ab"));
-        }
-
-        const int preferredSide = isRadio ? 15 : 16;
-        const int side = qMin(preferredSide, qMin(option->rect.width(), option->rect.height()));
-        QRect indicatorRect(0, 0, side, side);
-        indicatorRect.moveCenter(option->rect.center());
-        const QRectF outerRect = QRectF(indicatorRect).adjusted(0.65, 0.65, -0.65, -0.65);
-
-        painter->save();
-        painter->setRenderHint(QPainter::Antialiasing, true);
-        painter->setPen(QPen(borderColor, 1.15));
-        painter->setBrush(fillColor);
-
-        if (isRadio)
-        {
-            painter->drawEllipse(outerRect);
-            if (checked)
-            {
-                const qreal dotSide = qMax<qreal>(5.0, side * 0.42);
-                QRectF dotRect(0.0, 0.0, dotSide, dotSide);
-                dotRect.moveCenter(outerRect.center());
-                painter->setPen(Qt::NoPen);
-                painter->setBrush(markColor);
-                painter->drawEllipse(dotRect);
-            }
-        }
-        else
-        {
-            painter->drawRoundedRect(outerRect, 3.0, 3.0);
-            if (checked)
-            {
-                const qreal x = indicatorRect.left();
-                const qreal y = indicatorRect.top();
-                QPainterPath checkPath;
-                checkPath.moveTo(x + side * 0.22, y + side * 0.52);
-                checkPath.lineTo(x + side * 0.43, y + side * 0.72);
-                checkPath.lineTo(x + side * 0.79, y + side * 0.30);
-                painter->setPen(
-                    QPen(markColor, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                painter->setBrush(Qt::NoBrush);
-                painter->drawPath(checkPath);
-            }
-            else if (partial)
-            {
-                painter->setPen(QPen(markColor, 1.8, Qt::SolidLine, Qt::RoundCap));
-                painter->drawLine(QPointF(indicatorRect.left() + side * 0.25,
-                                          indicatorRect.top() + side * 0.50),
-                                  QPointF(indicatorRect.left() + side * 0.75,
-                                          indicatorRect.top() + side * 0.50));
-            }
-        }
-
-        painter->restore();
-    }
-
-    int pixelMetric(PixelMetric metric, const QStyleOption* option = nullptr,
-                    const QWidget* widget = nullptr) const override
-    {
-        if (metric == PM_IndicatorWidth || metric == PM_IndicatorHeight)
-        {
-            // QGroupBox 的标题区域比普通复选框更紧凑，使用 14px 可避免
-            // 指示器被标题边界裁掉；普通复选框和项目视图保持 16px。
-            if (qobject_cast<const QGroupBox*>(widget))
-                return 14;
-            return 16;
-        }
-        if (metric == PM_ExclusiveIndicatorWidth || metric == PM_ExclusiveIndicatorHeight)
-            return 15;
-        return QProxyStyle::pixelMetric(metric, option, widget);
-    }
-};
-
-class ComboBoxWheelGuard final : public QObject
+class InputWheelGuard final : public QObject
 {
   protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
-        if (event && event->type() == QEvent::Wheel && qobject_cast<QComboBox*>(watched))
-            return true;
-        return QObject::eventFilter(watched, event);
+        if (!event)
+            return QObject::eventFilter(watched, event);
+
+        // Ensure every top-level window/dialog (including startup dialogs with separate
+        // Win32 WNDCLASSes) binds the PowerChina taskbar/titlebar icon natively.
+        if (event->type() == QEvent::Show || event->type() == QEvent::WinIdChange ||
+            event->type() == QEvent::DevicePixelRatioChange)
+        {
+            if (auto* w = qobject_cast<QWidget*>(watched); w && w->isWindow())
+            {
+                const Qt::WindowType wt = w->windowType();
+                if (wt == Qt::Window || wt == Qt::Dialog)
+                    StyleManager::applyNativeWindowIcon(w);
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+        if (m_forwarding || event->type() != QEvent::Wheel)
+            return QObject::eventFilter(watched, event);
+
+        QWidget* target = nullptr;
+        if (auto* combo = qobject_cast<QComboBox*>(watched))
+        {
+            target = combo;
+        }
+        else if (auto* spin = qobject_cast<QAbstractSpinBox*>(watched))
+        {
+            if (!spin->hasFocus())
+                target = spin;
+        }
+        else if (auto* slider = qobject_cast<QSlider*>(watched))
+        {
+            if (!slider->hasFocus())
+                target = slider;
+        }
+        if (!target)
+            return QObject::eventFilter(watched, event);
+
+        // Forward wheel scroll to the nearest enclosing scroll area so scrolling
+        // settings panels stays smooth without accidentally changing values.
+        for (QWidget* parent = target->parentWidget(); parent; parent = parent->parentWidget())
+        {
+            if (auto* area = qobject_cast<QAbstractScrollArea*>(parent))
+            {
+                m_forwarding = true;
+                QCoreApplication::sendEvent(area->viewport(), event);
+                m_forwarding = false;
+                break;
+            }
+        }
+        return true;
     }
+
+  private:
+    bool m_forwarding = false;
 };
 
 int main(int argc, char** argv)
 {
+#ifdef Q_OS_WIN
+    SetCurrentProcessExplicitAppUserModelID(L"POWERCHINA.GEOCAE.Desktop");
+#endif
+
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
+#endif
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    // Preserve native Windows fractional DPI scaling (125%, 150%, 175%, 200%)
+    // instead of Qt's default integer rounding (RoundPreferFloor).
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 #endif
 
     QApplication app(argc, argv);
     auto* vtkOutput = ApplicationVtkOutputWindow::New();
     vtkOutputWindow::SetInstance(vtkOutput);
     vtkOutput->Delete();
-    app.setWindowIcon(QIcon(QStringLiteral(":/resources/icon.ico")));
-    app.setStyle(new NeutralCheckStyle);
+    app.setWindowIcon(StyleManager::appIcon());
+    StyleManager::ensureCheckStyle(app);
 
     QTranslator qtChineseTranslator;
     const QString appTranslationDir =
@@ -235,8 +172,8 @@ int main(int argc, char** argv)
     {
         app.installTranslator(&qtChineseTranslator);
     }
-    ComboBoxWheelGuard comboBoxWheelGuard;
-    app.installEventFilter(&comboBoxWheelGuard);
+    InputWheelGuard inputWheelGuard;
+    app.installEventFilter(&inputWheelGuard);
     app.setApplicationName(QStringLiteral("POWERCHINA-GEOCAE"));
     app.setOrganizationName(QStringLiteral("POWERCHINA"));
 

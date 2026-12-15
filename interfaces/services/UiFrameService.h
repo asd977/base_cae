@@ -9,4 +9,9 @@ struct UiFrameService
     virtual QAction* addWidgetForTabwidget(QWidget* widget, QString name) = 0;
     virtual void setWidgetVisible(QWidget* widget, bool visible) = 0;
     virtual void showWidgetInLogArea(QWidget* widget, QString name) = 0;
+    virtual bool isWidgetVisible(QWidget* widget) const
+    {
+        (void)widget;
+        return false;
+    }
 };

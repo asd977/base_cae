@@ -1,3 +1,4 @@
 ﻿// Windows executable resources for POWERCHINA-GEOCAE.
-// The icon path is configured by CMake and embedded by the MSVC resource compiler.
+// Numeric ID 1 is the primary Windows Shell / Explorer / Taskbar icon.
+#define IDI_POWERCHINA_GEOCAE 1
 IDI_POWERCHINA_GEOCAE ICON DISCARDABLE "@CAE_APP_ICON_RC@"

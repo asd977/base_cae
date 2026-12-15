@@ -65,7 +65,7 @@ GeoStressMeasurePointPage::GeoStressMeasurePointPage(QWidget* parent)
     Q_UNUSED(parent);
     ui->setupUi(this);
     SolverUiLayoutHelper::polishPage(this);
-    ui->dataGroup->setTitle(QStringLiteral("实测地应力数据（最多 100 个）"));
+    ui->dataGroup->setTitle(QStringLiteral("实测地应力数据（MPa，压正拉负，最多 100 个）"));
 
     ui->measureTable->setHorizontalHeaderLabels(QStringList() << "点号" << "XP" << "YP" << "ZP" << "SGX"
                                              << "SGY" << "SGZ" << "TXY" << "TYZ" << "TZX"
@@ -140,6 +140,16 @@ GeoStressMeasurePointPage::GeoStressMeasurePointPage(QWidget* parent)
             {
                 PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, on);
             });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain == getPageType() && uuid == m_uuid && ui->pickEnableCheckBox &&
+                    ui->pickEnableCheckBox->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(ui->pickEnableCheckBox);
+                    ui->pickEnableCheckBox->setChecked(enabled);
+                }
+            });
 
     applyDimensionUi();
 }
@@ -165,7 +175,7 @@ void GeoStressMeasurePointPage::beforeLoad()
 void GeoStressMeasurePointPage::beforeUnload()
 {
     PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
-    PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, true);
+    PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
     QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this,
                         &GeoStressMeasurePointPage::onNodePicked);
@@ -261,6 +271,16 @@ QVector<GeoStressMeasurePointPage::MeasurePoint> GeoStressMeasurePointPage::poin
 
 void GeoStressMeasurePointPage::onClearClicked()
 {
+    if (ui->measureTable->rowCount() > 0)
+    {
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("清空实测地应力数据"),
+            QStringLiteral("确定清空当前全部 %1 条实测地应力记录及已选测点吗？")
+                .arg(ui->measureTable->rowCount()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes)
+            return;
+    }
     ui->measureTable->setRowCount(0);
     PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Node);
     PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
@@ -276,8 +296,13 @@ void GeoStressMeasurePointPage::onImportClicked()
 
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        QMessageBox::warning(this, QStringLiteral("导入失败"),
+                             QStringLiteral("无法打开文件：%1").arg(filePath));
         return;
+    }
 
+    const int beforeRows = ui->measureTable->rowCount();
     QTextStream in(&file);
     bool reachedLimit = false;
     while (!in.atEnd())
@@ -293,6 +318,14 @@ void GeoStressMeasurePointPage::onImportClicked()
         appendImportedValues(splitDataLine(line));
     }
     syncPickedPointIds();
+    const int importedRows = ui->measureTable->rowCount() - beforeRows;
+    if (importedRows <= 0 && !reachedLimit)
+    {
+        QMessageBox::information(
+            this, QStringLiteral("导入结果"),
+            QStringLiteral("未读取到有效实测地应力数据，请检查文件列格式后重试。"));
+        return;
+    }
     if (reachedLimit)
         QMessageBox::information(this, QStringLiteral("已达到数量上限"),
                                  QStringLiteral("实测地应力点最多允许 100 个。"));

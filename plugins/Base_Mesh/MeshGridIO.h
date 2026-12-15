@@ -50,6 +50,8 @@ class MeshGridIO
 
     MshPickMap getMeshMap();
     const MshPickMap& getMeshMapRef() const;
+    MshPickMap& getMeshMapMutable();
+    void finalizeMeshMapChange(bool normalizeBoundaries = false);
     void setMeshMap(const MshPickMap& pickMap);
 
   private:

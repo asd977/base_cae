@@ -54,6 +54,8 @@ class CaveSupportComputationPage : public BasePage
     bool craneBeamEnabled() const;
     int craneBeamInstallStage() const;
     double craneBeamReleaseFactor() const;
+    void setLiningSelectionCounts(int innerCount, int outerCount);
+    void setCraneBeamSelectionCount(int count);
     CaveReinforcementFieldPage* reinforcementFieldPage() const;
 
     // 自动读取当前工程最近完成且网格一致的渗流结果，并转换成洞室求解输入。
@@ -74,6 +76,7 @@ class CaveSupportComputationPage : public BasePage
     void stopRequested();
     void liningEnabledChanged(bool enabled);
     void craneBeamEnabledChanged(bool enabled);
+    void navigateToChildRequested(const QString& pageType);
 
   private slots:
     void onExcavationLevelCountChanged(int count);
@@ -147,6 +150,14 @@ class CaveSupportComputationPage : public BasePage
     QPointer<QCheckBox> m_quietBoundaryCheck = nullptr;
     QPointer<QuietBoundarySelector> m_quietBoundarySelection = nullptr;
     QPointer<QLabel> m_quietBoundaryStatus = nullptr;
+    QPushButton* m_btnQuietBoundary = nullptr;
+    QWidget* m_liningNavRow = nullptr;
+    QPushButton* m_btnLiningInner = nullptr;
+    QPushButton* m_btnLiningOuter = nullptr;
+    QPushButton* m_btnCraneBeamArea = nullptr;
+    int m_liningInnerCount = 0;
+    int m_liningOuterCount = 0;
+    int m_craneBeamCount = 0;
     QGroupBox* m_craneBeamGroup = nullptr;
     QCheckBox* m_liningEnabledCheck = nullptr;
     QLabel* m_liningStatusLabel = nullptr;

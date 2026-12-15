@@ -3,6 +3,7 @@
 #include <QCursor>
 #include <QDateTime>
 #include <QPolygonF>
+#include <QTimer>
 #include <PublicVariables.h>
 #include <ServiceRegistry.h>
 #include <services/MeshModuleControllerService.h>
@@ -17,6 +18,7 @@
 
 
 // VTK
+#include <vtkActorCollection.h>
 #include <vtkCamera.h>
 #include <vtkCell.h>
 #include <vtkCellData.h>
@@ -46,6 +48,7 @@
 #include <vtkRenderer.h>
 #include <vtkSelection.h>
 #include <vtkSelectionNode.h>
+#include <vtkStaticCellLocator.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkExtractCells.h>
@@ -260,6 +263,46 @@ struct ScalarHighlightState
 };
 
 static QHash<vtkDataSet*, LocalCellIndexCache> s_localCellIndexCaches;
+
+struct SolidPickLocatorCache
+{
+    vtkDataSet* source = nullptr;
+    vtkMTimeType mtime = 0;
+    vtkSmartPointer<vtkStaticCellLocator> locator;
+};
+
+static SolidPickLocatorCache s_solidPickLocatorCache;
+
+static void clearSolidPickLocator(vtkCellPicker* picker = nullptr)
+{
+    s_solidPickLocatorCache.source = nullptr;
+    s_solidPickLocatorCache.mtime = 0;
+    s_solidPickLocatorCache.locator = nullptr;
+    if (picker)
+        picker->RemoveAllLocators();
+}
+
+static void attachSolidPickLocator(vtkCellPicker* picker, vtkDataSet* ds)
+{
+    if (!picker)
+        return;
+    picker->RemoveAllLocators();
+    if (!ds || ds->GetNumberOfCells() < 256)
+        return;
+    const vtkMTimeType curMTime = ds->GetMTime();
+    if (s_solidPickLocatorCache.source != ds ||
+        s_solidPickLocatorCache.mtime != curMTime ||
+        !s_solidPickLocatorCache.locator)
+    {
+        auto loc = vtkSmartPointer<vtkStaticCellLocator>::New();
+        loc->SetDataSet(ds);
+        loc->BuildLocator();
+        s_solidPickLocatorCache.source = ds;
+        s_solidPickLocatorCache.mtime = curMTime;
+        s_solidPickLocatorCache.locator = loc;
+    }
+    picker->AddLocator(s_solidPickLocatorCache.locator);
+}
 static QHash<QString, ScalarHighlightState> s_scalarHighlightStates;
 
 static vtkDataArray* originalCellIdArray(vtkDataSet* ds)
@@ -519,13 +562,12 @@ static inline quint64 makeEdgePairKey(vtkIdType a, vtkIdType b)
 PickManager& PickManager::instance()
 {
     static PickManager s;
+    s.ensureVisualInitialized();
     return s;
 }
 
 PickManager::PickManager(QObject* parent) : QObject(parent)
 {
-    m_visual = ServiceRegistry::instance().getService<VisualWidgetService>();
-
            // callbacks
     m_cbLeftPress = vtkSmartPointer<vtkCallbackCommand>::New();
     m_cbLeftPress->SetClientData(this);
@@ -534,6 +576,11 @@ PickManager::PickManager(QObject* parent) : QObject(parent)
     m_cbLeftRelease = vtkSmartPointer<vtkCallbackCommand>::New();
     m_cbLeftRelease->SetClientData(this);
     m_cbLeftRelease->SetCallback(&PickManager::OnLeftButtonRelease);
+
+    m_cbLeftReleasePassive = vtkSmartPointer<vtkCallbackCommand>::New();
+    m_cbLeftReleasePassive->SetClientData(this);
+    m_cbLeftReleasePassive->SetCallback(&PickManager::OnLeftButtonReleasePassive);
+    m_cbLeftReleasePassive->PassiveObserverOn();
 
     m_cbRightPress = vtkSmartPointer<vtkCallbackCommand>::New();
     m_cbRightPress->SetClientData(this);
@@ -555,8 +602,18 @@ PickManager::PickManager(QObject* parent) : QObject(parent)
     m_cellPicker->SetTolerance(0.01);
     m_hwSelector = vtkSmartPointer<vtkHardwareSelector>::New();
 
+    ensureVisualInitialized();
+}
+
+void PickManager::ensureVisualInitialized()
+{
+    if (m_visualInitialized && m_visual)
+        return;
+
+    m_visual = ServiceRegistry::instance().getService<VisualWidgetService>();
     if (!m_visual)
         return;
+    m_visualInitialized = true;
 
     // 域选择使用独立前景层。背景网格只提供空间参照，避免状态色铺满整个模型。
     m_domainFocusGrid = vtkSmartPointer<vtkUnstructuredGrid>::New();
@@ -866,6 +923,7 @@ void PickManager::updateStructure()
     }
 
     s_localCellIndexCaches.clear();
+    clearSolidPickLocator(m_cellPicker);
     restoreAllColorHighlights();
 
            // 导入/刷新网格时只同步数据引用，不提前构建面/边拾取索引。
@@ -1156,6 +1214,8 @@ void PickManager::activate(const QString& domain, const QString& uuid, PickMode 
         teardownPicking();
     else
         setupPicking();
+
+    emitInteractionStatus();
 }
 
 void PickManager::deactivate(const QString& domain, const QString& uuid, PickMode mode)
@@ -1243,6 +1303,8 @@ void PickManager::deactivate(const QString& domain, const QString& uuid, PickMod
 
     if (m_visual)
         m_visual->render();
+
+    emitInteractionStatus();
 }
 
 void PickManager::resetProjectState()
@@ -1344,6 +1406,7 @@ void PickManager::resetProjectState()
     m_savedDomainCellScalarsLine = nullptr;
     m_domainColoringActive = false;
     s_localCellIndexCaches.clear();
+    clearSolidPickLocator(m_cellPicker);
     s_scalarHighlightStates.clear();
 
     const auto resetPoints = [](vtkPoints* points)
@@ -1384,6 +1447,8 @@ void PickManager::resetProjectState()
 
     if (m_visual)
         m_visual->render();
+
+    emitInteractionStatus();
 }
 
 void PickManager::updateActorVisibility()
@@ -1548,6 +1613,8 @@ void PickManager::setupPicking()
            // 全装，逻辑在回调里分流：不按Shift拖拽=相机；Shift拖拽=框选
     m_leftPressTag = iren->AddObserver(vtkCommand::LeftButtonPressEvent, m_cbLeftPress, 1.0);
     m_leftReleaseTag = iren->AddObserver(vtkCommand::LeftButtonReleaseEvent, m_cbLeftRelease, 1.0);
+    m_leftReleasePassiveTag =
+        iren->AddObserver(vtkCommand::LeftButtonReleaseEvent, m_cbLeftReleasePassive, 1.0);
     m_rightPressTag = iren->AddObserver(vtkCommand::RightButtonPressEvent, m_cbRightPress, 0.5);
     m_rightReleaseTag = iren->AddObserver(vtkCommand::RightButtonReleaseEvent, m_cbRightRelease, 0.5);
     m_mouseMoveTag = iren->AddObserver(vtkCommand::MouseMoveEvent, m_cbMouseMove, 1.0);
@@ -1571,6 +1638,11 @@ void PickManager::teardownPicking()
     {
         iren->RemoveObserver(m_leftReleaseTag);
         m_leftReleaseTag = 0;
+    }
+    if (m_leftReleasePassiveTag)
+    {
+        iren->RemoveObserver(m_leftReleasePassiveTag);
+        m_leftReleasePassiveTag = 0;
     }
     if (m_rightPressTag)
     {
@@ -1672,7 +1744,7 @@ void PickManager::OnLeftButtonPress(vtkObject* caller, unsigned long, void* clie
         self->m_styleDisabledByBoxSelect = true;
     }
 
-    self->updateDragRect(xy[0], xy[1], xy[0], xy[1], false);
+    self->updateDragRect(xy[0], xy[1], xy[0], xy[1], false, self->m_dragBoxDeselect);
 }
 
 void PickManager::OnMouseMove(vtkObject* caller, unsigned long, void* clientData, void*)
@@ -1699,7 +1771,8 @@ void PickManager::OnMouseMove(vtkObject* caller, unsigned long, void* clientData
             {
                 self->m_cbMouseMove->AbortFlagOn();
                 self->updateDragRect(self->m_dragStart[0], self->m_dragStart[1],
-                                     self->m_dragEnd[0], self->m_dragEnd[1], true);
+                                     self->m_dragEnd[0], self->m_dragEnd[1], true,
+                                     self->effectiveCellPickRemove(iren));
             }
             else if (self->m_cellPickTool == CellPickTool::Polygon &&
                      (self->m_cellFreehandDragging || dx >= 6 || dy >= 6))
@@ -1745,7 +1818,50 @@ void PickManager::OnMouseMove(vtkObject* caller, unsigned long, void* clientData
     {
         self->m_cbMouseMove->AbortFlagOn();
         self->updateDragRect(self->m_dragStart[0], self->m_dragStart[1], self->m_dragEnd[0],
-                             self->m_dragEnd[1], true);
+                             self->m_dragEnd[1], true, self->m_dragBoxDeselect);
+    }
+}
+
+void PickManager::OnLeftButtonReleasePassive(vtkObject* caller, unsigned long, void* clientData,
+                                             void*)
+{
+    auto* self = static_cast<PickManager*>(clientData);
+    auto iren = vtkRenderWindowInteractor::SafeDownCast(caller);
+    if (!self || !iren || !self->m_leftDown || self->m_styleDisabledByBoxSelect)
+        return;
+
+    // InteractorStyle 在左键按下时调用 GrabFocus()，会跳过非 Passive 的 LeftButtonReleaseEvent。
+    // 这里专门接管未禁用相机的单击释放路径（CellPickTool::Click 首次单击及常规状态清理）。
+    if (self->cellPickingActive() && self->m_cellPickTool == CellPickTool::Click)
+    {
+        int xy[2];
+        iren->GetEventPosition(xy);
+        self->m_dragEnd[0] = xy[0];
+        self->m_dragEnd[1] = xy[1];
+        const bool dragged = self->m_dragMoved ||
+                             (std::abs(xy[0] - self->m_dragStart[0]) > 6) ||
+                             (std::abs(xy[1] - self->m_dragStart[1]) > 6);
+        const bool remove = self->effectiveCellPickRemove(iren);
+        self->m_leftDown = false;
+        self->m_dragMoved = false;
+        self->m_cellDragBox = false;
+        self->m_cellFreehandDragging = false;
+        if (!dragged)
+        {
+            const int px = xy[0];
+            const int py = xy[1];
+            QTimer::singleShot(0, self, [self, px, py, remove]() {
+                if (self->cellPickingActive() && self->m_cellPickTool == CellPickTool::Click)
+                    self->pickSingleTopCellAt(px, py, remove);
+            });
+        }
+        return;
+    }
+
+    if (!self->cellPickingActive() && !self->m_dragUseBox)
+    {
+        self->m_leftDown = false;
+        self->m_dragMoved = false;
     }
 }
 
@@ -1916,6 +2032,7 @@ void PickManager::OnRightButtonRelease(vtkObject* caller, unsigned long, void* c
     // Right-click on an unselected domain selects it first so the context menu acts immediately.
     if (self->m_pickMode == PickMode::Domain && self->isClickPickEnabledForActive())
     {
+        attachSolidPickLocator(self->m_cellPicker, self->m_solidPickDataSet);
         if (self->m_cellPicker && self->m_visual && self->m_visual->renderer() &&
             self->m_cellPicker->Pick(xy[0], xy[1], 0.0, self->m_visual->renderer()))
         {
@@ -2028,9 +2145,11 @@ DomainKey PickManager::resolveDomainKeyForCell(GridKind kind, vtkDataSet* ds, vt
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshSvc)
         return DomainKey{};
-    const MshPickMap map = meshSvc->mshPickMapSolid();
     const QString preferred =
         m_preferredDomainCategoryByDomainUuid.value(m_currentDomain).value(m_currentUUid);
+    if (const MshPickMap* mapPtr = meshSvc->mshPickMapSolidPtr())
+        return resolveDomainKeyFromMap(*mapPtr, kind, ds, cellId, preferred);
+    const MshPickMap map = meshSvc->mshPickMapSolid();
     return resolveDomainKeyFromMap(map, kind, ds, cellId, preferred);
 }
 
@@ -2042,6 +2161,7 @@ bool PickManager::pickAt(int x, int y)
     if (!ren)
         return false;
 
+    attachSolidPickLocator(m_cellPicker, m_solidPickDataSet);
     if (!m_cellPicker->Pick(x, y, 0.0, ren))
         return false;
 
@@ -4209,8 +4329,12 @@ void PickManager::clearPreviewSelection(const QString& domain, const QString& uu
 void PickManager::setBoxSelectEnabled(const QString& domain, const QString& uuid, bool enabled)
 {
     m_boxSelectEnabledByDomainUuid[domain][uuid] = enabled;
-    if (domain == m_currentDomain && uuid == m_currentUUid && !enabled)
-        updateDragRect(0, 0, 0, 0, false);
+    if (domain == m_currentDomain && uuid == m_currentUUid)
+    {
+        if (!enabled)
+            updateDragRect(0, 0, 0, 0, false);
+        emitInteractionStatus();
+    }
 }
 
 void PickManager::setPreferredDomainCategory(const QString& domain, const QString& uuid,
@@ -4221,6 +4345,8 @@ void PickManager::setPreferredDomainCategory(const QString& domain, const QStrin
 
 void PickManager::setClickPickEnabled(const QString& domain, const QString& uuid, bool enabled)
 {
+    const bool hadValue = m_clickPickEnabledByDomainUuid.value(domain).contains(uuid);
+    const bool prev = m_clickPickEnabledByDomainUuid.value(domain).value(uuid, true);
     m_clickPickEnabledByDomainUuid[domain][uuid] = enabled;
 
     // 页面可能在网格重新导入后仍处于激活状态，但交互观察器已经被其他页面拆除。
@@ -4230,6 +4356,65 @@ void PickManager::setClickPickEnabled(const QString& domain, const QString& uuid
     {
         setupPicking();
     }
+
+    if (!hadValue || prev != enabled)
+        emit clickPickEnabledChanged(domain, uuid, enabled);
+    if (domain == m_currentDomain && uuid == m_currentUUid)
+        emitInteractionStatus();
+}
+
+void PickManager::emitInteractionStatus()
+{
+    if (m_currentDomain.isEmpty() || m_currentUUid.isEmpty())
+    {
+        emit interactionStatusChanged(QString(), false);
+        return;
+    }
+
+    if (cellPickingActive())
+    {
+        const QString toolText =
+            (m_cellPickTool == CellPickTool::Box)
+                ? QStringLiteral("矩形框选")
+                : ((m_cellPickTool == CellPickTool::Polygon) ? QStringLiteral("多边形圈选")
+                                                             : QStringLiteral("点选"));
+        const QString opText =
+            (m_cellPickOp == CellPickBoolean::Remove) ? QStringLiteral("减选")
+                                                      : QStringLiteral("加选");
+        QString text = QStringLiteral("单元选择（%1 · %2）").arg(toolText, opText);
+        if (m_cellPickTool == CellPickTool::Polygon)
+            text += QStringLiteral("  ·  左键顶点/拖拽套索  ·  Enter 闭合  ·  Esc 取消  ·  Alt+左键旋转");
+        else
+            text += QStringLiteral("  ·  Alt+左键旋转  ·  Ctrl 临时反转");
+        emit interactionStatusChanged(text, true);
+        return;
+    }
+
+    QString modeText;
+    switch (m_pickMode)
+    {
+    case PickMode::Node: modeText = QStringLiteral("节点"); break;
+    case PickMode::Edge: modeText = QStringLiteral("网格边"); break;
+    case PickMode::Face: modeText = QStringLiteral("网格面"); break;
+    case PickMode::Domain: modeText = QStringLiteral("网格区域"); break;
+    }
+
+    const bool clickOn = isClickPickEnabledForActive();
+    const bool boxOn = isBoxSelectEnabledForActive();
+    QStringList hints;
+    if (clickOn)
+        hints << QStringLiteral("%1点选已开启（左键点击选择）").arg(modeText);
+    else if (boxOn)
+        hints << QStringLiteral("%1拾取（仅框选，左键拖拽旋转）").arg(modeText);
+    else
+        hints << QStringLiteral("%1浏览模式（左键拖拽旋转）").arg(modeText);
+
+    if (boxOn)
+        hints << QStringLiteral("Shift 拖拽框选") << QStringLiteral("Ctrl 拖拽反选");
+    if (clickOn)
+        hints << QStringLiteral("Esc 暂停点选");
+
+    emit interactionStatusChanged(hints.join(QStringLiteral("  ·  ")), true);
 }
 
 bool PickManager::isBoxSelectEnabledForActive() const
@@ -4246,7 +4431,7 @@ bool PickManager::isClickPickEnabledForActive() const
     return m_clickPickEnabledByDomainUuid.value(m_currentDomain).value(m_currentUUid, true);
 }
 
-void PickManager::updateDragRect(int x0, int y0, int x1, int y1, bool visible)
+void PickManager::updateDragRect(int x0, int y0, int x1, int y1, bool visible, bool deselect)
 {
     if (!m_dragRectActor || !m_visual || !m_visual->renderer())
         return;
@@ -4258,6 +4443,12 @@ void PickManager::updateDragRect(int x0, int y0, int x1, int y1, bool visible)
             m_visual->render();
         return;
     }
+
+    // 蓝青框表示加选（Shift），暖红框表示反选（Ctrl），拖拽时一眼可区分
+    if (deselect)
+        m_dragRectActor->GetProperty()->SetColor(0.90, 0.28, 0.22);
+    else
+        m_dragRectActor->GetProperty()->SetColor(0.12, 0.56, 0.96);
 
     auto* ren = m_visual->renderer();
     auto* rw = ren->GetRenderWindow();
@@ -4315,10 +4506,12 @@ bool PickManager::hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselec
         return false;
 
     QVector<QPair<vtkActor*, int>> actorVisBackup;
+    QSet<vtkActor*> hiddenActors;
     auto hideActorForSelect = [&](vtkActor* actor)
     {
-        if (!actor)
+        if (!actor || hiddenActors.contains(actor))
             return;
+        hiddenActors.insert(actor);
         actorVisBackup.append({actor, actor->GetVisibility()});
         actor->SetVisibility(false);
     };
@@ -4326,6 +4519,21 @@ bool PickManager::hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselec
     hideActorForSelect(m_previewSelActor);
     hideActorForSelect(m_edgeActor);
     hideActorForSelect(m_previewEdgeActor);
+    hideActorForSelect(m_lineNodeActor);
+
+    // 临时隐藏所有不可拾取的辅助图元（荷载方向箭头、位移约束箭头等），
+    // 避免它们写入深度缓冲遮挡网格，导致 Shift 框选或 Ctrl 反选漏选/无法取消。
+    if (vtkActorCollection* actors = ren->GetActors())
+    {
+        actors->InitTraversal();
+        while (vtkActor* actor = actors->GetNextActor())
+        {
+            if (!actor || actor == m_solidProp || actor == m_lineProp)
+                continue;
+            if (actor->GetVisibility() && !actor->GetPickable())
+                hideActorForSelect(actor);
+        }
+    }
 
     QVector<QPair<vtkActor2D*, int>> actor2DVisBackup;
     auto hideActor2DForSelect = [&](vtkActor2D* actor)
@@ -4850,8 +5058,15 @@ bool PickManager::hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselec
         auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
         if (!meshSvc)
             return false;
-        // Fetch MshPickMap once outside the cell loop so box-selecting thousands of faces stays O(N).
-        const MshPickMap map = meshSvc->mshPickMapSolid();
+        // Zero-copy lookup when service exposes direct const MshPickMap pointer.
+        MshPickMap fallbackMap;
+        const MshPickMap* mapPtr = meshSvc->mshPickMapSolidPtr();
+        if (!mapPtr)
+        {
+            fallbackMap = meshSvc->mshPickMapSolid();
+            mapPtr = &fallbackMap;
+        }
+        const MshPickMap& map = *mapPtr;
         const QString preferred =
             m_preferredDomainCategoryByDomainUuid.value(m_currentDomain).value(m_currentUUid);
         QSet<DomainKey> hitKeys;
@@ -5159,6 +5374,7 @@ bool PickManager::hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselec
             {
                 setFaceSelected_NoRefresh(kind, packFaceKey(origCellId, origFaceLocalId),
                                           !deselect);
+                noteSelectionTouched(kind);
                 changed = true;
 
             }
@@ -5170,6 +5386,7 @@ bool PickManager::hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselec
                 if (solidCell->GetCellDimension() == 2)
                 {
                     setFaceSelected_NoRefresh(kind, packFaceKey(pickedCellId, 15), !deselect);
+                    noteSelectionTouched(kind);
                     changed = true;
                     continue;
                 }
@@ -5178,6 +5395,7 @@ bool PickManager::hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselec
                 for (int fi = 0; fi < nFaces; ++fi)
                 {
                     setFaceSelected_NoRefresh(kind, packFaceKey(pickedCellId, fi), !deselect);
+                    noteSelectionTouched(kind);
                     changed = true;
                 }
             }
@@ -6009,10 +6227,42 @@ void PickManager::OnKeyPress(vtkObject* caller, unsigned long, void* clientData,
 {
     auto* self = static_cast<PickManager*>(clientData);
     auto* iren = vtkRenderWindowInteractor::SafeDownCast(caller);
-    if (!self || !iren || !self->cellPickingActive())
+    if (!self || !iren)
         return;
 
     const QString sym = QString::fromLatin1(iren->GetKeySym()).trimmed();
+    if (!self->cellPickingActive())
+    {
+        if (sym == QLatin1String("Escape") &&
+            !self->m_currentDomain.isEmpty() && !self->m_currentUUid.isEmpty())
+        {
+            if (self->m_leftDown && self->m_dragUseBox)
+            {
+                self->m_cbKeyPress->AbortFlagOn();
+                self->m_leftDown = false;
+                self->m_dragMoved = false;
+                self->m_dragUseBox = false;
+                self->m_dragBoxDeselect = false;
+                self->updateDragRect(0, 0, 0, 0, false);
+                if (self->m_styleDisabledByBoxSelect)
+                {
+                    if (auto* style = iren->GetInteractorStyle())
+                        style->SetEnabled(1);
+                    self->m_styleDisabledByBoxSelect = false;
+                }
+                return;
+            }
+            if (self->isClickPickEnabledForActive())
+            {
+                self->m_cbKeyPress->AbortFlagOn();
+                self->clearPreviewSelection(self->m_currentDomain, self->m_currentUUid,
+                                            self->m_pickMode);
+                self->setClickPickEnabled(self->m_currentDomain, self->m_currentUUid, false);
+            }
+        }
+        return;
+    }
+
     if (self->m_cellPickTool == CellPickTool::Polygon && !self->m_lassoVertices.isEmpty())
     {
         if (sym == QLatin1String("Escape"))
@@ -6061,6 +6311,7 @@ void PickManager::setCellPickingConfig(const QString& domain, const QString& uui
         cancelActivePolygon();
     if (enabled && (m_currentDomain != domain || m_currentUUid != uuid))
         activate(domain, uuid, PickMode::Face);
+    emitInteractionStatus();
 }
 
 void PickManager::clearCellPickingConfig(const QString& domain, const QString& uuid)
@@ -6077,6 +6328,7 @@ void PickManager::clearCellPickingConfig(const QString& domain, const QString& u
     m_cellPickRestrictAllowed = false;
     m_cellPickAllowedIds.clear();
     cancelActivePolygon();
+    emitInteractionStatus();
 }
 
 void PickManager::setCellPickingOverrideActor(vtkProp* overrideProp,
@@ -6184,6 +6436,8 @@ bool PickManager::pickSingleTopCellAt(int x, int y, bool remove)
     picker->InitializePickList();
     picker->AddPickList(activeProp);
     picker->PickFromListOn();
+    if (activeProp == m_solidProp)
+        attachSolidPickLocator(picker, m_solidPickDataSet);
     if (!picker->Pick(x, y, 0.0, m_visual->renderer()))
         return false;
 
@@ -6203,12 +6457,16 @@ bool PickManager::pickSingleTopCellAt(int x, int y, bool remove)
         return false;
 
     int meshDim = 0;
-    for (vtkIdType cid = 0; cid < m_gridSolid->GetNumberOfCells(); ++cid)
-        if (vtkCell* c = m_gridSolid->GetCell(cid))
-            meshDim = qMax(meshDim, c->GetCellDimension());
+    const vtkIdType totalCells = m_gridSolid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < totalCells; ++cid)
+    {
+        meshDim = qMax(meshDim, vtkCellTypes::GetDimension(m_gridSolid->GetCellType(cid)));
+        if (meshDim >= 3)
+            break;
+    }
 
-    vtkCell* cell = m_gridSolid->GetCell(origCid);
-    if (!cell || cell->GetCellDimension() != meshDim || meshDim < 2)
+    const int pickedDim = vtkCellTypes::GetDimension(m_gridSolid->GetCellType(origCid));
+    if (pickedDim != meshDim || meshDim < 2)
         return false;
     if (m_cellPickRestrictAllowed && !m_cellPickAllowedIds.contains(origCid))
         return false;

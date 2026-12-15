@@ -10,8 +10,8 @@ class VisualWidgetService;
 class vtkUnstructuredGrid;
 class vtkThreshold;
 class vtkContourFilter;
+class vtkGeometryFilter;
 class vtkPolyDataMapper;
-class vtkDataSetMapper;
 class vtkActor;
 class vtkCellDataToPointData;
 
@@ -91,11 +91,13 @@ class IsosurfaceSegmentationWidget : public BasePage
     QString m_dataPath;
     double m_scalarRange[2]{0.0, 1.0};
 
-    // 分割：两侧 + 中间等值面
+    // 分割：两侧（多线程 vtkGeometryFilter 抽面）+ 中间等值面
     vtkSmartPointer<vtkThreshold> m_threshLow;
     vtkSmartPointer<vtkThreshold> m_threshHigh;
-    vtkSmartPointer<vtkDataSetMapper> m_mapperLow;
-    vtkSmartPointer<vtkDataSetMapper> m_mapperHigh;
+    vtkSmartPointer<vtkGeometryFilter> m_surfaceLow;
+    vtkSmartPointer<vtkGeometryFilter> m_surfaceHigh;
+    vtkSmartPointer<vtkPolyDataMapper> m_mapperLow;
+    vtkSmartPointer<vtkPolyDataMapper> m_mapperHigh;
     vtkSmartPointer<vtkActor> m_actorLow;
     vtkSmartPointer<vtkActor> m_actorHigh;
 

@@ -158,9 +158,7 @@ class SlopeExcavationProxyPage : public BasePage
         {
             m_hintLabel = new QLabel(hintText, this);
             m_hintLabel->setWordWrap(true);
-            m_hintLabel->setStyleSheet(QStringLiteral(
-                "color: #4f6478; padding: 6px 8px; background: #f4f7fa; "
-                "border: 1px solid #dbe4ee; border-radius: 4px;"));
+            m_hintLabel->setProperty("infoBanner", true);
             layout->addWidget(m_hintLabel);
         }
         if (m_target)
@@ -1862,6 +1860,11 @@ bool Solver::loadProject()
                     });
             connect(seepagePage, &SeepageWidget::requirementsChanged, this,
                     [this, analysisNode]() { syncSeepageConditionalNodes(analysisNode); });
+            connect(seepagePage, &SeepageWidget::navigateToBoundaryRequested, this,
+                    [this, analysisNode](const QString& pageType)
+                    {
+                        navigateToChildByPageType(analysisNode, pageType);
+                    });
             connectStopRequest(seepagePage);
             analysisPage = seepagePage;
         }
@@ -1879,6 +1882,11 @@ bool Solver::loadProject()
                     });
             connect(stressPage, &DamAnalysisWidget::requirementsChanged, this,
                     [this, analysisNode]() { syncDamConditionalNodes(analysisNode); });
+            connect(stressPage, &DamAnalysisWidget::navigateToNodeRequested, this,
+                    [this, analysisNode](const QString& pageType)
+                    {
+                        navigateToChildByPageType(analysisNode, pageType);
+                    });
             connectDamLayerUpdates(stressPage, analysisNode);
             connectStopRequest(stressPage);
             analysisPage = stressPage;
@@ -1896,6 +1904,11 @@ bool Solver::loadProject()
                         onComputeSlopeStability(analysisNode);
                     });
             connectSlopeExcavationSignals(slopePage, analysisNode);
+            connect(slopePage, &SlopeStabilityWidget::navigateToChildRequested, this,
+                    [this, analysisNode](const QString& pageType)
+                    {
+                        navigateToChildByPageType(analysisNode, pageType);
+                    });
             connect(slopePage, &SlopeStabilityWidget::limitEquilibriumRequested, this,
                     &Solver::onSpecificationCheckAction);
             connectStopRequest(slopePage);
@@ -2147,6 +2160,11 @@ bool Solver::loadProject()
             {
                 connect(geoPage, &GeoStressRegressionWidget::calculationModeChanged, this,
                         [this, node]{syncGeoStressConditionalNodes(node);});
+                connect(geoPage, &GeoStressRegressionWidget::navigateToChildRequested, this,
+                        [this, node](const QString& pageType)
+                        {
+                            navigateToChildByPageType(node, pageType);
+                        });
                 connect(geoPage, &GeoStressRegressionWidget::computeRequested, this,
                         [this, node]()
                         {
@@ -2171,6 +2189,11 @@ bool Solver::loadProject()
                         {
                             syncCaveSupportConditionalNodes(node);
                         });
+                connect(supportPage, &CaveSupportComputationPage::navigateToChildRequested, this,
+                        [this, node](const QString& pageType)
+                        {
+                            navigateToChildByPageType(node, pageType);
+                        });
                 connectStopRequest(supportPage);
             }
             else if (auto* blockPage = dynamic_cast<CaveBlockStabilityWidget*>(page))
@@ -2186,6 +2209,11 @@ bool Solver::loadProject()
             {
                 connect(cyclePage, &FillStorageCyclePage::requirementsChanged, this,
                         [this, analysisNode]() { syncDamConditionalNodes(analysisNode); });
+                connect(cyclePage, &FillStorageCyclePage::navigateToBoundaryRequested, this,
+                        [this, analysisNode](const QString& pageType)
+                        {
+                            navigateToChildByPageType(analysisNode, pageType);
+                        });
             }
             else if (auto* dynamicPage = dynamic_cast<DamDynamicAnalysisPage*>(page))
             {
@@ -2778,15 +2806,6 @@ void Solver::initTreeMenu()
                 {
                     ContextMenuHub::addSeparator(menu);
                     ContextMenuHub::addAction(
-                        menu, this, "定位地应力回归分析",
-                        [this, uuid]()
-                        {
-                            auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
-                            auto* analysisNode = pm ? pm->findNodeByUuid(uuid) : nullptr;
-                            if (analysisNode)
-                                addGeoStressRegressionNode(analysisNode, true, false);
-                        });
-                    ContextMenuHub::addAction(
                         menu, this, "新增开挖级",
                         [this, uuid]()
                         {
@@ -2801,18 +2820,6 @@ void Solver::initTreeMenu()
                                 navigateToSlopeExcavationStage(analysisNode, idx);
                             }
                         });
-                    if (excavation->reinforced())
-                    {
-                        ContextMenuHub::addAction(
-                            menu, this, "定位开挖面加固",
-                            [this, uuid]()
-                            {
-                                auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
-                                auto* analysisNode = pm ? pm->findNodeByUuid(uuid) : nullptr;
-                                if (analysisNode)
-                                    navigateToSlopeReinforcement(analysisNode);
-                            });
-                    }
                 }
             }
             else if (kind == QStringLiteral("SlopeExcavationStage"))
@@ -2847,28 +2854,6 @@ void Solver::initTreeMenu()
                         auto* analysisNode = pm ? pm->findNodeByUuid(uuid) : nullptr;
                         if (analysisNode)
                             duplicateSlopeLimitAnalysisNode(analysisNode);
-                    });
-            }
-            else if (kind == QStringLiteral("CaveExcavationAnalysis"))
-            {
-                ContextMenuHub::addSeparator(menu);
-                ContextMenuHub::addAction(
-                    menu, this, "定位地应力回归分析",
-                    [this, uuid]()
-                    {
-                        auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
-                        auto* analysisNode = pm ? pm->findNodeByUuid(uuid) : nullptr;
-                        if (analysisNode)
-                            addGeoStressRegressionNode(analysisNode, true);
-                    });
-                ContextMenuHub::addAction(
-                    menu, this, "定位开挖与加固分析",
-                    [this, uuid]()
-                    {
-                        auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
-                        auto* analysisNode = pm ? pm->findNodeByUuid(uuid) : nullptr;
-                        if (analysisNode)
-                            addCaveSupportComputationNode(analysisNode, true);
                     });
             }
             else if (kind == QStringLiteral("CaveSupportComputation"))
@@ -2963,12 +2948,14 @@ void Solver::initTreeMenu()
             {
                 ContextMenuHub::addSeparator(menu);
                 ContextMenuHub::addAction(menu, this, "重命名",
-                                          [this, uuid]() { renameNodeByUuid(uuid); });
+                                          [this, uuid]() { renameNodeByUuid(uuid); },
+                                          QStringLiteral("rename"));
             }
             if (canDeleteNode(menuNode))
             {
                 ContextMenuHub::addAction(menu, this, "删除",
-                                          [this, uuid]() { removeNodeByUuid(uuid); });
+                                          [this, uuid]() { removeNodeByUuid(uuid); },
+                                          QStringLiteral("delete"));
             }
         },
         0,
@@ -3326,6 +3313,7 @@ void Solver::normalizeChildNodeOrder(ProjectNode* parent) const
 
     parent->takeChildren();
     parent->addChildren(sortedItems);
+    parent->syncSubtreeHiddenState();
 
     for (auto it = expandedStates.cbegin(); it != expandedStates.cend(); ++it)
         it.key()->setExpanded(it.value());
@@ -3638,7 +3626,7 @@ void Solver::setupNodeRole(ProjectNode* node, const QString& kind) const
     node->setData(0, ProjectNode::RoleModule, "Solver");
     node->setData(0, ProjectNode::RoleKind, kind);
     node->setData(0, ProjectNode::RoleDimmed, false);
-    node->setIcon(0, QIcon());
+    node->updateDefaultIcon();
     QStringList tooltip;
     const QString relationship = solverNodeRelationshipHint(node);
     if (!relationship.isEmpty())
@@ -3899,6 +3887,11 @@ void Solver::addFillStorageCycleNode(ProjectNode* analysisNode, bool setCurrent)
     analysisNode->setExpanded(true);
     connect(fillStorageCyclePage, &FillStorageCyclePage::requirementsChanged, this,
             [this, analysisNode]() { syncDamConditionalNodes(analysisNode); });
+    connect(fillStorageCyclePage, &FillStorageCyclePage::navigateToBoundaryRequested, this,
+            [this, analysisNode](const QString& pageType)
+            {
+                navigateToChildByPageType(analysisNode, pageType);
+            });
     normalizeChildNodeOrder(analysisNode);
     syncDamAnalysisMCase(analysisNode);
     syncDamConditionalNodes(analysisNode);
@@ -4015,6 +4008,11 @@ void Solver::addGeoStressRegressionNode(ProjectNode* analysisNode, bool setCurre
             });
     connect(page, &GeoStressRegressionWidget::calculationModeChanged, this,
             [this, node]{syncGeoStressConditionalNodes(node);});
+    connect(page, &GeoStressRegressionWidget::navigateToChildRequested, this,
+            [this, node](const QString& pageType)
+            {
+                navigateToChildByPageType(node, pageType);
+            });
             connectStopRequest(page);
 
     for (int i = 0; i < minimumGeoStressSideFaceCount(); ++i)
@@ -4113,6 +4111,7 @@ void Solver::addGeoStressOuterForceNode(ProjectNode* geostressNode, bool setCurr
     auto* node = new ProjectNode(QStringLiteral("外面力"), QUuid::createUuid().toString(), page);
     setupNodeRole(node, "GeoStressRegressionOuterForce");
     geostressNode->addChild(node);
+    connectBoundaryStatus(node);
     geostressNode->setExpanded(true);
     syncChildNodeNames(geostressNode);
     syncGeoStressConditionalNodes(geostressNode);
@@ -4264,6 +4263,11 @@ void Solver::addCaveSupportComputationNode(ProjectNode* analysisNode, bool setCu
             [this, node](bool)
             {
                 syncCaveSupportConditionalNodes(node);
+            });
+    connect(page, &CaveSupportComputationPage::navigateToChildRequested, this,
+            [this, node](const QString& pageType)
+            {
+                navigateToChildByPageType(node, pageType);
             });
     connectStopRequest(page);
     addCaveLiningBoundaryNode(node, true, false);
@@ -4451,6 +4455,11 @@ void Solver::onSeepageAction()
              });
     connect(seepagePage, &SeepageWidget::requirementsChanged, this,
             [this, analysisNode]() { syncSeepageConditionalNodes(analysisNode); });
+    connect(seepagePage, &SeepageWidget::navigateToBoundaryRequested, this,
+            [this, analysisNode](const QString& pageType)
+            {
+                navigateToChildByPageType(analysisNode, pageType);
+            });
     connectStopRequest(seepagePage);
 
     auto addBoundary = [&](const QString& name, const QString& pageType,
@@ -4508,6 +4517,11 @@ void Solver::onStressStrainAction()
              });
     connect(stressPage, &DamAnalysisWidget::requirementsChanged, this,
             [this, analysisNode]() { syncDamConditionalNodes(analysisNode); });
+    connect(stressPage, &DamAnalysisWidget::navigateToNodeRequested, this,
+            [this, analysisNode](const QString& pageType)
+            {
+                navigateToChildByPageType(analysisNode, pageType);
+            });
     connectDamLayerUpdates(stressPage, analysisNode);
     connectStopRequest(stressPage);
 
@@ -4604,6 +4618,11 @@ void Solver::onSlopeStabilityAction()
                 onComputeSlopeStability(analysisNode);
             });
     connectSlopeExcavationSignals(slopePage, analysisNode);
+    connect(slopePage, &SlopeStabilityWidget::navigateToChildRequested, this,
+            [this, analysisNode](const QString& pageType)
+            {
+                navigateToChildByPageType(analysisNode, pageType);
+            });
     connect(slopePage, &SlopeStabilityWidget::limitEquilibriumRequested, this,
             &Solver::onSpecificationCheckAction);
     connectStopRequest(slopePage);
@@ -7560,11 +7579,56 @@ void Solver::syncGeoStressConditionalNodes(ProjectNode* geostressNode) const
         else if (auto* force = dynamic_cast<GeoStressOuterForcePage*>(child->getPage()))
         {
             force->setCalculationMode(page->calculationModeCode());
+            count = force->selectionCount();
             childActive = true;
         }
         updateBoundaryNodeStatus(child, count, childActive,
             QStringLiteral("仅计算自重应力时不参与计算；切换至实测地应力回归后启用。"));
     }
+}
+
+void Solver::navigateToChildByPageType(ProjectNode* owner, const QString& pageType) const
+{
+    if (!owner || pageType.isEmpty())
+        return;
+    ProjectNode* target = findChildByPageType(owner, pageType);
+    if (!target)
+        return;
+    if (target->isHidden())
+        target->setHidden(false);
+    owner->setExpanded(true);
+    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+        pm->setCurrentItem(target);
+}
+
+void Solver::setConditionalNodeVisibility(ProjectNode* node, bool enabled) const
+{
+    if (!node)
+        return;
+    if (!enabled)
+    {
+        if (QTreeWidget* tree = node->treeWidget())
+        {
+            QTreeWidgetItem* current = tree->currentItem();
+            bool insideNode = false;
+            for (QTreeWidgetItem* p = current; p; p = p->parent())
+            {
+                if (p == node)
+                {
+                    insideNode = true;
+                    break;
+                }
+            }
+            if (insideNode && node->parent())
+                tree->setCurrentItem(node->parent());
+        }
+    }
+    const bool wasHidden = node->isHidden();
+    node->setData(0, ProjectNode::RoleConditionallyHidden, !enabled);
+    if (node->treeWidget() != nullptr)
+        node->setHidden(!enabled);
+    if (enabled && wasHidden && node->parent())
+        node->parent()->setExpanded(true);
 }
 
 void Solver::updateBoundaryNodeStatus(ProjectNode* node, int selectionCount, bool enabled,
@@ -7574,7 +7638,8 @@ void Solver::updateBoundaryNodeStatus(ProjectNode* node, int selectionCount, boo
         return;
     node->setData(0, ProjectNode::RoleDimmed, !enabled);
     node->setForeground(0, enabled ? QBrush() : QBrush(QColor(QStringLiteral("#8a95a5"))));
-    node->setIcon(0, QIcon());
+    if (node->icon(0).isNull())
+        node->updateDefaultIcon();
 
     Qt::ItemFlags flags = node->flags();
     flags.setFlag(Qt::ItemIsEnabled, enabled);
@@ -7582,6 +7647,9 @@ void Solver::updateBoundaryNodeStatus(ProjectNode* node, int selectionCount, boo
     node->setFlags(flags);
     if (node->getPage() && node->getPage()->getWidget())
         node->getPage()->getWidget()->setEnabled(enabled);
+
+    // 条件未启用时隐藏节点但保留后台对象与选区数据，消灭树上“点不动的灰节点”。
+    setConditionalNodeVisibility(node, enabled);
 
     QString objectName = QStringLiteral("网格节点");
     if (dynamic_cast<StressBoundaryPage*>(node->getPage()))
@@ -7670,6 +7738,20 @@ void Solver::connectBoundaryStatus(ProjectNode* node) const
                     else if (parent && parent->data(0, ProjectNode::RoleKind).toString() ==
                                            QStringLiteral("CaveSupportComputation"))
                         syncCaveSupportConditionalNodes(parent);
+                    else
+                        updateBoundaryNodeStatus(node, count);
+                });
+        updateBoundaryNodeStatus(node, page->selectionCount());
+    }
+    else if (auto* page = dynamic_cast<GeoStressOuterForcePage*>(node->getPage()))
+    {
+        connect(page, &GeoStressOuterForcePage::selectionCountChanged, this,
+                [this, node](int count)
+                {
+                    auto* parent = dynamic_cast<ProjectNode*>(node->parent());
+                    if (parent && parent->data(0, ProjectNode::RoleKind).toString() ==
+                                      QStringLiteral("GeoStressRegression"))
+                        syncGeoStressConditionalNodes(parent);
                     else
                         updateBoundaryNodeStatus(node, count);
                 });
@@ -8179,14 +8261,14 @@ void Solver::syncDamConditionalNodes(ProjectNode* analysisNode) const
         }
     }
 
-    // 一个土石坝分析节点本身就是一个工况；两个兄弟子节点始终保留。
-    // “填筑蓄水”在仅动力计算时仍用于查看/匹配既有静力状态；
-    // “动力分析”在仅静力计算时参照“结冰区域”的交互方式置灰，而不是隐藏。
+    // 一个土石坝分析节点本身就是一个工况；动力分析子节点随模式按需显隐（保留配置不丢数据）。
     if (dynamicNode)
     {
         dynamicNode->setData(0, ProjectNode::RoleDimmed, !dynamicEnabled);
         dynamicNode->setForeground(
             0, dynamicEnabled ? QBrush() : QBrush(QColor(QStringLiteral("#8a95a5"))));
+        if (dynamicNode->icon(0).isNull())
+            dynamicNode->updateDefaultIcon();
 
         Qt::ItemFlags flags = dynamicNode->flags();
         flags.setFlag(Qt::ItemIsEnabled, dynamicEnabled);
@@ -8194,6 +8276,8 @@ void Solver::syncDamConditionalNodes(ProjectNode* analysisNode) const
         dynamicNode->setFlags(flags);
         if (dynamicNode->getPage() && dynamicNode->getPage()->getWidget())
             dynamicNode->getPage()->getWidget()->setEnabled(dynamicEnabled);
+
+        setConditionalNodeVisibility(dynamicNode, dynamicEnabled);
 
         QStringList tooltip;
         const QString relationship = solverNodeRelationshipHint(dynamicNode);
@@ -8300,6 +8384,8 @@ void Solver::syncDamConditionalNodes(ProjectNode* analysisNode) const
         {
             const bool enabled = region->getPageType() != QStringLiteral("DamIceRegion")
                                  || page->freezeThawEnabled();
+            if (region->getPageType() == QStringLiteral("DamIceRegion"))
+                page->setIceRegionSelectionCount(region->selectionCount());
             updateBoundaryNodeStatus(child, region->selectionCount(), enabled,
                                      QStringLiteral("结冰区域变形未启用"));
         }
@@ -8317,6 +8403,9 @@ void Solver::syncCaveSupportConditionalNodes(ProjectNode* supportNode) const
     const bool showStatic = (page->calculationTypeCode() != 2);
     const bool liningEnabled = showStatic && page->liningEnabled();
     const bool craneEnabled = showStatic && page->craneBeamEnabled();
+    int innerCount = 0;
+    int outerCount = 0;
+    int craneCount = 0;
     for (ProjectNode* child : supportNode->getChildren())
     {
         if (!child || !child->getPage())
@@ -8327,6 +8416,10 @@ void Solver::syncCaveSupportConditionalNodes(ProjectNode* supportNode) const
             if (type == QStringLiteral("CaveLiningInnerBoundary")
                 || type == QStringLiteral("CaveLiningOuterBoundary"))
             {
+                if (type == QStringLiteral("CaveLiningInnerBoundary"))
+                    innerCount = boundary->selectionCount();
+                else
+                    outerCount = boundary->selectionCount();
                 updateBoundaryNodeStatus(
                     child, boundary->selectionCount(), liningEnabled,
                     QStringLiteral("衬砌内力计算未启用"));
@@ -8334,11 +8427,14 @@ void Solver::syncCaveSupportConditionalNodes(ProjectNode* supportNode) const
         }
         else if (auto* cranePage = dynamic_cast<CaveCraneBeamAreaPage*>(child->getPage()))
         {
+            craneCount = cranePage->selectionCount();
             updateBoundaryNodeStatus(
                 child, cranePage->selectionCount(), craneEnabled,
                 QStringLiteral("吊车梁施工未启用"));
         }
     }
+    page->setLiningSelectionCounts(innerCount, outerCount);
+    page->setCraneBeamSelectionCount(craneCount);
 }
 
 ProjectNode* Solver::topLevelAnalysisNode(ProjectNode* node) const
@@ -8739,8 +8835,19 @@ bool Solver::beginCommonCompute(
 
         if (sourceIsDat)
         {
-            // DAT 导入时已经保存公共副本，这里只在分析副本缺失时兜底复制。
-            if (!QFile::exists(targetIiin) && !QFile::copy(sourceMeshPath, targetIiin))
+            // 未经编辑的原始 DAT 允许复用原文件；若目标位置不是同一文件则覆盖更新，避免残留旧工况副本。
+            const QString sourceAbs = QFileInfo(sourceMeshPath).absoluteFilePath();
+            const QString targetAbs = QFileInfo(targetIiin).absoluteFilePath();
+            const bool sameFile =
+                QDir::cleanPath(sourceAbs).compare(QDir::cleanPath(targetAbs), Qt::CaseInsensitive) == 0;
+            bool copied = sameFile && QFileInfo::exists(targetIiin);
+            if (!sameFile)
+            {
+                if (QFile::exists(targetIiin))
+                    QFile::remove(targetIiin);
+                copied = QFile::copy(sourceMeshPath, targetIiin);
+            }
+            if (!copied)
             {
                 solverWarning(
                     nullptr, QStringLiteral("请检查网格"),

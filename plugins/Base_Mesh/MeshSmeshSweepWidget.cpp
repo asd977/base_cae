@@ -5,6 +5,7 @@
 
 
 #include <ServiceRegistry.h>
+#include <StyleManager.h>
 #include <EventManager.h>
 #include <services/MeshModuleControllerService.h>
 #include <services/PreProcessingService.h>
@@ -587,7 +588,7 @@ QVariantList MeshSmeshSweepWidget::planes() const
 void MeshSmeshSweepWidget::refreshMode()
 {
     const bool partitioned = hasPartition();
-    if (m_hint) m_hint->setStyleSheet(QString());
+    if (m_hint) StyleManager::setStatusTone(m_hint, QString());
     if (m_batchAddCad) m_batchAddCad->setVisible(!partitioned);
     if (m_syncRegions) m_syncRegions->setVisible(partitioned);
     if (m_partitionButton) m_partitionButton->setText(partitioned ? tr("编辑分块") : tr("分块设置"));
@@ -1135,7 +1136,7 @@ void MeshSmeshSweepWidget::beginObjectPick()
     if (ok)
     {
         m_pickMode = PickObject;
-        m_hint->setStyleSheet(QString());
+        StyleManager::setStatusTone(m_hint, QString());
         m_hint->setText(hasPartition()
             ? tr("选择分块")
             : tr("选择几何体"));
@@ -1262,7 +1263,7 @@ bool MeshSmeshSweepWidget::event(QEvent* ev)
         syncCurrentTask();
         if (hasPartition())
         {
-            m_hint->setStyleSheet(QString());
+            StyleManager::setStatusTone(m_hint, QString());
             if (m_sourceFace->value() <= 0)
                 m_hint->setText(tr("分块 %1") .arg(m_objectId->value()));
             else if (m_targetFace->value() <= 0)
@@ -1272,7 +1273,7 @@ bool MeshSmeshSweepWidget::event(QEvent* ev)
                 QString pairError;
                 if (!validateTask(currentTask(), &pairError))
                 {
-                    m_hint->setStyleSheet(QStringLiteral("color: #b54708; font-weight: 600;"));
+                    StyleManager::setStatusTone(m_hint, QStringLiteral("warn"));
                     m_hint->setText(pairError);
                 }
                 else
@@ -1306,14 +1307,14 @@ bool MeshSmeshSweepWidget::event(QEvent* ev)
                         // Boolean/Partition can split one geometric circle or straight side into
                         // several topological edges.  Keep this visible as a warning, but do not
                         // force the user to rebuild geometry or use modelling history.
-                        m_hint->setStyleSheet(QStringLiteral("color: #b54708; font-weight: 600;"));
+                        StyleManager::setStatusTone(m_hint, QStringLiteral("warn"));
                         m_hint->setText(tr(
                             "起始面与目标面的拓扑边数不一致：%1 / %2。")
                             .arg(sourceEdges).arg(targetEdges));
                     }
                     else
                     {
-                        m_hint->setStyleSheet(QString());
+                        StyleManager::setStatusTone(m_hint, QString());
                         m_hint->setText(tr("已选择起始面与目标面"));
                     }
                 }

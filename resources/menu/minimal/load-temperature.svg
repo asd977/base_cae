@@ -1,8 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
-  <path d="M26 10h12v30a10 10 0 1 1-12 0V10z" stroke="#C9863B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="#475569" fill-opacity="0.08"/>
-  <circle cx="32" cy="46" r="6" fill="#DDA059" stroke="#C9863B" stroke-width="2"/>
-  <path d="M32 42V22" stroke="#C9863B" stroke-width="3" stroke-linecap="round"/>
-  <path d="M40 18h6" stroke="#718096" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M40 26h6" stroke="#718096" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M40 34h4" stroke="#718096" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M10 5.5A2 2 0 0 1 14 5.5V13.2A3.8 3.8 0 1 1 10 13.2Z" fill="#334155" fill-opacity="0.08" stroke="#334155" stroke-width="1.6"/>
+  <line x1="12" y1="8.5" x2="12" y2="15.5" stroke="#C94A4A" stroke-width="1.8"/>
+  <circle cx="12" cy="16.2" r="2" fill="#C94A4A"/>
+  <path d="M16.5 7H19M16.5 10H18.5" stroke="#64748B" stroke-width="1.35"/>
 </svg>

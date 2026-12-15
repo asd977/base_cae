@@ -4,6 +4,7 @@
 #include <services/VisualWidgetService.h>
 
 #include <QHash>
+#include <QImage>
 #include <QList>
 #include <QPointer>
 #include <QString>
@@ -26,6 +27,7 @@ class vtkProp;
 class vtkMapper;
 class vtkTransform;
 class vtkPolyData;
+class vtkInteractorObserver;
 class QFrame;
 class QToolBar;
 class QToolButton;
@@ -92,6 +94,13 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     void setContextToolbar(QWidget* widget) override;
     bool isParallelProjection() const override;
     void setParallelProjection(bool parallel, bool renderNow = true) override;
+    void setCurveHighlightRow(int rowIndex) override;
+    bool exportCurrentCurveCsv(QWidget* parent = nullptr) override;
+    bool exportCurrentCurveImage(QWidget* parent = nullptr) override;
+    bool exportHighResViewImage(QWidget* parent = nullptr) override;
+    void set2DInteractionLocked(bool locked) override;
+    void set2DScaleAxesVisible(bool visible, bool renderNow = true) override;
+    QWidget* renderCanvasWidget() const override;
 
     void showOrientationMarker(bool on);
 
@@ -102,11 +111,12 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     void updateScalarBarTitlePlacement();
     bool eventFilter(QObject* watched, QEvent* event) override;
     bool loadBrandingLogo(const QString& path);
+    void refreshBrandingLogoPixmap();
     void initViewToolbar();
     void setCameraToAxis(double x, double y, double z);
     void rotateCamera(double azimuthDeg, double elevationDeg);
     void zoomCamera(double factor);
-    void exportHighResScreenshot();
+    bool exportHighResScreenshot(QWidget* parent = nullptr);
     void updateProjectionButtonIcon();
     void updateScaleButtonIcon();
     void applyGlobalOpacity(double alpha, bool renderNow = true);
@@ -142,6 +152,7 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     QString m_scalarBarTitleMarkup;
     QPointer<QFrame> m_brandingBadge;
     QPointer<QLabel> m_brandingLogo;
+    QImage m_brandingLogoImage;
     QPointer<QLabel> m_brandingChineseName;
     QPointer<QLabel> m_brandingEnglishName;
     bool m_brandingDesiredVisible = true;
@@ -171,4 +182,7 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     bool m_postViewActive = false;
     bool m_prePostFxaaEnabled = false;
     vtkSmartPointer<vtkFXAAOptions> m_prePostFxaaOptions;
+    bool m_is2DLocked = false;
+    bool m_savedScaleVisibleBefore2D = false;
+    vtkSmartPointer<vtkInteractorObserver> m_savedInteractorStyle;
 };

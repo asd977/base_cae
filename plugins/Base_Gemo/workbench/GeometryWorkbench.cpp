@@ -391,8 +391,6 @@ vtkSmartPointer<vtkActor> makePartitionCutPlanePreviewActor(const QVariantMap& p
     return actor;
 }
 
-void clearGeometryNodeDecoration(QTreeWidgetItem* item);
-
 void removeGeometryContainerCheckBox(ProjectNode* node)
 {
     if (!node)
@@ -424,7 +422,6 @@ ProjectNode* createStepAssemblyGroup(ProjectNode* parent,
         return nullptr;
 
     auto* group = new ProjectNode(title, QString(), nullptr);
-    clearGeometryNodeDecoration(group);
     group->setData(0, ProjectNode::RoleModule, QStringLiteral("Geometry"));
     group->setData(0, ProjectNode::RoleKind, QStringLiteral("StepAssemblyGroup"));
     group->setData(0, kRoleStepImportUuid, importUuid);
@@ -607,17 +604,6 @@ bool hasRuntimeShape(const QString& uuid)
     auto* mgr = GeomManager::GeomManagerInstance::getInstance();
     GeomShapeObject* object = mgr ? mgr->getGeomShapeObject(uuid) : nullptr;
     return object && object->getShape() && !object->getShape()->IsNull();
-}
-
-void clearGeometryNodeDecoration(QTreeWidgetItem* item)
-{
-    if (!item)
-        return;
-
-    // 几何模型树不使用节点图标。某些树刷新、节点复用或外部委托会把
-    // DecorationRole 残留为灰色圆点，因此在所有创建和刷新路径中统一清空。
-    if (item->data(0, Qt::DecorationRole).isValid())
-        item->setData(0, Qt::DecorationRole, QVariant());
 }
 
 bool readCachedBrep(const QString& brep, TopoDS_Shape& shape)
@@ -805,16 +791,23 @@ void GeometryWorkbench::initTreeMenu()
                     selectedNodes.push_back(selectedNode);
             }
 
+            auto nodeHasFaces = [](const QString& candidateUuid) -> bool {
+                auto* mgr = GeomManager::GeomManagerInstance::getInstance();
+                GeomShapeObject* obj = mgr ? mgr->getGeomShapeObject(candidateUuid) : nullptr;
+                return obj && obj->getShape() && !obj->getShape()->IsNull() &&
+                       TopExp_Explorer(*obj->getShape(), TopAbs_FACE).More();
+            };
+
             addDisplayActions(selectedUuids);
             const bool multiple = selectedNodes.size() >= 2;
             bool allSolidLike = multiple;
+            bool anyFaceLike = false;
             for (ProjectNode* selectedNode : selectedNodes)
             {
                 if (isExtrudableProfileNode(selectedNode))
-                {
                     allSolidLike = false;
-                    break;
-                }
+                if (nodeHasFaces(geometryNodeUuid(selectedNode)))
+                    anyFaceLike = true;
             }
 
             if (multiple && allSolidLike)
@@ -833,6 +826,22 @@ void GeometryWorkbench::initTreeMenu()
                 {
                     newGeometryWidget("BooleanCommon", PublicConstants::kPagePostProcessOccBoolean, tr("交集"));
                 });
+                if (anyFaceLike)
+                    addAction(menu, tr("缝合"), [this, selectedUuids] { newSewWidget(selectedUuids); });
+                menu->addSeparator();
+                addAction(menu, tr("删除"), [this, selectedUuids]
+                {
+                    for (const QString& selectedUuid : selectedUuids)
+                    {
+                        if (findGeometryNodeByUuid(selectedUuid))
+                            removeNode(selectedUuid);
+                    }
+                });
+                return;
+            }
+            if (multiple && anyFaceLike)
+            {
+                addAction(menu, tr("缝合"), [this, selectedUuids] { newSewWidget(selectedUuids); });
                 menu->addSeparator();
                 addAction(menu, tr("删除"), [this, selectedUuids]
                 {
@@ -852,6 +861,8 @@ void GeometryWorkbench::initTreeMenu()
                 addAction(menu, tr("旋转生成"), [this, uuid] { newRevolveWidget(uuid); });
                 addAction(menu, tr("扫掠"), [this, uuid] { newSweepWidget(uuid, QString()); });
                 addAction(menu, tr("拉伸切除"), [this, uuid] { newCutExtrudeWidget(uuid, QString()); });
+                if (nodeHasFaces(uuid))
+                    addAction(menu, tr("缝合"), [this, uuid] { newSewWidget({uuid}); });
                 menu->addSeparator();
                 addAction(menu, tr("编辑参数"), [this, uuid] { editNodeParameters(uuid); });
                 addAction(menu, tr("适合窗口"), [this, uuid] { fitNode(uuid); });
@@ -869,6 +880,8 @@ void GeometryWorkbench::initTreeMenu()
             addAction(menu, tr("镜像"), [this, uuid] { newMirrorWidget(uuid); });
             addAction(menu, tr("阵列"), [this, uuid] { newPatternWidget(uuid); });
             addAction(menu, tr("分割"), [this, uuid] { newSplitWidget(uuid, QString()); });
+            if (nodeHasFaces(uuid))
+                addAction(menu, tr("缝合"), [this, uuid] { newSewWidget({uuid}); });
             menu->addSeparator();
             addAction(menu, tr("编辑参数"), [this, uuid] { editNodeParameters(uuid); });
             addAction(menu, tr("适合窗口"), [this, uuid] { fitNode(uuid); });
@@ -1127,7 +1140,6 @@ void GeometryWorkbench::duplicateNode(const QString& uuid)
 
     const QString copyUuid = copyPage->getUuid();
     auto* copyNode = new ProjectNode(copyName, copyUuid, copyPage);
-    clearGeometryNodeDecoration(copyNode);
     copyPage->setDisplayName(copyName);
     copyNode->setData(0, ProjectNode::RoleUuid, copyUuid);
     copyNode->setData(0, ProjectNode::RoleModule, QStringLiteral("Geometry"));
@@ -2179,7 +2191,6 @@ ProjectNode* GeometryWorkbench::createGeometryNodeByType(const QString& type, co
         return nullptr;
 
     auto* node = new ProjectNode(title, uuid, page);
-    clearGeometryNodeDecoration(node);
     page->setDisplayName(title);
     node->setData(0, ProjectNode::RoleUuid, uuid);
     node->setData(0, ProjectNode::RoleModule, "Geometry");
@@ -2207,8 +2218,6 @@ void GeometryWorkbench::applyNodeVisualState(ProjectNode* node, const QJsonObjec
 {
     if (!node)
         return;
-
-    clearGeometryNodeDecoration(node);
 
     const QString uuid = node->data(0, ProjectNode::RoleUuid).toString();
     const QString title = itemState.value("title").toString().trimmed();
@@ -2301,23 +2310,8 @@ void GeometryWorkbench::onGeometryTreeItemChanged(QTreeWidgetItem* item, int col
         return;
 
     auto* node = dynamic_cast<ProjectNode*>(item);
-    if (!node)
+    if (!node || node->data(0, ProjectNode::RoleModule).toString() != QLatin1String("Geometry"))
         return;
-
-    if (node->data(0, Qt::DecorationRole).isValid())
-    {
-        // itemChanged 不区分具体角色。用信号阻断清理偶发写入的图标，
-        // 避免清理 DecorationRole 时再次触发本槽形成递归。
-        if (QTreeWidget* tree = node->treeWidget())
-        {
-            QSignalBlocker blocker(tree);
-            clearGeometryNodeDecoration(node);
-        }
-        else
-        {
-            clearGeometryNodeDecoration(node);
-        }
-    }
 
     if (m_updatingGeometryTree)
         return;
@@ -2391,6 +2385,7 @@ void GeometryWorkbench::clearFeaturePreviewForGeometryVisibilityChange(const QSt
         QStringLiteral("GeometryMirrorSource"),
         QStringLiteral("GeometryPatternSource"),
         QStringLiteral("GeometrySplitInputs"),
+        QStringLiteral("GeometrySewInputs"),
         QStringLiteral("GeometryFillet"),
         QStringLiteral("GeometryChamfer")
     };
@@ -2493,7 +2488,6 @@ void GeometryWorkbench::addGeometryNodeToTree(ProjectNode* node)
     if (!m_geomNode || !node)
         return;
 
-    clearGeometryNodeDecoration(node);
     node->setData(0, Qt::UserRole, QVariant::fromValue(node));
 
     // v6：统一建模历史树。节点直接挂在“几何”下，顺序就是创建/恢复顺序。
@@ -2907,8 +2901,6 @@ void GeometryWorkbench::refreshGeometryNodePresentation()
         if (!node)
             continue;
 
-        clearGeometryNodeDecoration(node);
-
         const QString uuid = geometryNodeUuid(node);
         const QString kind = node->data(0, ProjectNode::RoleKind).toString();
         const QVariant storedVisible = node->data(0, kRoleGeometryVisible);
@@ -2941,7 +2933,10 @@ void GeometryWorkbench::refreshGeometryNodePresentation()
         node->setCheckState(0, visible ? Qt::Checked : Qt::Unchecked);
         node->setText(0, geometryNodeDisplayText(node));
         node->setToolTip(0, geometryNodeTooltip(node, &nodesByUuid));
-        node->setForeground(0, QBrush(QColor(15, 23, 42)));
+        if (!visible)
+            node->setForeground(0, QBrush(QColor(QStringLiteral("#94a3b8"))));
+        else
+            node->setData(0, Qt::ForegroundRole, QVariant());
         syncGeometryInputReferenceNodes(node);
     }
     m_updatingGeometryTree = false;
@@ -4576,6 +4571,11 @@ void GeometryWorkbench::initRibbonActionConn()
         {
             newSplitWidget(currentGeometrySelectionUuid(), QString());
         });
+    reg(PublicConstants::kActionGeomAddSew,
+        [this]
+        {
+            newSewWidget(currentGeometrySelectionUuids());
+        });
 
     reg(PublicConstants::kActionGeomFuse,
         [this]
@@ -4691,7 +4691,6 @@ void GeometryWorkbench::newGeometryWidget(const QString& kind, const QString& pa
         displayName = makeUniqueName(defaultTitle, nodeKind.isEmpty() ? kind : nodeKind);
     }
     ProjectNode* node = new ProjectNode(displayName, uuid, w);
-    clearGeometryNodeDecoration(node);
     w->setDisplayName(displayName);
     node->setData(0, ProjectNode::RoleUuid, uuid);
     node->setData(0, ProjectNode::RoleModule, "Geometry");
@@ -4738,7 +4737,6 @@ ProjectNode* GeometryWorkbench::createOperationNode(BasePage* page,
     const QString uuid = page->getUuid();
     const QString displayName = makeUniqueName(defaultTitle, kind);
     auto* node = new ProjectNode(displayName, uuid, page);
-    clearGeometryNodeDecoration(node);
     page->setDisplayName(displayName);
     node->setData(0, ProjectNode::RoleUuid, uuid);
     node->setData(0, ProjectNode::RoleModule, "Geometry");
@@ -4884,6 +4882,16 @@ void GeometryWorkbench::newSplitWidget(const QString& sourceUuid, const QString&
     if (!toolUuid.isEmpty())
         page->setInitialTool(toolUuid);
     createOperationNode(page, QStringLiteral("Split"), tr("分割"));
+}
+
+void GeometryWorkbench::newSewWidget(const QStringList& sourceUuids)
+{
+    auto* page = dynamic_cast<SewDialog*>(createPageByType(PublicConstants::kPageGeomSew, tr("缝合")));
+    if (!page)
+        return;
+    if (!sourceUuids.isEmpty())
+        page->setInitialSources(sourceUuids);
+    createOperationNode(page, QStringLiteral("Sew"), tr("缝合"));
 }
 
 void GeometryWorkbench::importGeometryFile()

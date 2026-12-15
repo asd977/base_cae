@@ -71,6 +71,12 @@ public:
     static bool recreateSplit(const QString& uuid, const QString& name, const QString& sourceUuid, const QString& toolUuid);
     static bool recreateSplitPart(const QString& uuid, const QString& name,
                                   const QString& splitUuid, int partIndex);
+    static bool recreateSew(const QString& uuid, const QString& name,
+                            const QStringList& sourceUuids,
+                            bool createSolid = true,
+                            bool autoTolerance = true,
+                            double tolerance = 1.0e-5,
+                            QString* summary = nullptr);
 
 private:
     static void registerShape(const QString& uuid, const QString& name, TopoDS_Shape* shape);

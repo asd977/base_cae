@@ -379,3 +379,40 @@ private:
     QString m_splitUuid;
     int m_partIndex = -1;
 };
+
+class SewDialog : public BasePage
+{
+    Q_OBJECT
+public:
+    explicit SewDialog(QWidget* parent = nullptr);
+    void beforeLoad() override;
+    void beforeUnload() override;
+    QJsonObject saveJson() override;
+    void loadJson(const QJsonObject& obj) override;
+    void setInitialSources(const QStringList& uuids);
+
+private slots:
+    void onApplyClicked();
+    void onCancelClicked();
+
+private:
+    void refreshSources();
+    void refreshSelectedList();
+    void addCurrentSource();
+    void removeSelectedSource();
+    void clearSources();
+    void syncHighlight();
+    void updateStatus(const QString& text, bool ok);
+    void updateActionState();
+
+    QComboBox* m_sourceCombo = nullptr;
+    QListWidget* m_sourceList = nullptr;
+    QComboBox* m_modeCombo = nullptr;
+    QCheckBox* m_autoToleranceCheck = nullptr;
+    QDoubleSpinBox* m_toleranceSpin = nullptr;
+    QLabel* m_statusLabel = nullptr;
+    QPushButton* m_applyButton = nullptr;
+
+    QStringList m_sourceUuids;
+    QJsonObject m_committedState;
+};

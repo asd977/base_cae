@@ -71,6 +71,7 @@ class PhysicalField : public QObject, public PhysicalFieldService
     bool readJsonFile(const QString& filePath, QJsonObject& out) const;
     ProjectNode* createNodeByKind(const QString& kind, const QString& title, const QString& uuid);
     void restoreNodeSelection(ProjectNode* node, const QJsonObject& item);
+    bool checkLoadsBeforeExport(QString* errorMessage) const;
 
     bool m_loadingProject = false;
     QVector<double> m_prescribedValues;

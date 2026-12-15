@@ -3,10 +3,17 @@
 #include "BasePage.h"
 #include "LoadPageState.h"
 
+class QCheckBox;
 class QDoubleSpinBox;
 class QSpinBox;
 class QPushButton;
 class QComboBox;
+class QTimer;
+
+namespace PhysicalFieldUi
+{
+class BoundarySelectionBar;
+}
 
 namespace Ui
 {
@@ -36,10 +43,18 @@ class PointForcePage : public BasePage
     void onDimChanged(int index);
 
   private:
+    QString previewPropId() const;
     void setupBatchGroupCombo();
     void refreshGroupCombo();
+    void refreshSelectionSummary();
+    void scheduleArrowPreview();
+    void updateArrowPreview();
 
   private:
     Ui::PointForcePage* ui = nullptr;
     QComboBox* m_groupCombo = nullptr;
+    PhysicalFieldUi::BoundarySelectionBar* m_selectionBar = nullptr;
+    QCheckBox* m_showPreviewCheckBox = nullptr;
+    QTimer* m_previewTimer = nullptr;
+    bool m_pageActive = false;
 };

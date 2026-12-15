@@ -1161,7 +1161,8 @@ void MaterialManager::setupTreeWidget()
                                           [this, uuid]
                                           {
                                               renameEntryFromProjectTree(uuid);
-                                          });
+                                          },
+                                          QStringLiteral("rename"));
                 const auto targets = assignableMaterialEntries();
                 if (targets.size() > 1)
                 {
@@ -1181,7 +1182,8 @@ void MaterialManager::setupTreeWidget()
                                           [this, uuid]
                                           {
                                               removeEntryFromProjectTree(uuid);
-                                          });
+                                          },
+                                          QStringLiteral("delete"));
                 return;
             }
 
@@ -1215,7 +1217,8 @@ void MaterialManager::setupTreeWidget()
                                                   clearEntryProjectState(entryId);
 
                                               rebuildProjectTree();
-                                          });
+                                          },
+                                          QStringLiteral("delete"));
             }
         },
         100,
@@ -1317,6 +1320,7 @@ void MaterialManager::newProjectForPath(const QString& workPath)
     m_rootItem = new ProjectNode(QString("材料"));
     m_rootItem->setData(0, ProjectNode::RoleUuid, m_rootItem->getUuid());
     m_rootItem->setData(0, ProjectNode::RoleModule, QString("Material"));
+    m_rootItem->setData(0, ProjectNode::RoleKind, QStringLiteral("MaterialRoot"));
     m_rootItem->setPage(m_materialManagerWidget);
     m_projectManagerService->addTreeItem(m_rootItem);
 

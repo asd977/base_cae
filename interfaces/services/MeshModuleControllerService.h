@@ -264,6 +264,12 @@ struct MeshModuleControllerService
     virtual QVector<EdgeControlRule> edgeControlRules() const = 0;
     virtual QVector<FaceControlRule> faceControlRules() const = 0;
     virtual QVector<VolumeControlRule> volumeControlRules() const = 0;
+
+    // Zero-copy read-only pointer to the current MshPickMap (non-pure for mock compatibility).
+    virtual const MshPickMap* mshPickMapSolidPtr() const
+    {
+        return nullptr;
+    }
 };
 
 #endif // MESH_MODULE_CONTROLLER_SERVICE_H

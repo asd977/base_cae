@@ -269,6 +269,17 @@ QString FeatureData::parameterSummary(const QString& type, const QString& kind, 
     if (featureKind == QStringLiteral("Chamfer"))
         return QObject::tr("距离=%1").arg(numberText(state.value(QStringLiteral("distance")).toDouble()));
 
+    if (featureKind == QStringLiteral("Sew"))
+    {
+        const bool createSolid = state.value(QStringLiteral("createSolid")).toBool(true);
+        const bool autoTol = state.value(QStringLiteral("autoTolerance")).toBool(true);
+        return autoTol
+            ? QObject::tr("%1，自动容差").arg(createSolid ? QObject::tr("缝合为实体") : QObject::tr("仅缝合为壳"))
+            : QObject::tr("%1，容差=%2")
+                  .arg(createSolid ? QObject::tr("缝合为实体") : QObject::tr("仅缝合为壳"))
+                  .arg(numberText(state.value(QStringLiteral("tolerance")).toDouble(1.0e-5)));
+    }
+
     if (featureKind == QStringLiteral("Pattern"))
     {
         if (state.value(QStringLiteral("patternMode")).toString()

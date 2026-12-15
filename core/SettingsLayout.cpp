@@ -23,6 +23,7 @@
 #include <QStyleOptionComboBox>
 #include <QStyleOptionSpinBox>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <algorithm>
 
 namespace CaeSettingsLayout
@@ -184,6 +185,33 @@ public:
             label->setMinimumWidth(unitWidth);
             label->setMaximumWidth(unitWidth);
         }
+        const bool compactPanel = m_page->property("visualControlPanel").toBool();
+        const int pagePad = compactPanel ? 8 : 10;
+        const int sectionGap = compactPanel ? 8 : 10;
+        if (auto* contentLay = m_page->findChild<QVBoxLayout*>(QStringLiteral("contentLayout")))
+        {
+            contentLay->setContentsMargins(pagePad, pagePad, pagePad, pagePad);
+            contentLay->setSpacing(sectionGap);
+        }
+        else if (auto* rootLay = qobject_cast<QVBoxLayout*>(m_page->layout()))
+        {
+            const bool wrapsScroll = !m_page->findChildren<QScrollArea*>(
+                QString(), Qt::FindDirectChildrenOnly).isEmpty();
+            bool wrapsPaddedContainer = false;
+            if (rootLay->count() == 1)
+            {
+                if (QWidget* sole = rootLay->itemAt(0) ? rootLay->itemAt(0)->widget() : nullptr)
+                {
+                    if (QLayout* inner = sole->layout(); inner && inner->contentsMargins().left() > 0)
+                        wrapsPaddedContainer = true;
+                }
+            }
+            if (!wrapsScroll && !wrapsPaddedContainer)
+            {
+                rootLay->setContentsMargins(pagePad, pagePad, pagePad, pagePad);
+                rootLay->setSpacing(sectionGap);
+            }
+        }
         for(auto* form:forms) {
             // Dynamic forms keep their add/remove-row API and the same two-column
             // behavior as a grid. Narrow docks scroll rather than stacking rows.
@@ -191,8 +219,8 @@ public:
             form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
             form->setLabelAlignment(Qt::AlignLeft|Qt::AlignVCenter);
             form->setFormAlignment(Qt::AlignLeft|Qt::AlignTop);
-            form->setHorizontalSpacing(std::max(1,fm.horizontalAdvance(QStringLiteral("  "))));
-            form->setVerticalSpacing(std::max(1,fm.height()/3));
+            form->setHorizontalSpacing(std::max(8,fm.horizontalAdvance(QStringLiteral("  "))));
+            form->setVerticalSpacing(std::max(8,fm.height()/3));
             for(int row=0;row<form->rowCount();++row) {
                 auto* item=form->itemAt(row,QFormLayout::LabelRole);
                 auto* label=item?qobject_cast<QLabel*>(item->widget()):nullptr;

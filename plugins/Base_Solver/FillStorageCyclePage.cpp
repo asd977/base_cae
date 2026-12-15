@@ -364,6 +364,18 @@ void FillStorageCyclePage::initValueEditors()
     ui->comboIFIIWL_SEEP->setCurrentIndex(0);
     ui->comboIFIIWL_SEEP->setEnabled(false);
     ui->formLayoutStaticLoad->setRowVisible(ui->comboIFIIWL_SEEP, false);
+
+    m_btnUpstreamFace = new QPushButton(QStringLiteral("选择上游水压力作用面 →"), ui->groupStaticLoad);
+    m_btnUpstreamFace->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->formLayoutStaticLoad->addRow(QString(), m_btnUpstreamFace);
+    connect(m_btnUpstreamFace, &QPushButton::clicked, this,
+            [this]() { emit navigateToBoundaryRequested(QStringLiteral("StressBoundaryDamUpstream")); });
+
+    m_btnBaseUplift = new QPushButton(QStringLiteral("选择坝基扬压力作用面 →"), ui->groupStaticLoad);
+    m_btnBaseUplift->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->formLayoutStaticLoad->addRow(QString(), m_btnBaseUplift);
+    connect(m_btnBaseUplift, &QPushButton::clicked, this,
+            [this]() { emit navigateToBoundaryRequested(QStringLiteral("StressBoundaryDamBase")); });
     ui->comboIFIIWL_BODY->setItemData(0, "0");
     ui->comboIFIIWL_BODY->setItemData(1, "2");
     ui->comboIFIIWL_FACE->setItemData(0, "0");
@@ -1478,6 +1490,12 @@ void FillStorageCyclePage::updateConditionalVisibility()
     const bool allowBaseUplift = m_damType != 4 && m_staticOptionsAvailable;
     ui->comboIFIIWL_SEEP->setEnabled(allowBaseUplift);
     ui->formLayoutStaticLoad->setRowVisible(ui->comboIFIIWL_SEEP, allowBaseUplift);
+    if (m_btnUpstreamFace)
+        ui->formLayoutStaticLoad->setRowVisible(
+            m_btnUpstreamFace, m_staticOptionsAvailable && usesDamFacePressure());
+    if (m_btnBaseUplift)
+        ui->formLayoutStaticLoad->setRowVisible(
+            m_btnBaseUplift, allowBaseUplift && usesDamBaseUplift());
     ui->groupSeepageAssociation->setVisible(m_staticOptionsAvailable);
     ui->groupSeepageTransientStep->setVisible(m_staticOptionsAvailable);
     ui->groupWet->setVisible(m_staticOptionsAvailable);

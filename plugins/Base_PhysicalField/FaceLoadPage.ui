@@ -97,24 +97,24 @@
       <item>
        <widget class="QCheckBox" name="pickEnableCheckBox">
         <property name="text">
-         <string>开启控制选面/线</string>
+         <string>开启点选</string>
         </property>
        </widget>
       </item>
       <item>
        <widget class="QLabel" name="boxSelectHintLabel">
         <property name="text">
-         <string>提示：按住上档键拖拽框选，按住控制键拖拽取消选择</string>
+         <string>Shift 拖拽框选，Ctrl 拖拽取消选择</string>
         </property>
         <property name="wordWrap">
-         <bool>false</bool>
+         <bool>true</bool>
         </property>
        </widget>
       </item>
       <item>
        <widget class="QGroupBox" name="groupBoxLoad">
         <property name="title">
-         <string>面力分量</string>
+         <string>面力分量（Pa）</string>
         </property>
         <layout class="QGridLayout" name="gridLayoutLoad">
          <item row="0" column="0">
@@ -126,7 +126,7 @@
   </sizepolicy>
  </property>
            <property name="text">
-            <string>X 方向力</string>
+            <string>X 方向面力 (Pa)</string>
            </property>
            <property name="wordWrap">
   <bool>false</bool>
@@ -142,7 +142,7 @@
   </sizepolicy>
  </property>
            <property name="text">
-            <string>Y 方向力</string>
+            <string>Y 方向面力 (Pa)</string>
            </property>
            <property name="wordWrap">
   <bool>false</bool>
@@ -158,7 +158,7 @@
   </sizepolicy>
  </property>
            <property name="text">
-            <string>Z 方向力</string>
+            <string>Z 方向面力 (Pa)</string>
            </property>
            <property name="wordWrap">
   <bool>false</bool>

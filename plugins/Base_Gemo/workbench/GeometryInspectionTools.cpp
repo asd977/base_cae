@@ -1,11 +1,11 @@
 #include "GeometryInspectionTools.h"
 
+#include "../builders/ModifyBuilder.h"
+
 #include <Bnd_Box.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
-#include <BRepBuilderAPI_Sewing.hxx>
-#include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepAlgoAPI_Check.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
@@ -390,40 +390,16 @@ bool repair(const TopoDS_Shape& source,
         TopExp::MapShapes(candidate, TopAbs_FACE, faceMap);
         if (options.sewFaces && solidMap.Extent() == 0 && faceMap.Extent() > 1)
         {
-            BRepBuilderAPI_Sewing sewing(repairTolerance,
-                                        Standard_True, Standard_True, Standard_True, Standard_False);
-            sewing.Add(candidate);
-            sewing.Perform();
-            const TopoDS_Shape sewed = sewing.SewedShape();
-            if (!sewed.IsNull())
+            TopoDS_Shape sewnShape;
+            ModifyBuilder::SewReport sewReport;
+            if (ModifyBuilder::sewShape(candidate, true, false, repairTolerance,
+                                        sewnShape, &sewReport, nullptr) &&
+                !sewnShape.IsNull())
             {
-                candidate = sewed;
+                candidate = sewnShape;
                 actions << QObject::tr("缝合相邻曲面");
-
-                // Sewing 常返回 Shell。若它已经形成一个有效闭壳，则转换为 Solid，
-                // 避免“看起来封闭但仍只是壳”导致后续布尔/网格失败。
-                TopTools_IndexedMapOfShape sewnSolids;
-                TopExp::MapShapes(candidate, TopAbs_SOLID, sewnSolids);
-                if (sewnSolids.Extent() == 0)
-                {
-                    TopTools_IndexedMapOfShape sewnShells;
-                    TopExp::MapShapes(candidate, TopAbs_SHELL, sewnShells);
-                    if (sewnShells.Extent() == 1)
-                    {
-                        const TopoDS_Shell shell = TopoDS::Shell(sewnShells(1));
-                        BRepBuilderAPI_MakeSolid makeSolid(shell);
-                        const TopoDS_Solid solid = makeSolid.Solid();
-                        if (!solid.IsNull())
-                        {
-                            BRepCheck_Analyzer solidAnalyzer(solid, Standard_True);
-                            if (solidAnalyzer.IsValid())
-                            {
-                                candidate = solid;
-                                actions << QObject::tr("将闭合壳转换为实体");
-                            }
-                        }
-                    }
-                }
+                if (sewReport.createdSolid)
+                    actions << QObject::tr("将封闭区域转换为实体");
             }
         }
 

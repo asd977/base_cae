@@ -66,6 +66,10 @@ public:
     static bool readDxfShape(const QString& filePath,
                              TopoDS_Shape& shape,
                              QString& errorMsg);
+    // 读取 IGES/IGS 原始几何拓扑（保持文件原本的实体/壳/面/线框结构，不做隐式缝合或改写）。
+    static bool readIgesShape(const QString& filePath,
+                              TopoDS_Shape& shape,
+                              QString& errorMsg);
     // 保留 GDAL 展开后的对象、图层和三维坐标。
     static bool readDxfRecords(const QString& filePath, QVector<DxfGeometryRecord>& records,
                                QString& diagnostic);

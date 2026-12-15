@@ -104,17 +104,17 @@
       <item>
        <widget class="QLabel" name="boxSelectHintLabel">
         <property name="text">
-         <string>提示：按住上档键拖拽框选，按住控制键拖拽取消选择</string>
+         <string>Shift 拖拽框选，Ctrl 拖拽取消选择</string>
         </property>
         <property name="wordWrap">
-         <bool>false</bool>
+         <bool>true</bool>
         </property>
        </widget>
       </item>
       <item>
        <widget class="QGroupBox" name="groupBoxParams">
         <property name="title">
-         <string>统一参数</string>
+         <string>变温参数</string>
         </property>
         <layout class="QGridLayout" name="gridLayout">
          <item row="0" column="0">
@@ -126,7 +126,7 @@
   </sizepolicy>
  </property>
            <property name="text">
-            <string>线膨胀系数</string>
+            <string>线膨胀系数 α (1/°C)</string>
            </property>
            <property name="wordWrap">
   <bool>false</bool>
@@ -142,7 +142,7 @@
   </sizepolicy>
  </property>
            <property name="text">
-            <string>温度变化量</string>
+            <string>温度变化量 ΔT (°C)</string>
            </property>
            <property name="wordWrap">
   <bool>false</bool>
@@ -291,7 +291,7 @@
   </sizepolicy>
  </property>
            <property name="text">
-            <string>移除</string>
+            <string>原所属荷载</string>
            </property>
            <property name="wordWrap">
   <bool>false</bool>

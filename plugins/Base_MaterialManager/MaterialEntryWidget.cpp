@@ -821,9 +821,9 @@ MaterialEntryWidget::MaterialEntryWidget(MaterialManager* manager, QWidget* pare
 {
     setAttribute(Qt::WA_StyledBackground, true);
 
-    m_formLayout->setContentsMargins(9, 9, 9, 9);
-    m_formLayout->setHorizontalSpacing(14);
-    m_formLayout->setVerticalSpacing(9);
+    m_formLayout->setContentsMargins(10, 10, 10, 10);
+    m_formLayout->setHorizontalSpacing(12);
+    m_formLayout->setVerticalSpacing(10);
     m_formLayout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     m_formLayout->setRowWrapPolicy(QFormLayout::DontWrapRows);
     m_formLayout->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
@@ -1450,6 +1450,7 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
 
     m_applyButton = new QPushButton(QStringLiteral("施加到网格"), actionRowWidget);
     m_applyButton->setObjectName(QStringLiteral("materialCompactAction"));
+    m_applyButton->setProperty("primary", true);
     m_applyButton->setToolTip(QStringLiteral("将当前材料施加到所选网格区域。"));
     connect(m_applyButton, &QPushButton::clicked, this,
             &MaterialEntryWidget::onApplyMatypeClicked);
@@ -1467,13 +1468,13 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     m_viewPickCheck->setToolTip(QStringLiteral(
         "勾选后可在视图中单击、Ctrl多选或Shift拖拽框选多个网格区域，也可右键快捷赋材；"
         "点击“施加到网格”完成材料关联。"));
-    auto* btnUnassigned = new QPushButton(QStringLiteral("检查未赋材"), assignmentCard);
+    assignmentForm->addRow(m_viewPickCheck);
+
+    auto* btnUnassigned = new QPushButton(QStringLiteral("检查未赋材"), actionRowWidget);
     btnUnassigned->setToolTip(QStringLiteral("在三维视图中一键高亮尚未赋予材料的空白网格单元"));
     connect(btnUnassigned, &QPushButton::clicked, this, &MaterialEntryWidget::highlightUnassignedCells);
-    rowLayout->addWidget(m_viewPickCheck);
-    rowLayout->addStretch();
-    rowLayout->addWidget(btnUnassigned);
-    rowLayout->addWidget(m_applyButton);
+    rowLayout->addWidget(btnUnassigned, 1);
+    rowLayout->addWidget(m_applyButton, 1);
     assignmentForm->addRow(actionRowWidget);
     connect(m_viewPickCheck, &QCheckBox::toggled, this, [this](bool enabled)
     {
@@ -1584,8 +1585,8 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     parameterContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
 
     auto* parameterLayout = new QVBoxLayout(parameterContainer);
-    parameterLayout->setContentsMargins(0, 4, 0, 0);
-    parameterLayout->setSpacing(12);
+    parameterLayout->setContentsMargins(0, 0, 0, 0);
+    parameterLayout->setSpacing(10);
 
     const auto createParameterGroup =
         [parameterContainer, parameterLayout](const QString& title, const QString& name,
@@ -1601,9 +1602,19 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
             formLayout->setContentsMargins(0,0,0,0);
             if(name==QStringLiteral("materialAdvancedGroup")) {
                 group->setCheckable(true);
-                QObject::connect(group,&QGroupBox::toggled,content,&QWidget::setVisible);
+                outer->setContentsMargins(0,0,0,0);
+                auto syncCollapsed = [group, content](bool on) {
+                    content->setVisible(on);
+                    group->setProperty("collapsed", !on);
+                    if (group->style()) {
+                        group->style()->unpolish(group);
+                        group->style()->polish(group);
+                    }
+                    group->updateGeometry();
+                };
+                QObject::connect(group, &QGroupBox::toggled, content, syncCollapsed);
                 group->setChecked(false);
-                content->hide();
+                syncCollapsed(false);
             }
             parameterLayout->addWidget(group);
             return group;

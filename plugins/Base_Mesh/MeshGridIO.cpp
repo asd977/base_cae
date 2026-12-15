@@ -2,6 +2,7 @@
 
 #include <vtkCell.h>
 #include <vtkCellData.h>
+#include <vtkCellTypes.h>
 #include <vtkFieldData.h>
 #include <vtkHexahedron.h>
 #include <vtkIdTypeArray.h>
@@ -1387,10 +1388,12 @@ vtkSmartPointer<vtkUnstructuredGrid> MeshGridIO::importFlac3D(const QString& fil
     ensureDefaultArrays(grid);
 
     int domainDimension = 0;
-    for (vtkIdType cid = 0; cid < grid->GetNumberOfCells(); ++cid)
+    const vtkIdType nCells = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
-        if (vtkCell* cell = grid->GetCell(cid))
-            domainDimension = qMax(domainDimension, cell->GetCellDimension());
+        domainDimension = qMax(domainDimension, vtkCellTypes::GetDimension(grid->GetCellType(cid)));
+        if (domainDimension >= 3)
+            break;
     }
     if (domainDimension <= 0)
         domainDimension = 3;
@@ -1418,7 +1421,6 @@ vtkSmartPointer<vtkUnstructuredGrid> MeshGridIO::importFlac3D(const QString& fil
                       "fallback may collapse to default";
     }
 
-    const vtkIdType nCells = grid->GetNumberOfCells();
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
         const QString groupName = (groupArr && cid < groupArr->GetNumberOfValues())
@@ -1548,10 +1550,12 @@ vtkSmartPointer<vtkUnstructuredGrid> MeshGridIO::importInp(const QString& fileNa
     ensureDefaultArrays(grid);
 
     int domainDimension = 0;
-    for (vtkIdType cid = 0; cid < grid->GetNumberOfCells(); ++cid)
+    const vtkIdType nCells = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
-        if (vtkCell* cell = grid->GetCell(cid))
-            domainDimension = qMax(domainDimension, cell->GetCellDimension());
+        domainDimension = qMax(domainDimension, vtkCellTypes::GetDimension(grid->GetCellType(cid)));
+        if (domainDimension >= 3)
+            break;
     }
     if (domainDimension <= 0)
         domainDimension = 3;
@@ -2441,6 +2445,18 @@ MshPickMap MeshGridIO::getMeshMap()
 const MshPickMap& MeshGridIO::getMeshMapRef() const
 {
     return m_mshPickMap;
+}
+
+MshPickMap& MeshGridIO::getMeshMapMutable()
+{
+    return m_mshPickMap;
+}
+
+void MeshGridIO::finalizeMeshMapChange(bool normalizeBoundaries)
+{
+    if (normalizeBoundaries)
+        normalizePhysicalTagSets(m_mshPickMap, QStringLiteral("SetMeshMap"));
+    normalizeDomainGroupCategories(m_mshPickMap);
 }
 
 void MeshGridIO::setMeshMap(const MshPickMap& pickMap)

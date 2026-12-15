@@ -68,10 +68,10 @@
         <item>
          <widget class="QLabel" name="pickHintLabel">
           <property name="text">
-           <string>提示：Shift 框选，Ctrl 取消选择。</string>
+           <string>Shift 拖拽框选，Ctrl 拖拽取消选择</string>
           </property>
           <property name="wordWrap">
-           <bool>false</bool>
+           <bool>true</bool>
           </property>
          </widget>
         </item>
@@ -197,7 +197,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>X 方向力</string>
+           <string>X 方向面力 (Pa)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -226,7 +226,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>Y 方向力</string>
+           <string>Y 方向面力 (Pa)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -255,7 +255,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>Z 方向力</string>
+           <string>Z 方向面力 (Pa)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -287,7 +287,7 @@
            <string>三个方向力均为 0 时，仅生成地表面，不施加外力。</string>
           </property>
           <property name="wordWrap">
-           <bool>false</bool>
+           <bool>true</bool>
           </property>
          </widget>
         </item>

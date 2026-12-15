@@ -4605,8 +4605,10 @@ bool SlopeStandardAnalysisWidget::extractSectionFromCurrentMesh(bool silent)
         if (!silent) QMessageBox::information(this, QStringLiteral("尚无网格"), QStringLiteral("请先导入或生成三维实体网格。"));
         return false;
     }
-    const MshPickMap pickMap = meshService->mshPickMapSolid();
-    if (pickMap.meshDim > 0 && pickMap.meshDim < 3)
+    const int meshDim = meshService->mshPickMapSolidPtr()
+                            ? meshService->mshPickMapSolidPtr()->meshDim
+                            : meshService->mshPickMapSolid().meshDim;
+    if (meshDim > 0 && meshDim < 3)
     {
         if (!silent) QMessageBox::information(this, QStringLiteral("当前为二维网格"), QStringLiteral("请使用“使用当前二维网格”。"));
         return false;
@@ -4867,8 +4869,10 @@ bool SlopeStandardAnalysisWidget::extractSectionFromCurrent2DMesh()
         QMessageBox::information(this, QStringLiteral("尚无二维网格"), QStringLiteral("当前工程没有可用网格。"));
         return false;
     }
-    const MshPickMap pickMap = meshService->mshPickMapSolid();
-    if (pickMap.meshDim >= 3)
+    const int meshDim = meshService->mshPickMapSolidPtr()
+                            ? meshService->mshPickMapSolidPtr()->meshDim
+                            : meshService->mshPickMapSolid().meshDim;
+    if (meshDim >= 3)
     {
         QMessageBox::information(this, QStringLiteral("当前为三维网格"), QStringLiteral("请使用“从当前三维网格提取”。"));
         return false;

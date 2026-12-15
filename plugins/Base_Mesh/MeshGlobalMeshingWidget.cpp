@@ -4,6 +4,7 @@
 #include "core/MeshSmeshWorkflowState.h"
 #include "core/SmeshFailureExplanation.h"
 #include "MeshGlobalMeshingWidget.h"
+#include <StyleManager.h>
 #include "MeshAutomaticPlanWidget.h"
 #include <MeshWorkingPaths.h>
 
@@ -439,7 +440,7 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     m_schemeHintLabel->setObjectName(QStringLiteral("meshSchemeHintLabel"));
     m_schemeHintLabel->setWordWrap(true);
     m_schemeHintLabel->setTextFormat(Qt::PlainText);
-    m_schemeHintLabel->setStyleSheet(QStringLiteral("color: #475467; font-size: 12px;"));
+    m_schemeHintLabel->setProperty("secondary", true);
     m_schemeHintLabel->hide();
     quickLayout->addWidget(m_schemeHintLabel);
 
@@ -463,9 +464,9 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     ui->dsMin->setEnabled(true);
 
     m_maxAutoState = new QLabel(tr("自动"), sizingGroup);
-    m_maxAutoState->setStyleSheet(QStringLiteral("color: #667085;"));
+    m_maxAutoState->setProperty("secondary", true);
     m_minAutoState = new QLabel(tr("自动"), sizingGroup);
-    m_minAutoState->setStyleSheet(QStringLiteral("color: #667085;"));
+    m_minAutoState->setProperty("secondary", true);
 
     auto* maxRow = new QHBoxLayout();
     maxRow->setContentsMargins(0, 0, 0, 0);
@@ -519,6 +520,7 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     m_advancedToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_advancedToggle->setArrowType(Qt::RightArrow);
     m_advancedToggle->setAutoRaise(true);
+    m_advancedToggle->setCursor(Qt::PointingHandCursor);
     ui->contentLayout->insertWidget(insertIdx++, m_advancedToggle);
 
     m_advancedContainer = new QWidget(this);
@@ -685,7 +687,14 @@ MeshGlobalMeshingWidget::MeshGlobalMeshingWidget(QWidget* parent)
     updateSizeModeIndicators();
 
     connect(ui->cmbDim, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            &MeshGlobalMeshingWidget::onDimChanged);
+            [this](int idx) {
+        if (!m_loadingJson && !m_autoDetectingDimension)
+            m_userSelectedDimension = true;
+        onDimChanged(idx);
+    });
+    connect(ui->cmbDim, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        m_userSelectedDimension = true;
+    });
     connect(ui->cmbElemType, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MeshGlobalMeshingWidget::onElemTypeChanged);
     connect(ui->cmbAlgo, &QComboBox::currentIndexChanged, this,
@@ -815,6 +824,35 @@ void MeshGlobalMeshingWidget::setupGeometryScope()
 void MeshGlobalMeshingWidget::refreshGeometryScope()
 {
     if (!m_geometryList) return;
+    if (!m_loadingJson && !m_autoDetectingDimension)
+    {
+        if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>())
+        {
+            const bool hasSolids = !geometry->listEntityIds(3).isEmpty();
+            const bool hasFaces = !geometry->listEntityIds(2).isEmpty() || geometry->hasSurfaceMeshingFallback();
+            const int curDim = meshingDimension();
+            int desiredDim = curDim;
+            if (!hasSolids && hasFaces)
+            {
+                desiredDim = 2;
+                m_userSelectedDimension = false;
+            }
+            else if (hasSolids && curDim == 2 && !m_userSelectedDimension)
+            {
+                desiredDim = 3;
+            }
+            if (desiredDim != curDim)
+            {
+                const int idx = ui->cmbDim->findData(desiredDim);
+                if (idx >= 0)
+                {
+                    QScopedValueRollback<bool> dimGuard(m_autoDetectingDimension, true);
+                    ui->cmbDim->setCurrentIndex(idx);
+                    return;
+                }
+            }
+        }
+    }
     m_refreshingGeometry = true;
     m_geometryList->clear();
     const int dimension = meshingDimension();
@@ -851,9 +889,22 @@ QString MeshGlobalMeshingWidget::geometryScopeError() const
     if (usesAllGeometry() && m_hasSurfaceMeshingFallback)
         return {};
     if (m_availableGeometryIds.isEmpty())
-        return meshingDimension() == 3
-            ? tr("当前没有可划分的实体。请先创建或导入实体几何。")
-            : tr("当前没有可划分的面。请先创建、导入或构建面几何。");
+    {
+        if (meshingDimension() == 3)
+        {
+            if (auto* geometry = ServiceRegistry::instance().getService<PreProcessingService>())
+            {
+                const int faceCount = geometry->listEntityIds(2).size();
+                if (faceCount > 0)
+                {
+                    return tr("当前仅有曲面（%1 个面），没有可划分的三维实体。如需体网格，请先在几何模块执行「缝合」生成实体。")
+                        .arg(faceCount);
+                }
+            }
+            return tr("当前没有可划分的实体。请先创建或导入实体几何。");
+        }
+        return tr("当前没有可划分的面。请先创建、导入或构建面几何。");
+    }
     if (usesAllGeometry())
         return {};
     const auto& selected = m_geometryIds[meshingDimension()];
@@ -966,21 +1017,22 @@ void MeshGlobalMeshingWidget::refreshElemCombo(int dim)
     ui->cmbElemType->clear();
     if (dim == 2)
     {
-        ui->cmbElemType->addItem(QStringLiteral("三角形单元"), 1);
         ui->cmbElemType->addItem(QStringLiteral("四边形为主的面网格"), 2);
-        ui->cmbElemType->setCurrentIndex(0);
+        ui->cmbElemType->addItem(QStringLiteral("三角形单元"), 1);
+        const int target = (previousType == 1) ? 1 : 2;
+        ui->cmbElemType->setCurrentIndex(qMax(0, ui->cmbElemType->findData(target)));
     }
     else
     {
         ui->cmbElemType->addItem(QStringLiteral("四节点四面体单元"), 3);
         ui->cmbElemType->addItem(QStringLiteral("八节点六面体单元（由四面体转换）"),
                                  kElemTypeHex8FromTet);
-        ui->cmbElemType->setCurrentIndex(0);
+        const int target = m_autoDetectingDimension
+            ? 3
+            : SmeshMeshGenerator::elementTypeForDimension(dim, previousType);
+        const int index = ui->cmbElemType->findData(target);
+        ui->cmbElemType->setCurrentIndex(index >= 0 ? index : 0);
     }
-    const int index = ui->cmbElemType->findData(
-        SmeshMeshGenerator::elementTypeForDimension(dim, previousType));
-    if (index >= 0)
-        ui->cmbElemType->setCurrentIndex(index);
     onElemTypeChanged(ui->cmbElemType->currentIndex());
 }
 
@@ -1173,11 +1225,11 @@ void MeshGlobalMeshingWidget::updateSizeModeIndicators()
     const bool autoMin = !m_automaticMin || m_automaticMin->isChecked();
     if (m_maxAutoState) {
         m_maxAutoState->setText(autoMax ? tr("自动") : tr("手动"));
-        m_maxAutoState->setStyleSheet(autoMax ? QStringLiteral("color: #667085;") : QStringLiteral("color: #175cd3;"));
+        m_maxAutoState->setStyleSheet(autoMax ? QString() : QStringLiteral("color: palette(highlight); font-weight: 600;"));
     }
     if (m_minAutoState) {
         m_minAutoState->setText(autoMin ? tr("自动参考（无下限）") : tr("手动下限"));
-        m_minAutoState->setStyleSheet(autoMin ? QStringLiteral("color: #667085;") : QStringLiteral("color: #175cd3;"));
+        m_minAutoState->setStyleSheet(autoMin ? QString() : QStringLiteral("color: palette(highlight); font-weight: 600;"));
     }
     ui->dsMin->setToolTip(autoMin
         ? tr("当前仅显示按模型推算的参考值，实际不强制限制最小尺寸，以避免薄壁或狭缝区域产生表面重叠；"
@@ -2010,9 +2062,8 @@ void MeshGlobalMeshingWidget::setGlobalTaskStatus(const QString& text, bool busy
         m_taskProgressBar->setVisible(busy);
     if (m_taskStatusLabel) {
         m_taskStatusLabel->setText(text);
-        m_taskStatusLabel->setStyleSheet(error
-            ? QStringLiteral("color: #a4262c;")
-            : QStringLiteral("color: #667085;"));
+        StyleManager::setStatusTone(m_taskStatusLabel,
+            error ? QStringLiteral("error") : QStringLiteral("muted"));
         m_taskStatusLabel->setVisible(!text.isEmpty());
     }
 }
@@ -2402,6 +2453,7 @@ void MeshGlobalMeshingWidget::loadJson(const QJsonObject& o)
     }
     m_scopeMode->setCurrentIndex(o.value("all_geometry").toBool(true)?0:1);
     m_autoPartition->setChecked(o.value("auto_partition").toBool(true));
+    m_userSelectedDimension = o.contains(QStringLiteral("dimension"));
     ui->cmbDim->setCurrentIndex(qMax(0,ui->cmbDim->findData(o.value("dimension").toInt(3))));
     const bool autoSweepSaved = o.value("automatic_sweep").toBool(false);
     ui->cmbAlgo->setCurrentIndex(qMax(0, ui->cmbAlgo->findData(autoSweepSaved ? kAutomaticSweepAlgorithm : 1)));
@@ -2420,8 +2472,10 @@ void MeshGlobalMeshingWidget::loadJson(const QJsonObject& o)
     }
     refreshDecomposeSummary();
     updateAlgorithmControls();
+    const int loadedDim = ui->cmbDim->currentData().toInt();
+    const int defaultElem = (loadedDim == 2) ? 2 : 3;
     const int elementType = SmeshMeshGenerator::elementTypeForDimension(
-        ui->cmbDim->currentData().toInt(), o.value("element_type").toInt(3));
+        loadedDim, o.value("element_type").toInt(defaultElem));
     ui->cmbElemType->setCurrentIndex(qMax(0,ui->cmbElemType->findData(elementType)));
     ui->dsMin->setValue(o.value("min_size").toDouble(.5));ui->dsMax->setValue(o.value("max_size").toDouble(5));
     ui->dsFactor->setValue(o.value("fineness").toDouble(.5));ui->spOrder->setValue(o.value("element_order").toInt(1));

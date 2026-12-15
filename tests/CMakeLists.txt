@@ -247,3 +247,12 @@ cae_vtk_autoinit(MeshGroupingWorkflowChecks)
 add_dependencies(MeshGroupingWorkflowChecks Base_UiFrame Base_Visualization Base_ProjectManager Base_Output Base_Mesh Base_MaterialManager)
 add_test(NAME MeshGroupingWorkflowChecks COMMAND MeshGroupingWorkflowChecks)
 set_tests_properties(MeshGroupingWorkflowChecks PROPERTIES TIMEOUT 120 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")
+
+add_executable(ModelTreeUxChecks ModelTreeUxChecks.cpp ../res.qrc)
+target_include_directories(ModelTreeUxChecks PRIVATE
+    "${CMAKE_SOURCE_DIR}/core"
+    "${CMAKE_SOURCE_DIR}/interfaces")
+target_link_libraries(ModelTreeUxChecks PRIVATE core Qt6::Widgets Qt6::Svg)
+add_dependencies(ModelTreeUxChecks Base_UiFrame Base_Output Base_Visualization Base_ProjectManager Base_GlobalParameter Base_Gemo Base_Mesh Base_MaterialManager Base_PhysicalField Base_Solver Base_PostProcessing Base_SurrogateModel)
+add_test(NAME ModelTreeUxChecks COMMAND ModelTreeUxChecks)
+set_tests_properties(ModelTreeUxChecks PROPERTIES TIMEOUT 120 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")

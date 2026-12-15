@@ -77,4 +77,10 @@ public:
     bool recreateSplit(const QString& uuid, const QString& name, const QString& sourceUuid, const QString& toolUuid) override;
     bool recreateSplitPart(const QString& uuid, const QString& name,
                            const QString& splitUuid, int partIndex) override;
+    bool recreateSew(const QString& uuid, const QString& name,
+                     const QStringList& sourceUuids,
+                     bool createSolid = true,
+                     bool autoTolerance = true,
+                     double tolerance = 1.0e-5,
+                     QString* summary = nullptr) override;
 };

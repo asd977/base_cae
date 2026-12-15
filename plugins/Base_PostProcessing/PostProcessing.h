@@ -14,6 +14,7 @@
 #include "VectorSettingWidget.h"
 
 class PostDisplayControlWidget;
+class ProbeSettingsWidget;
 
 class PostProcessing : public QObject, public PostProcessingService
 {
@@ -55,6 +56,9 @@ class PostProcessing : public QObject, public PostProcessingService
 
     BlockSettingsWidget* m_blockSettingsWidget{nullptr};
     PostDisplayControlWidget* m_displayControlWidget{nullptr};
+    ProbeSettingsWidget* m_probeWidget{nullptr};
+    bool m_autoHiddenDisplayControl{true};
+    bool m_was3DFieldContext{false};
     ProjectNode* m_root{nullptr};
     QSet<QString> m_preparingResultRoots;
     QSet<QString> m_pendingResultRoots;
@@ -68,6 +72,10 @@ class PostProcessing : public QObject, public PostProcessingService
     BasePage* createPageByType(const QString& type);
     ProjectNode* createPostNode(const QString& type, const QString& title,
                                 const QString& uuid = QString(), bool select = true);
+    QString uniquePostTitle(const QString& baseTitle) const;
+    void syncDisplayControlVisibility();
+    void triggerContextExport();
+    ProjectNode* activePostNode() const;
     ProjectNode* findChildByUuid(const QString& uuid) const;
     ProjectNode* findChildByType(const QString& type) const;
     void configureNode(ProjectNode* node, const QString& type);

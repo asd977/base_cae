@@ -13,7 +13,8 @@
 #include <QWidget>
 
 #include <vtkActor.h>
-#include <vtkDataSetMapper.h>
+#include <vtkGeometryFilter.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkSmartPointer.h>
 #include <vtkUnstructuredGrid.h>
 
@@ -118,7 +119,8 @@ class AnimationAviWidget : public BasePage
 
     QTimer m_timer;
     vtkSmartPointer<vtkActor> m_actor;
-    vtkSmartPointer<vtkDataSetMapper> m_mapper;
+    vtkSmartPointer<vtkGeometryFilter> m_surfaceFilter;
+    vtkSmartPointer<vtkPolyDataMapper> m_mapper;
     vtkSmartPointer<vtkUnstructuredGrid> m_grid;
     QHash<QString, QPair<double, double>> m_rangeCache;
     QHash<QString, vtkSmartPointer<vtkUnstructuredGrid>> m_gridCache;

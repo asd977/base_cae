@@ -7,6 +7,7 @@
 #include "OccToVtkConverter.h"
 
 #include <GeomManagerInstance.h>
+#include <StyleManager.h>
 #include <GeometryDisplayManager.h>
 #include <GeometryDisplayStyle.h>
 #include <GeometryPickManager.h>
@@ -671,7 +672,7 @@ void ExtrudeDialog::updateCurrentProfileInfo()
         if (m_selectedFaces.size() > shown)
             text += tr(" 等");
         ui->profileInfoLabel->setText(text);
-        ui->profileInfoLabel->setStyleSheet(QStringLiteral("color:#5f6670;"));
+        StyleManager::setStatusTone(ui->profileInfoLabel, QStringLiteral("muted"));
         ui->profileInfoLabel->setVisible(true);
         return;
     }
@@ -683,7 +684,7 @@ void ExtrudeDialog::updateCurrentProfileInfo()
             ? tr("请选择草图/轮廓，或在模型中左键选择面；Ctrl + 左键可追加多选。")
             : tr("原截面来源已删除；请重新选择草图/轮廓或几何面。");
         ui->profileInfoLabel->setText(text);
-        ui->profileInfoLabel->setStyleSheet(QStringLiteral("color:#a33a00;"));
+        StyleManager::setStatusTone(ui->profileInfoLabel, QStringLiteral("warn"));
         ui->profileInfoLabel->setVisible(true);
         return;
     }
@@ -706,7 +707,7 @@ void ExtrudeDialog::updateCurrentProfileInfo()
     }
 
     ui->profileInfoLabel->setText(text);
-    ui->profileInfoLabel->setStyleSheet(QStringLiteral("color:#5f6670;"));
+    StyleManager::setStatusTone(ui->profileInfoLabel, QStringLiteral("muted"));
     ui->profileInfoLabel->setVisible(!text.trimmed().isEmpty());
 }
 
@@ -798,8 +799,8 @@ void ExtrudeDialog::updateStatus(const QString& text, bool ok)
     ui->statusLabel->setVisible(!trimmed.isEmpty());
     if (!trimmed.isEmpty())
     {
-        ui->statusLabel->setStyleSheet(ok ? QStringLiteral("color:#167a36;")
-                                        : QStringLiteral("color:#a33a00;"));
+        StyleManager::setStatusTone(ui->statusLabel,
+                                    ok ? QStringLiteral("ok") : QStringLiteral("warn"));
     }
 }
 

@@ -1,15 +1,19 @@
 ﻿#include "BeamLoadPage.h"
+#include "BoundarySelectionFeedback.h"
 
 #include <PublicConstants.h>
 #include <PublicVariables.h>
 #include <CustomComboBox.h>
 #include <ServiceRegistry.h>
+#include <StyleManager.h>
 #include <services/MeshModuleControllerService.h>
 #include <struct/MeshMap.h>
 
 #include <QComboBox>
 #include <QCheckBox>
+#include <QLabel>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QDebug>
 
 #include "PickManager.h"
@@ -56,18 +60,101 @@ static QString boundaryDisplayText(MeshModuleControllerService* meshSvc, const M
 
 BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new Ui::BeamLoadPage)
 {
+    Q_UNUSED(parent);
     ui->setupUi(this);
-    ui->doubleSpinBoxA->setDecimals(6);ui->doubleSpinBoxA->setRange(0,1.e9);
-    ui->doubleSpinBoxP->setDecimals(6);ui->doubleSpinBoxP->setRange(-1.e15,1.e15);
+    ui->boxSelectHintLabel->setWordWrap(true);
+    ui->boxSelectHintLabel->setProperty("secondary", true);
 
-    // Native FLTYPE defines nine beam load types, including uniform load (6).
+    ui->doubleSpinBoxA->setDecimals(6);
+    ui->doubleSpinBoxA->setRange(0.0, 1.e9);
+    ui->doubleSpinBoxP->setDecimals(6);
+    ui->doubleSpinBoxP->setRange(-1.e15, 1.e15);
+
+    // 保留底层 spinBoxLDTYPE / spinBoxIDIR 以兼容历史工程 JSON 与自动化测试，界面展示语义化下拉框。
     ui->spinBoxLDTYPE->setRange(1, 9);
     ui->spinBoxIDIR->setRange(1, 3);
     ui->spinBoxLDTYPE->setValue(1);
     ui->doubleSpinBoxA->setValue(0.0);
     ui->doubleSpinBoxP->setValue(0.0);
     ui->spinBoxIDIR->setValue(1);
+    ui->spinBoxLDTYPE->hide();
+    ui->spinBoxIDIR->hide();
 
+    m_ldTypeCombo = new QComboBox(this);
+    m_ldTypeCombo->setMinimumWidth(10);
+    m_ldTypeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_ldTypeCombo->setMinimumContentsLength(8);
+    m_ldTypeCombo->addItem(QStringLiteral("1 - 跨内横向集中力 P"), 1);
+    m_ldTypeCombo->addItem(QStringLiteral("2 - 跨内集中力偶 M"), 2);
+    m_ldTypeCombo->addItem(QStringLiteral("3 - 跨内轴向集中力 P"), 3);
+    m_ldTypeCombo->addItem(QStringLiteral("4 - 跨内集中扭矩（二维梁不支持）"), 4);
+    m_ldTypeCombo->addItem(QStringLiteral("5 - 对称双集中力 P"), 5);
+    m_ldTypeCombo->addItem(QStringLiteral("6 - 全跨均布荷载 q"), 6);
+    m_ldTypeCombo->addItem(QStringLiteral("7 - 局部均布荷载 q（i 端起长 A）"), 7);
+    m_ldTypeCombo->addItem(QStringLiteral("8 - 三角形分布荷载（i=0 → j=q）"), 8);
+    m_ldTypeCombo->addItem(QStringLiteral("9 - 三角形分布荷载（i=q → j=0）"), 9);
+
+    m_idirCombo = new QComboBox(this);
+    m_idirCombo->setMinimumWidth(10);
+    m_idirCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_idirCombo->setMinimumContentsLength(8);
+    m_idirCombo->addItem(QStringLiteral("1 - 平面内主方向"), 1);
+    m_idirCombo->addItem(QStringLiteral("2 - 局部/全局 Y 方向"), 2);
+    m_idirCombo->addItem(QStringLiteral("3 - 局部/全局 Z 方向"), 3);
+
+    m_ldTypeNote = new QLabel(this);
+    m_ldTypeNote->setWordWrap(true);
+    m_ldTypeNote->setProperty("secondary", true);
+
+    ui->formLayout->replaceWidget(ui->spinBoxLDTYPE, m_ldTypeCombo);
+    ui->formLayout->replaceWidget(ui->spinBoxIDIR, m_idirCombo);
+    ui->spinBoxLDTYPE->setParent(this);
+    ui->spinBoxLDTYPE->hide();
+    ui->spinBoxIDIR->setParent(this);
+    ui->spinBoxIDIR->hide();
+    ui->formLayout->addRow(m_ldTypeNote);
+
+    m_selectionBar = new PhysicalFieldUi::BoundarySelectionBar(this);
+    if (ui->contentLayout)
+        ui->contentLayout->insertWidget(0, m_selectionBar);
+
+    connect(m_selectionBar->clearButton(), &QPushButton::clicked, this,
+            [this]()
+            {
+                PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Node);
+                PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
+                ui->labelNodeIdValue->clear();
+                ui->labelXValue->clear();
+                ui->labelYValue->clear();
+                ui->labelZValue->clear();
+                ui->labelPrevOwnerValue->clear();
+                refreshSelectionSummary();
+            });
+
+    connect(m_ldTypeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int idx)
+            {
+                if (idx < 0)
+                    return;
+                const QSignalBlocker blocker(ui->spinBoxLDTYPE);
+                ui->spinBoxLDTYPE->setValue(m_ldTypeCombo->itemData(idx).toInt());
+                updateLoadTypeUi();
+            });
+    connect(ui->spinBoxLDTYPE, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int) { syncCombosFromSpinBoxes(); });
+
+    connect(m_idirCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int idx)
+            {
+                if (idx < 0)
+                    return;
+                const QSignalBlocker blocker(ui->spinBoxIDIR);
+                ui->spinBoxIDIR->setValue(m_idirCombo->itemData(idx).toInt());
+            });
+    connect(ui->spinBoxIDIR, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int) { syncCombosFromSpinBoxes(); });
+
+    syncCombosFromSpinBoxes();
     setupBatchGroupCombo();
 }
 
@@ -76,20 +163,103 @@ BeamLoadPage::~BeamLoadPage()
     delete ui;
 }
 
+QJsonObject BeamLoadPage::saveJson()
+{
+    return saveLoadPageState(this, {"spinBoxLDTYPE", "doubleSpinBoxA", "doubleSpinBoxP", "spinBoxIDIR"});
+}
+
+void BeamLoadPage::loadJson(const QJsonObject& data)
+{
+    loadLoadPageState(this, data, {"spinBoxLDTYPE", "doubleSpinBoxA", "doubleSpinBoxP", "spinBoxIDIR"});
+    syncCombosFromSpinBoxes();
+}
+
+void BeamLoadPage::syncCombosFromSpinBoxes()
+{
+    if (m_ldTypeCombo)
+    {
+        const QSignalBlocker blocker(m_ldTypeCombo);
+        const int idx = m_ldTypeCombo->findData(ui->spinBoxLDTYPE->value());
+        if (idx >= 0)
+            m_ldTypeCombo->setCurrentIndex(idx);
+    }
+    if (m_idirCombo)
+    {
+        const QSignalBlocker blocker(m_idirCombo);
+        const int idx = m_idirCombo->findData(ui->spinBoxIDIR->value());
+        if (idx >= 0)
+            m_idirCombo->setCurrentIndex(idx);
+    }
+    updateLoadTypeUi();
+}
+
+void BeamLoadPage::updateLoadTypeUi()
+{
+    const int ldType = ui->spinBoxLDTYPE->value();
+    const bool usesA = (ldType == 1 || ldType == 2 || ldType == 3 || ldType == 4 || ldType == 5 || ldType == 7);
+    ui->doubleSpinBoxA->setEnabled(usesA);
+    ui->labelA->setEnabled(usesA);
+    ui->labelA->setText(ldType == 7 ? QStringLiteral("分布长度 A (m)")
+                                    : QStringLiteral("特征位置 A (m)"));
+
+    if (ldType == 2 || ldType == 4)
+        ui->labelP->setText(QStringLiteral("力偶/扭矩 M (N·m)"));
+    else if (ldType >= 6)
+        ui->labelP->setText(QStringLiteral("分布荷载 q (N/m)"));
+    else
+        ui->labelP->setText(QStringLiteral("集中荷载 P (N)"));
+
+    if (m_ldTypeNote)
+    {
+        if (ldType == 4)
+        {
+            m_ldTypeNote->setText(QStringLiteral("注意：原生二维平面梁（KETYPE=21）不支持类型 4（扭矩）。"));
+            StyleManager::setStatusTone(m_ldTypeNote, QStringLiteral("warn"));
+        }
+        else if (ldType == 6)
+        {
+            m_ldTypeNote->setText(QStringLiteral("全跨均布荷载无需填写特征位置 A；正值沿梁局部负横向施加。"));
+            StyleManager::setStatusTone(m_ldTypeNote, QString());
+        }
+        else if (ldType == 8 || ldType == 9)
+        {
+            m_ldTypeNote->setText(QStringLiteral("全跨三角形分布荷载无需填写特征位置 A。"));
+            StyleManager::setStatusTone(m_ldTypeNote, QString());
+        }
+        else
+        {
+            m_ldTypeNote->setText(QStringLiteral("A 为荷载作用点距梁单元起点 i 的距离（0 ≤ A ≤ 梁长）。"));
+            StyleManager::setStatusTone(m_ldTypeNote, QString());
+        }
+    }
+}
+
 void BeamLoadPage::beforeLoad()
 {
     PickManager& pickManager = PickManager::instance();
     pickManager.updateStructure();
 
-    // 2D 时禁用 ZP（写出时固定为 0）
     const int NDIM = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
     const bool is2D = (NDIM == 2);
 
-    qInfo() << "[BeamLoadPage] beforeLoad node pick checkbox init, uuid=" << m_uuid;
+    if (m_idirCombo)
+    {
+        if (is2D)
+        {
+            const QSignalBlocker b1(m_idirCombo);
+            const QSignalBlocker b2(ui->spinBoxIDIR);
+            m_idirCombo->setCurrentIndex(0);
+            ui->spinBoxIDIR->setValue(1);
+        }
+        m_idirCombo->setEnabled(!is2D);
+        ui->labelIDIR->setEnabled(!is2D);
+        m_idirCombo->setToolTip(is2D ? QStringLiteral("二维平面梁固定采用方向 1。") : QString());
+    }
+
     pickManager.activate(getPageType(), m_uuid, PickMode::Node);
     setupBatchGroupCombo();
 
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this, nullptr);
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     QObject::connect(&PickManager::instance(), &PickManager::nodePicked, this,
                      [this](const QString& domain, const QString& activeUuid, GridKind, vtkIdType,
                             int nodeId, double x, double y, double z, const QString& prevUuid)
@@ -100,28 +270,39 @@ void BeamLoadPage::beforeLoad()
                          ui->labelXValue->setText(QString::number(x, 'g', 12));
                          ui->labelYValue->setText(QString::number(y, 'g', 12));
                          ui->labelZValue->setText(QString::number(z, 'g', 12));
-                         ui->labelPrevOwnerValue->setText(prevUuid);
+                         ui->labelPrevOwnerValue->setText(
+                             PhysicalFieldUi::resolveOwnerPageTitle(prevUuid));
                      });
+    QObject::connect(&PickManager::instance(), &PickManager::selectionChanged, this,
+                     [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
+                     {
+                         if (domain == getPageType() && uuid == m_uuid && mode == PickMode::Node)
+                             refreshSelectionSummary();
+                     });
+    PhysicalFieldUi::syncPickCheckboxWithEsc(this, ui->pickEnableCheckBox, getPageType(), m_uuid);
+
     QObject::disconnect(ui->pickEnableCheckBox, nullptr, this, nullptr);
     QObject::connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
                      [this](bool on)
                      {
-                         PickManager& pickManager = PickManager::instance();
+                         PickManager& pm = PickManager::instance();
                          if (on)
                          {
-                             pickManager.updateStructure();
-                             pickManager.activate(getPageType(), m_uuid, PickMode::Node);
+                             pm.updateStructure();
+                             pm.activate(getPageType(), m_uuid, PickMode::Node);
                          }
-                         pickManager.setClickPickEnabled(getPageType(), m_uuid, on);
+                         pm.setClickPickEnabled(getPageType(), m_uuid, on);
                      });
     ui->pickEnableCheckBox->setChecked(false);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
+
+    updateLoadTypeUi();
+    refreshSelectionSummary();
 }
 
 void BeamLoadPage::beforeUnload()
 {
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this, nullptr);
-    qInfo() << "[BeamLoadPage] beforeUnload deactivate node pick, uuid=" << m_uuid;
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
 }
@@ -143,6 +324,13 @@ int BeamLoadPage::idirValue() const
     return ui->spinBoxIDIR->value();
 }
 
+void BeamLoadPage::refreshSelectionSummary()
+{
+    if (!m_selectionBar)
+        return;
+    const int count = PickManager::instance().selectedNodeIds(getPageType(), m_uuid).size();
+    m_selectionBar->updateCount(count, QStringLiteral("个节点"));
+}
 
 void BeamLoadPage::setupBatchGroupCombo()
 {
@@ -182,8 +370,20 @@ void BeamLoadPage::setupBatchGroupCombo()
                     if (!meshSvc || row < 0)
                         return;
                     const MeshTagKey key = comboTagKey(ui->comboBoxGroup, row);
-                    PickManager::instance().setPreviewPointIds(getPageType(), m_uuid, GridKind::Line,
-                                                               toVtkIds(meshSvc->pointIdsOfTag(key)));
+                    const QVector<vtkIdType> solidIds = toVtkIds(meshSvc->pointIdsOfTag(key));
+                    PickManager& pm = PickManager::instance();
+                    const QVector<vtkIdType> lineIds =
+                        PhysicalFieldUi::mapSolidPointIdsToLinePointIds(pm.solidGrid(), pm.lineGrid(), solidIds);
+                    if (!lineIds.isEmpty())
+                    {
+                        pm.setPreviewPointIds(getPageType(), m_uuid, GridKind::Line, lineIds);
+                        pm.setPreviewPointIds(getPageType(), m_uuid, GridKind::Solid, {});
+                    }
+                    else
+                    {
+                        pm.setPreviewPointIds(getPageType(), m_uuid, GridKind::Solid, solidIds);
+                        pm.setPreviewPointIds(getPageType(), m_uuid, GridKind::Line, {});
+                    }
                 });
         connect(groupCombo, &CustomComboBox::dropdownClosed, this,
                 [this]()
@@ -195,31 +395,27 @@ void BeamLoadPage::setupBatchGroupCombo()
     refreshGroupCombo();
 }
 
-
-
 void BeamLoadPage::refreshGroupCombo()
 {
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshSvc)
-        return;
-
-    const int dimFilter = ui->comboBoxDim->currentData().toInt();
-    const QVector<MeshTagSet> sets = meshSvc->boundaryTagSets(dimFilter);
-    const bool showDimPrefix = (dimFilter < 0);
-
     ui->comboBoxGroup->blockSignals(true);
     ui->comboBoxGroup->clear();
-    for (const MeshTagSet& set : sets)
-        ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
+    if (meshSvc)
+    {
+        const int dimFilter = ui->comboBoxDim->currentData().toInt();
+        const QVector<MeshTagSet> sets = meshSvc->boundaryTagSets(dimFilter);
+        const bool showDimPrefix = (dimFilter < 0);
+        for (const MeshTagSet& set : sets)
+            ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
+    }
     ui->comboBoxGroup->blockSignals(false);
+    PhysicalFieldUi::updateGroupControlsAvailability(ui->comboBoxGroup, ui->btnBatchAdd);
 }
-
 
 void BeamLoadPage::onDimChanged(int)
 {
     refreshGroupCombo();
 }
-
 
 void BeamLoadPage::onGroupChanged(int index)
 {
@@ -229,7 +425,16 @@ void BeamLoadPage::onGroupChanged(int index)
     if (!meshSvc)
         return;
     const MeshTagKey key = comboTagKey(ui->comboBoxGroup, index);
-    PickManager::instance().setSelectedPointIds(getPageType(), m_uuid, GridKind::Line,
-                                                toVtkIds(meshSvc->pointIdsOfTag(key)), false);
+    const QVector<vtkIdType> solidIds = toVtkIds(meshSvc->pointIdsOfTag(key));
+    PickManager& pm = PickManager::instance();
+    // 优先通过 node_id 映射到线网格点索引，避免将实体网格点序号直接传入 GridKind::Line 造成错位。
+    const QVector<vtkIdType> lineIds =
+        PhysicalFieldUi::mapSolidPointIdsToLinePointIds(pm.solidGrid(), pm.lineGrid(), solidIds);
+    if (!lineIds.isEmpty())
+        pm.setSelectedPointIds(getPageType(), m_uuid, GridKind::Line, lineIds, false);
+    else
+        pm.setSelectedPointIds(getPageType(), m_uuid, GridKind::Solid, solidIds, false);
+    pm.clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
 }
+
 

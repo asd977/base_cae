@@ -51,14 +51,12 @@ SeismicAndAddedMassPage::~SeismicAndAddedMassPage()
 
 void SeismicAndAddedMassPage::beforeLoad()
 {
-    PickManager::instance();
-
-    // 这个页面后面还要做“附加质量面”，用 Face 拾取更合适（先占位）
-    qInfo() << "[SeismicAndAddedMassPage] beforeLoad activate Face pick uuid=" << m_uuid;
-    PickManager::instance().activate(getPageType(), m_uuid, PickMode::Face);
-
     const int NDIM = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
     const bool is2D = (NDIM == 2);
+    ui->doubleSpinAmpZ->setEnabled(!is2D);
+    ui->labelAmpZ->setEnabled(!is2D);
+    ui->doubleSpinAmpZ->setToolTip(is2D ? QStringLiteral("二维模型不使用 Z 方向地震波幅值。")
+                                        : QString());
 
     qInfo() << "[SeismicAndAddedMassPage] NDIM=" << NDIM
              << "rows=" << ui->tableSeismic->rowCount();
@@ -66,8 +64,6 @@ void SeismicAndAddedMassPage::beforeLoad()
 
 void SeismicAndAddedMassPage::beforeUnload()
 {
-    qInfo() << "[SeismicAndAddedMassPage] beforeUnload deactivate Face pick uuid=" << m_uuid;
-    PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Face);
 }
 
 QJsonObject SeismicAndAddedMassPage::saveJson()
@@ -337,6 +333,27 @@ void SeismicAndAddedMassPage::on_btnDeleteRow_clicked()
 
 void SeismicAndAddedMassPage::on_btnClear_clicked()
 {
+    bool hasAnyContent = false;
+    for (int r = 0; r < ui->tableSeismic->rowCount() && !hasAnyContent; ++r)
+    {
+        for (int c = 0; c < ui->tableSeismic->columnCount(); ++c)
+        {
+            if (auto* item = ui->tableSeismic->item(r, c); item && !item->text().trimmed().isEmpty())
+            {
+                hasAnyContent = true;
+                break;
+            }
+        }
+    }
+    if (hasAnyContent)
+    {
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("清空地震加速度表"),
+            QStringLiteral("确定清空当前全部 %1 行地震波时程数据吗？").arg(ui->tableSeismic->rowCount()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes)
+            return;
+    }
     qInfo() << "[SeismicTable] clear all";
     ui->tableSeismic->setRowCount(0);
     ensureAtLeastOneRow();

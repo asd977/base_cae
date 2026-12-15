@@ -9,6 +9,11 @@
 
 class PickManager;
 
+namespace PhysicalFieldUi
+{
+class BoundarySelectionBar;
+}
+
 namespace Ui
 {
 class GeoStressPointPage;
@@ -47,10 +52,12 @@ class GeoStressPointPage : public BasePage
   private:
     void setupBatchGroupCombo();
     void refreshGroupCombo();
+    void refreshSelectionSummary();
     void applyDimensionUi(int dim);
     void refreshPrevOwnerTitle(const QString& prevUuid);
 
   private:
     Ui::GeoStressPointPage* ui = nullptr;
+    PhysicalFieldUi::BoundarySelectionBar* m_selectionBar = nullptr;
     int m_dim = 3;
 };

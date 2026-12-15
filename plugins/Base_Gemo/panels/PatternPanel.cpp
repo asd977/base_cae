@@ -8,6 +8,7 @@
 #include <ProjectNode.h>
 #include <PublicConstants.h>
 #include <ServiceRegistry.h>
+#include <StyleManager.h>
 #include <services/ProjectManagerService.h>
 #include <services/VisualWidgetService.h>
 
@@ -664,8 +665,8 @@ void PatternDialog::updateStatus(const QString& text, bool ok)
     ui->statusLabel->setText(trimmed);
     if (!trimmed.isEmpty())
     {
-        ui->statusLabel->setStyleSheet(ok ? QStringLiteral("color: #167a36;")
-                                        : QStringLiteral("color: #a33a00;"));
+        StyleManager::setStatusTone(ui->statusLabel,
+                                    ok ? QStringLiteral("ok") : QStringLiteral("warn"));
     }
 }
 

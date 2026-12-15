@@ -55,7 +55,13 @@ void setScaledDiagram(QLabel* label, const QPixmap& pixmap)
     if (targetSize.width() <= 1 || targetSize.height() <= 1)
         targetSize = QSize(640, 240);
 
-    label->setPixmap(pixmap.scaled(targetSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    const qreal dpr = qMax<qreal>(1.0, label->devicePixelRatioF());
+    QPixmap scaled = pixmap.scaled(
+        QSize(qMax(1, qRound(targetSize.width() * dpr)),
+              qMax(1, qRound(targetSize.height() * dpr))),
+        Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    scaled.setDevicePixelRatio(dpr);
+    label->setPixmap(scaled);
 }
 
 

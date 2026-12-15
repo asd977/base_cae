@@ -7,8 +7,10 @@
 
 #include <QDir>
 #include <QFile>
+#include <QHBoxLayout>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPushButton>
 #include <QStringConverter>
 #include <QTextStream>
 
@@ -44,6 +46,29 @@ GeoStressRegressionWidget::GeoStressRegressionWidget(QWidget* parent)
     m_modeHint->setObjectName(QStringLiteral("geoStressModeHint"));
     m_modeHint->setWordWrap(true);
     ui->contentLayout->insertWidget(1, m_modeHint);
+
+    auto* navRow = new QWidget(this);
+    auto* navLayout = new QHBoxLayout(navRow);
+    navLayout->setContentsMargins(0, 0, 0, 0);
+    navLayout->setSpacing(6);
+    m_btnSideFace = new QPushButton(QStringLiteral("选择侧立面 →"), navRow);
+    m_btnMeasurePoint = new QPushButton(QStringLiteral("编辑实测点 →"), navRow);
+    m_btnOuterForce = new QPushButton(QStringLiteral("设置外面力 →"), navRow);
+    m_btnSideFace->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnMeasurePoint->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_btnOuterForce->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    navLayout->addWidget(m_btnSideFace);
+    navLayout->addWidget(m_btnMeasurePoint);
+    navLayout->addWidget(m_btnOuterForce);
+    navLayout->addStretch();
+    ui->contentLayout->insertWidget(2, navRow);
+    connect(m_btnSideFace, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("GeoStressRegressionSideFace")); });
+    connect(m_btnMeasurePoint, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("GeoStressRegressionMeasurePoint")); });
+    connect(m_btnOuterForce, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("GeoStressRegressionOuterForce")); });
+
     connect(ui->calcModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this]{updateModeUi();emit calculationModeChanged();});
     updateModeUi();
@@ -71,6 +96,16 @@ void GeoStressRegressionWidget::updateModeUi()
     m_modeHint->setText(gravity
         ? QStringLiteral("侧立面和实测地应力点在此模式下不参与计算；可使用侧压力系数与“外面力”修正自重应力场。")
         : QStringLiteral("使用侧立面、地表边界（FAROOF）和实测地应力点建立回归应力场；附加外面力（FTLOAD）在回归模式下不生效。"));
+    if (m_btnSideFace)
+        m_btnSideFace->setVisible(!gravity);
+    if (m_btnMeasurePoint)
+        m_btnMeasurePoint->setVisible(!gravity);
+    if (m_btnOuterForce)
+    {
+        m_btnOuterForce->setVisible(true);
+        m_btnOuterForce->setText(gravity ? QStringLiteral("设置外面力 →")
+                                         : QStringLiteral("设置地表边界 →"));
+    }
 }
 
 void GeoStressRegressionWidget::beforeUnload()

@@ -15,22 +15,25 @@
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <property name="leftMargin">
-    <number>16</number>
+    <number>10</number>
    </property>
    <property name="topMargin">
-    <number>16</number>
+    <number>10</number>
    </property>
    <property name="rightMargin">
-    <number>16</number>
+    <number>10</number>
    </property>
    <property name="bottomMargin">
-    <number>16</number>
+    <number>10</number>
    </property>
    <property name="spacing">
-    <number>12</number>
+    <number>10</number>
    </property>
    <item>
     <widget class="QLabel" name="labelTitle">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
      <property name="font">
       <font>
        <pointsize>11</pointsize>

@@ -4,6 +4,7 @@
 #include <EventManager.h>
 #include <PublicConstants.h>
 #include <StyleManager.h>
+#include <ThemedIcon.h>
 #include <ScientificText.h>
 #include <services/UiFrameService.h>
 
@@ -51,14 +52,62 @@
 #include <vtkCaptionActor2D.h>
 #include <vtkCubeAxesActor.h>
 #include <vtkGenericOpenGLRenderWindow.h>
+#include <vtkInteractorObserver.h>
+#include <vtkInteractorStyleImage.h>
 #include <vtkLookupTable.h>
 #include <vtkMapper.h>
+#include <vtkObjectFactory.h>
 #include <vtkOrientationMarkerWidget.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkProp.h>
 #include <vtkProp3D.h>
 #include <vtkProperty.h>
+
+namespace
+{
+class PanZoom2DInteractorStyle : public vtkInteractorStyleImage
+{
+  public:
+    static PanZoom2DInteractorStyle* New();
+    vtkTypeMacro(PanZoom2DInteractorStyle, vtkInteractorStyleImage);
+
+    void OnLeftButtonDown() override
+    {
+        FindPokedRenderer(Interactor->GetEventPosition()[0], Interactor->GetEventPosition()[1]);
+        if (CurrentRenderer)
+            StartPan();
+    }
+
+    void OnLeftButtonUp() override
+    {
+        if (State == VTKIS_PAN)
+            EndPan();
+    }
+
+    void OnRightButtonDown() override
+    {
+        FindPokedRenderer(Interactor->GetEventPosition()[0], Interactor->GetEventPosition()[1]);
+        if (CurrentRenderer)
+            StartDolly();
+    }
+
+    void OnRightButtonUp() override
+    {
+        if (State == VTKIS_DOLLY)
+            EndDolly();
+    }
+
+    void OnChar() override
+    {
+        // Suppress 'r' / 'w' / 's' unintended 3D style switches while locked to 2D.
+    }
+
+  protected:
+    PanZoom2DInteractorStyle() = default;
+};
+vtkStandardNewMacro(PanZoom2DInteractorStyle);
+} // namespace
 #include <vtkRenderWindowInteractor.h>
 #include <vtkRenderer.h>
 #include <vtkFXAAOptions.h>
@@ -136,25 +185,7 @@ void applyYaHeiTextStyle(vtkTextProperty* prop, int fontSize, bool bold = false)
 
 QIcon visualizationThemeIcon(const QString& path)
 {
-    const bool darkTheme = StyleManager::currentThemeName() == QStringLiteral("dark");
-    if (path.isEmpty() || !darkTheme)
-        return QIcon(path);
-
-    const QIcon source(path);
-    QIcon result;
-    const QList<int> sizes = {16, 20, 24, 32, 48, 64};
-    for (int size : sizes)
-    {
-        QPixmap pixmap = source.pixmap(size, size);
-        if (pixmap.isNull())
-            continue;
-        QPainter painter(&pixmap);
-        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-        painter.fillRect(pixmap.rect(), QColor(QStringLiteral("#dce5ec")));
-        painter.end();
-        result.addPixmap(pixmap);
-    }
-    return result.isNull() ? QIcon(path) : result;
+    return ThemedIcon::icon(path);
 }
 }
 
@@ -181,6 +212,8 @@ VisualizationWidget::VisualizationWidget(QWidget* parent) : QWidget(parent)
     layout->addWidget(m_stack);
 
     m_vtkWidget = new QVTKOpenGLNativeWidget(this);
+    m_vtkWidget->setEnableHiDPI(true);
+    m_vtkWidget->setMouseTracking(true);
     m_vtkWidget->setMinimumSize(0, 0);
     m_vtkWidget->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     m_stack->addWidget(m_vtkWidget);
@@ -385,21 +418,41 @@ bool VisualizationWidget::loadBrandingLogo(const QString& path)
     QImage image(path);
     if (image.isNull() || image.width() > 4096 || image.height() > 4096)
         return false;
-    const QPixmap pixmap = QPixmap::fromImage(image);
-    m_brandingLogo->setPixmap(pixmap.scaled(m_brandingLogo->size(),
-                                            Qt::KeepAspectRatio,
-                                            Qt::SmoothTransformation));
+    m_brandingLogoImage = image;
+    refreshBrandingLogoPixmap();
     m_brandingLogo->show();
     updateBrandingPlacement();
     return true;
 }
 
+void VisualizationWidget::refreshBrandingLogoPixmap()
+{
+    if (!m_brandingLogo || m_brandingLogoImage.isNull())
+        return;
+    const qreal dpr = qMax<qreal>(1.0, m_brandingLogo->devicePixelRatioF());
+    const QSize logicalSize = m_brandingLogo->size();
+    const QSize physicalSize(qMax(1, qRound(logicalSize.width() * dpr)),
+                             qMax(1, qRound(logicalSize.height() * dpr)));
+    QPixmap scaled = QPixmap::fromImage(
+        m_brandingLogoImage.scaled(physicalSize, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    scaled.setDevicePixelRatio(dpr);
+    m_brandingLogo->setPixmap(scaled);
+}
+
 bool VisualizationWidget::eventFilter(QObject* watched, QEvent* event)
 {
-    if (watched == m_vtkWidget && event->type() == QEvent::Resize)
+    if (watched == m_vtkWidget && event)
     {
-        updateBrandingPlacement();
-        updateScalarBarTitlePlacement();
+        if (event->type() == QEvent::Resize)
+        {
+            updateBrandingPlacement();
+            updateScalarBarTitlePlacement();
+        }
+        else if (event->type() == QEvent::DevicePixelRatioChange)
+        {
+            refreshBrandingLogoPixmap();
+            updateBrandingPlacement();
+        }
     }
     return QWidget::eventFilter(watched, event);
 }
@@ -502,7 +555,7 @@ void VisualizationWidget::initViewToolbar()
     m_toolbar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 
     auto* root = new QHBoxLayout(m_toolbar);
-    root->setContentsMargins(12, 3, 12, 3);
+    root->setContentsMargins(6, 1, 6, 1);
     root->setSpacing(2);
 
     // 使用 QToolBar 自带的 overflow/extension 机制：空间不足时，Qt 会自动把
@@ -514,19 +567,28 @@ void VisualizationWidget::initViewToolbar()
     actionToolbar->setFloatable(false);
     actionToolbar->setOrientation(Qt::Horizontal);
     actionToolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    actionToolbar->setIconSize(QSize(16, 16));
-    actionToolbar->setMinimumWidth(24);
+    actionToolbar->setIconSize(QSize(18, 18));
+    actionToolbar->setMinimumWidth(26);
     actionToolbar->setFixedHeight(30);
     actionToolbar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     actionToolbar->setStyleSheet(
         "QToolBar { border: none; background: transparent; padding: 0px; spacing: 2px; }");
 
-    auto addAction = [this, actionToolbar](const QString& iconPath, const QString& text,
-                                           const QString& tip, auto fn)
+    auto tuneActionBtn = [actionToolbar](QAction* action) {
+        if (auto* btn = qobject_cast<QToolButton*>(actionToolbar->widgetForAction(action)))
+        {
+            btn->setFixedSize(26, 26);
+            btn->setCursor(Qt::PointingHandCursor);
+        }
+    };
+
+    auto addAction = [this, actionToolbar, tuneActionBtn](const QString& iconPath, const QString& text,
+                                                          const QString& tip, auto fn)
     {
         QAction* action = actionToolbar->addAction(visualizationThemeIcon(iconPath), text);
         action->setProperty("themeIconPath", iconPath);
         action->setToolTip(tip);
+        tuneActionBtn(action);
         connect(action, &QAction::triggered, this, fn);
         return action;
     };
@@ -560,6 +622,7 @@ void VisualizationWidget::initViewToolbar()
             });
     m_projectionButton =
         qobject_cast<QToolButton*>(actionToolbar->widgetForAction(projectionAction));
+    tuneActionBtn(projectionAction);
     updateProjectionButtonIcon();
 
     QAction* scaleAction = actionToolbar->addAction(tr("尺度标尺"));
@@ -574,29 +637,30 @@ void VisualizationWidget::initViewToolbar()
                 render();
             });
     m_scaleButton = qobject_cast<QToolButton*>(actionToolbar->widgetForAction(scaleAction));
+    tuneActionBtn(scaleAction);
     updateScaleButtonIcon();
 
     actionToolbar->addSeparator();
 
     // 岩土三维工程默认 Z 轴朝上（高程轴）：前=-Y、后=+Y、左=-X、右=+X、顶=+Z、底=-Z
-    addAction(":/resources/icon/view_front.png", tr("前视图"), tr("前视图 (Z轴朝上)"),
+    addAction(":/resources/icon/view_front.svg", tr("前视图"), tr("前视图 (Z轴朝上)"),
               [this]() { setCameraToAxis(0.0, -1.0, 0.0); });
-    addAction(":/resources/icon/view_back.png", tr("后视图"), tr("后视图 (Z轴朝上)"),
+    addAction(":/resources/icon/view_back.svg", tr("后视图"), tr("后视图 (Z轴朝上)"),
               [this]() { setCameraToAxis(0.0, 1.0, 0.0); });
-    addAction(":/resources/icon/view_left.png", tr("左视图"), tr("左视图 (Z轴朝上)"),
+    addAction(":/resources/icon/view_left.svg", tr("左视图"), tr("左视图 (Z轴朝上)"),
               [this]() { setCameraToAxis(-1.0, 0.0, 0.0); });
-    addAction(":/resources/icon/view_right.png", tr("右视图"), tr("右视图 (Z轴朝上)"),
+    addAction(":/resources/icon/view_right.svg", tr("右视图"), tr("右视图 (Z轴朝上)"),
               [this]() { setCameraToAxis(1.0, 0.0, 0.0); });
-    addAction(":/resources/icon/view_top.png", tr("顶视图"), tr("顶视图 (俯视XY平面)"),
+    addAction(":/resources/icon/view_top.svg", tr("顶视图"), tr("顶视图 (俯视XY平面)"),
               [this]() { setCameraToAxis(0.0, 0.0, 1.0); });
-    addAction(":/resources/icon/view_bottom.png", tr("底视图"), tr("底视图 (仰视XY平面)"),
+    addAction(":/resources/icon/view_bottom.svg", tr("底视图"), tr("底视图 (仰视XY平面)"),
               [this]() { setCameraToAxis(0.0, 0.0, -1.0); });
 
     actionToolbar->addSeparator();
 
-    QAction* snapAction = actionToolbar->addAction(tr("高清截图"));
-    snapAction->setToolTip(tr("导出2倍高清白底报告图 (PNG)"));
-    connect(snapAction, &QAction::triggered, this, &VisualizationWidget::exportHighResScreenshot);
+    addAction(":/resources/icon/view_screenshot.svg", tr("高清截图"),
+              tr("导出2倍高清白底报告图 (PNG)"),
+              [this]() { exportHighResScreenshot(); });
 
     // QToolBar 按内容宽度排列；窗口变窄时由 Qt 自己显示扩展按钮。
     // 透明度按钮紧跟在其后，不再使用中间 stretch，因此二者之间不会留空白。
@@ -609,8 +673,9 @@ void VisualizationWidget::initViewToolbar()
     m_opacityButton->setProperty("themeIconPath", QStringLiteral(":/resources/icon/view_opacity.svg"));
     m_opacityButton->setIcon(visualizationThemeIcon(
         QStringLiteral(":/resources/icon/view_opacity.svg")));
-    m_opacityButton->setIconSize(QSize(16, 16));
-    m_opacityButton->setFixedSize(30, 30);
+    m_opacityButton->setIconSize(QSize(18, 18));
+    m_opacityButton->setFixedSize(26, 26);
+    m_opacityButton->setCursor(Qt::PointingHandCursor);
     m_opacityButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
     root->addWidget(m_opacityButton, 0, Qt::AlignVCenter);
     root->addStretch(1);
@@ -707,6 +772,11 @@ vtkRenderWindow* VisualizationWidget::renderWindow() const
 vtkRenderWindowInteractor* VisualizationWidget::interactor() const
 {
     return m_vtkWidget ? m_vtkWidget->renderWindow()->GetInteractor() : nullptr;
+}
+
+QWidget* VisualizationWidget::renderCanvasWidget() const
+{
+    return m_vtkWidget;
 }
 
 // ---------------- Actor registry ----------------
@@ -1208,6 +1278,96 @@ void VisualizationWidget::setParallelProjection(bool parallel, bool renderNow)
         render();
 }
 
+void VisualizationWidget::setCurveHighlightRow(int rowIndex)
+{
+    if (m_curvePlotWidget)
+        m_curvePlotWidget->setHighlightRow(rowIndex);
+}
+
+bool VisualizationWidget::exportCurrentCurveCsv(QWidget* parent)
+{
+    return m_curvePlotWidget && m_curvePlotWidget->exportCsv(parent ? parent : this);
+}
+
+bool VisualizationWidget::exportCurrentCurveImage(QWidget* parent)
+{
+    return m_curvePlotWidget && m_curvePlotWidget->exportImage(parent ? parent : this);
+}
+
+bool VisualizationWidget::exportHighResViewImage(QWidget* parent)
+{
+    return exportHighResScreenshot(parent);
+}
+
+void VisualizationWidget::set2DInteractionLocked(bool locked)
+{
+    if (m_is2DLocked == locked)
+        return;
+    m_is2DLocked = locked;
+
+    vtkRenderWindowInteractor* iren = interactor();
+    if (locked)
+    {
+        if (iren)
+        {
+            m_savedInteractorStyle = iren->GetInteractorStyle();
+            auto style2D = vtkSmartPointer<PanZoom2DInteractorStyle>::New();
+            iren->SetInteractorStyle(style2D);
+        }
+        if (m_omw)
+            m_omw->SetEnabled(0);
+        m_savedScaleVisibleBefore2D = m_isScaleVisible;
+        if (m_cubeAxesActor)
+        {
+            m_cubeAxesActor->SetXTitle("X (m)");
+            m_cubeAxesActor->SetYTitle("Y (m)");
+            m_cubeAxesActor->SetZAxisVisibility(0);
+            m_cubeAxesActor->SetZAxisLabelVisibility(0);
+            m_cubeAxesActor->SetZAxisTickVisibility(0);
+        }
+    }
+    else
+    {
+        if (iren && m_savedInteractorStyle)
+        {
+            iren->SetInteractorStyle(m_savedInteractorStyle);
+            m_savedInteractorStyle = nullptr;
+        }
+        if (m_omw)
+            m_omw->SetEnabled(1);
+        if (m_cubeAxesActor)
+        {
+            m_cubeAxesActor->SetXTitle("X");
+            m_cubeAxesActor->SetYTitle("Y");
+            m_cubeAxesActor->SetZTitle("Z");
+            m_cubeAxesActor->SetZAxisVisibility(1);
+            m_cubeAxesActor->SetZAxisLabelVisibility(1);
+            m_cubeAxesActor->SetZAxisTickVisibility(1);
+        }
+        m_isScaleVisible = m_savedScaleVisibleBefore2D;
+        updateScaleActorBounds();
+        updateScaleButtonIcon();
+    }
+    render();
+}
+
+void VisualizationWidget::set2DScaleAxesVisible(bool visible, bool renderNow)
+{
+    m_isScaleVisible = visible;
+    if (m_cubeAxesActor && m_is2DLocked)
+    {
+        m_cubeAxesActor->SetXTitle("X (m)");
+        m_cubeAxesActor->SetYTitle("Y (m)");
+        m_cubeAxesActor->SetZAxisVisibility(0);
+        m_cubeAxesActor->SetZAxisLabelVisibility(0);
+        m_cubeAxesActor->SetZAxisTickVisibility(0);
+    }
+    updateScaleActorBounds();
+    updateScaleButtonIcon();
+    if (renderNow)
+        render();
+}
+
 void VisualizationWidget::setBrandingVisible(bool visible, bool renderNow)
 {
     if (!m_brandingBadge)
@@ -1245,6 +1405,21 @@ void VisualizationWidget::showOrientationMarker(bool on)
 
 void VisualizationWidget::setCameraToAxis(double x, double y, double z)
 {
+    if (m_is2DLocked)
+    {
+        if (m_renderer && m_renderer->GetActiveCamera())
+        {
+            vtkCamera* camera = m_renderer->GetActiveCamera();
+            camera->SetPosition(0.0, 0.0, 1.0);
+            camera->SetFocalPoint(0.0, 0.0, 0.0);
+            camera->SetViewUp(0.0, 1.0, 0.0);
+            camera->ParallelProjectionOn();
+            m_renderer->ResetCamera();
+            m_renderer->ResetCameraClippingRange();
+            render();
+        }
+        return;
+    }
     if (!m_renderer || !m_renderer->GetActiveCamera())
         return;
 
@@ -1274,6 +1449,8 @@ void VisualizationWidget::setCameraToAxis(double x, double y, double z)
 
 void VisualizationWidget::rotateCamera(double azimuthDeg, double elevationDeg)
 {
+    if (m_is2DLocked)
+        return;
     if (!m_renderer || !m_renderer->GetActiveCamera())
         return;
     vtkCamera* camera = m_renderer->GetActiveCamera();
@@ -1303,8 +1480,8 @@ void VisualizationWidget::updateProjectionButtonIcon()
         return;
 
     const QString iconPath = m_isParallelProjection
-                                 ? QStringLiteral(":/resources/icon/parallel.png")
-                                 : QStringLiteral(":/resources/icon/perspective.png");
+                                 ? QStringLiteral(":/resources/icon/view_parallel.svg")
+                                 : QStringLiteral(":/resources/icon/view_perspective.svg");
     const QIcon icon = visualizationThemeIcon(iconPath);
     const QString tip =
         m_isParallelProjection
@@ -1323,7 +1500,7 @@ void VisualizationWidget::updateProjectionButtonIcon()
         m_projectionButton->setToolTip(tip);
         m_projectionButton->setChecked(m_isParallelProjection);
     }
-    m_projectionButton->setIconSize(QSize(16, 16));
+    m_projectionButton->setIconSize(QSize(18, 18));
 }
 
 void VisualizationWidget::updateScaleButtonIcon()
@@ -1349,7 +1526,7 @@ void VisualizationWidget::updateScaleButtonIcon()
         m_scaleButton->setToolTip(tip);
         m_scaleButton->setChecked(m_isScaleVisible);
     }
-    m_scaleButton->setIconSize(QSize(16, 16));
+    m_scaleButton->setIconSize(QSize(18, 18));
 }
 
 void VisualizationWidget::applyUiTheme(const QString& themeName)
@@ -1451,6 +1628,9 @@ void VisualizationWidget::applyUiTheme(const QString& themeName)
                                            dark ? 0.81 : 0.78);
     }
 
+    if (m_curvePlotWidget)
+        m_curvePlotWidget->applyTheme(theme);
+
     updateToolbarIcons();
     updateProjectionButtonIcon();
     updateScaleButtonIcon();
@@ -1503,16 +1683,16 @@ void VisualizationWidget::updateScaleActorBounds()
 
 }
 
-void VisualizationWidget::exportHighResScreenshot()
+bool VisualizationWidget::exportHighResScreenshot(QWidget* parent)
 {
     if (!m_renderer || !m_renderWindow)
-        return;
+        return false;
 
     const QString filePath = QFileDialog::getSaveFileName(
-        this, tr("导出高清白底截图"), QStringLiteral("view_capture.png"),
+        parent ? parent : this, tr("导出高清白底截图"), QStringLiteral("view_capture.png"),
         tr("PNG 图像 (*.png)"));
     if (filePath.isEmpty())
-        return;
+        return false;
 
     // Save current background & overlay visibility
     double oldBg1[3]{}, oldBg2[3]{};
@@ -1578,5 +1758,7 @@ void VisualizationWidget::exportHighResScreenshot()
     render();
 
     if (!saved)
-        QMessageBox::warning(this, tr("导出高清截图"), tr("保存图片失败：%1").arg(filePath));
+        QMessageBox::warning(parent ? parent : this, tr("导出高清截图"),
+                             tr("保存图片失败：%1").arg(filePath));
+    return saved;
 }

@@ -7,6 +7,7 @@
 
 class QWidget;
 class QLabel;
+class QPushButton;
 
 namespace Ui
 {
@@ -66,6 +67,7 @@ class GeoStressRegressionWidget : public BasePage
     void computeRequested();
     void stopRequested();
     void calculationModeChanged();
+    void navigateToChildRequested(const QString& pageType);
 
 
   private slots:
@@ -77,6 +79,9 @@ class GeoStressRegressionWidget : public BasePage
   private:
     Ui::GeoStressRegressionWidget* ui;
     QLabel* m_modeHint = nullptr;
+    QPushButton* m_btnSideFace = nullptr;
+    QPushButton* m_btnMeasurePoint = nullptr;
+    QPushButton* m_btnOuterForce = nullptr;
 };
 
 #endif // GEOSTRESSREGRESSIONWIDGET_H

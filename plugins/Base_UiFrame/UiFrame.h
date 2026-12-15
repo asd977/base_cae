@@ -37,11 +37,14 @@ class UiFrame : public SARibbonMainWindow, public UiFrameService
     QAction* addWidget(QWidget* widget, QString name) override;
     void showWidgetInLogArea(QWidget* widget, QString name) override;
     void setWidgetVisible(QWidget* widget, bool visible) override;
+    bool isWidgetVisible(QWidget* widget) const override;
     void restoreUiState();
     void storeUiState();
 
   protected:
     void closeEvent(QCloseEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void changeEvent(QEvent* event) override;
 
   private:
     // 如果 UiFrameService 里有这个虚函数，这个 override 不能删（但可以藏到

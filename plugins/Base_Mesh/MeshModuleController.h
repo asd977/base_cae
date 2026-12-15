@@ -67,6 +67,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     const QString& meshGeometryStamp() const { return m_meshGeometryStamp; }
 
     MshPickMap mshPickMapSolid();
+    const MshPickMap* mshPickMapSolidPtr() const override;
     QString matypePhysicalName(int matype, int dim = 3) const override;
     void setMshPickMapSolid(const MshPickMap& pickMap) override;
     bool autoGroupingBySpatialBins(int binCount, const QString& targetArrayName, int startValue,
@@ -148,7 +149,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
 
     void onImportGrid();
     void onImportGridFileDialog();
-    void importGridFile(const QString& fileName);
+    Q_INVOKABLE void importGridFile(const QString& fileName);
     void onExportGrid();
 
     void onMeshGlobal();
@@ -160,6 +161,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     void onMeshSweep();
 
     void onQualityStd();
+    void ensureQualityCheckPanel();
     void runQualityCheck();
     void stopQualityCheck();
     void updateQualityCheckContext(bool useSuggestedObject);
@@ -175,6 +177,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     void showGridDisplayControlPanel();
 
     void displayCurrentGrid(bool fitView = false); // 只显示 m_importedGrid
+    void markGridModifiedFromDatSource();
 
     void splitGridByDim(vtkUnstructuredGrid* src, vtkSmartPointer<vtkUnstructuredGrid>& outLine,
                         vtkSmartPointer<vtkUnstructuredGrid>& outNonLine);
@@ -189,6 +192,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     vtkSmartPointer<vtkUnstructuredGrid> m_importedGrid;
     bool m_hasGrid = false;
     QString m_sourceFileName;
+    bool m_datSourceClean = false;
     QString m_meshGeometryStamp;
 
     VisualWidgetService* m_visualWidgetService = nullptr;

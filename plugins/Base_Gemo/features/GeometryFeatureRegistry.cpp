@@ -1121,6 +1121,34 @@ const QVector<FeatureDescriptor>& descriptors()
             }
         },
         {
+            PublicConstants::kPageGeomSew,
+            QStringLiteral("Sew"),
+            QStringLiteral("缝合"),
+            {},
+            {},
+            false,
+            true,
+            false,
+            [] { return new SewDialog(); },
+            [](const FeatureData& feature, IGeometryService& service, QString* message)
+            {
+                const QJsonObject& state = feature.state;
+                QStringList sourceUuids;
+                const QJsonArray arr = state.value(QStringLiteral("sourceUuids")).toArray();
+                for (const QJsonValue& value : arr)
+                {
+                    const QString uuid = value.toString().trimmed();
+                    if (!uuid.isEmpty() && !sourceUuids.contains(uuid))
+                        sourceUuids.push_back(uuid);
+                }
+                const bool createSolid = state.value(QStringLiteral("createSolid")).toBool(true);
+                const bool autoTolerance = state.value(QStringLiteral("autoTolerance")).toBool(true);
+                const double tolerance = state.value(QStringLiteral("tolerance")).toDouble(1.0e-5);
+                return service.recreateSew(feature.uuid, feature.title, sourceUuids,
+                                           createSolid, autoTolerance, tolerance, message);
+            }
+        },
+        {
             QStringLiteral("geom_step_import_part"),
             QStringLiteral("StepImportPart"),
             QStringLiteral("STEP 实体"),
@@ -1340,6 +1368,10 @@ QStringList consumedInputUuidsForFinalModel(const QString& type, const QString& 
     else if (normalizedKind == QStringLiteral("Split"))
     {
         append(state.value(QStringLiteral("sourceUuid")).toString());
+    }
+    else if (normalizedKind == QStringLiteral("Sew"))
+    {
+        appendArray(QStringLiteral("sourceUuids"));
     }
     else if (normalizedKind == QStringLiteral("SplitPart"))
     {

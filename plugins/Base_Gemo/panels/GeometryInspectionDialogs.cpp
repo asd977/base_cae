@@ -10,6 +10,7 @@
 #include "../workbench/GeometryWorkbench.h"
 
 #include <QAbstractItemView>
+#include <StyleManager.h>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -189,9 +190,8 @@ void GeometryCheckDialog::fillReportTable()
         ? (report.closed ? tr("检查通过：有效封闭实体。") : tr("几何有效，但不是封闭实体。"))
         : tr("检查未通过：建议查看问题列表或尝试自动修复。");
     ui->summaryLabel->setText(state);
-    ui->summaryLabel->setStyleSheet(report.valid
-                                      ? QStringLiteral("color:#217346;font-weight:600;")
-                                      : QStringLiteral("color:#b42318;font-weight:600;"));
+    StyleManager::setStatusTone(ui->summaryLabel,
+                                report.valid ? QStringLiteral("ok") : QStringLiteral("error"));
 
     QList<QPair<QString, QString>> rows = {
         {tr("几何类型"), report.shapeType},
@@ -237,8 +237,7 @@ void GeometryCheckDialog::repairCurrent()
     if (!GeometryInspectionTools::repair(*shape, options, repaired, actions, error))
     {
         ui->summaryLabel->setText(tr("修复失败：%1").arg(error));
-        ui->summaryLabel->setStyleSheet(
-            QStringLiteral("color:#b42318;font-weight:600;"));
+        StyleManager::setStatusTone(ui->summaryLabel, QStringLiteral("error"));
         return;
     }
 
@@ -254,8 +253,7 @@ void GeometryCheckDialog::repairCurrent()
     ui->summaryLabel->setText(
         actions.isEmpty() ? tr("修复完成：几何已修复。")
                           : tr("修复完成：%1").arg(actions.join(QStringLiteral("；"))));
-    ui->summaryLabel->setStyleSheet(
-        QStringLiteral("color:#217346;font-weight:600;"));
+    StyleManager::setStatusTone(ui->summaryLabel, QStringLiteral("ok"));
 }
 
 void GeometryCheckDialog::focusCurrent()

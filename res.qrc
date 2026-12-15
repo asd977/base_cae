@@ -123,14 +123,33 @@
         <file>resources/icon/view_fit.svg</file>
         <file>resources/icon/view_scale_on.svg</file>
         <file>resources/icon/view_scale_off.svg</file>
+        <file>resources/icon/view_parallel.svg</file>
+        <file>resources/icon/view_perspective.svg</file>
+        <file>resources/icon/view_front.svg</file>
+        <file>resources/icon/view_back.svg</file>
+        <file>resources/icon/view_left.svg</file>
+        <file>resources/icon/view_right.svg</file>
+        <file>resources/icon/view_top.svg</file>
+        <file>resources/icon/view_bottom.svg</file>
+        <file>resources/icon/view_screenshot.svg</file>
         <file>resources/icon.svg</file>
         <file>resources/style/app.qss</file>
         <file>resources/style/app_blue.qss</file>
         <file>resources/style/app_dark.qss</file>
         <file>resources/style/arrow_down_light.svg</file>
         <file>resources/style/arrow_up_light.svg</file>
+        <file>resources/style/arrow_down_blue.svg</file>
+        <file>resources/style/arrow_up_blue.svg</file>
+        <file>resources/style/arrow_down_disabled.svg</file>
+        <file>resources/style/arrow_up_disabled.svg</file>
+        <file>resources/style/arrow_down_disabled_dark.svg</file>
+        <file>resources/style/arrow_up_disabled_dark.svg</file>
         <file>resources/style/chevron_right.svg</file>
+        <file>resources/style/chevron_right_light.svg</file>
         <file>resources/style/chevron_down.svg</file>
+        <file>resources/style/chevron_down_light.svg</file>
+        <file>resources/style/chevron_down_disabled.svg</file>
+        <file>resources/style/chevron_down_disabled_dark.svg</file>
         <file>resources/style/check_mark.svg</file>
         <file>resources/style/radio_dot.svg</file>
         <file>resources/style/radio_dot_disabled.svg</file>
@@ -158,6 +177,8 @@
         <file>resources/menu/minimal/mesh-vol.svg</file>
         <file>resources/menu/minimal/mesh-face.svg</file>
         <file>resources/menu/minimal/mesh-edge.svg</file>
+        <file>resources/menu/minimal/mesh-sweep.svg</file>
+        <file>resources/menu/minimal/mesh-partition.svg</file>
         <file>resources/menu/minimal/mesh-bar-placement.svg</file>
         <file>resources/menu/minimal/mesh-edit.svg</file>
         <file>resources/menu/minimal/mesh-quality.svg</file>
@@ -180,6 +201,9 @@
         <file>resources/menu/minimal/post-isosurface.svg</file>
         <file>resources/menu/minimal/post-isosurface-seg.svg</file>
         <file>resources/menu/minimal/post-curve.svg</file>
+        <file>resources/menu/minimal/post-comparison.svg</file>
+        <file>resources/menu/minimal/post-probe.svg</file>
+        <file>resources/menu/minimal/post-export.svg</file>
         <file>resources/menu/minimal/post-arrange.svg</file>
         <file>resources/menu/minimal/post-config.svg</file>
         <file>resources/menu/minimal/analysis-seepage.svg</file>
@@ -194,6 +218,9 @@
         <file>resources/menu/minimal/mat-soil-emu-crush.svg</file>
         <file>resources/menu/minimal/mat-bar.svg</file>
         <file>resources/menu/minimal/mat-dagangshan.svg</file>
+        <file>resources/menu/minimal/mat-mohr-coulomb.svg</file>
+        <file>resources/menu/minimal/mat-hoek-brown.svg</file>
+        <file>resources/menu/minimal/mat-drucker-prager.svg</file>
         <file>resources/menu/minimal/mat-nanshui.svg</file>
         <file>resources/menu/minimal/mat-kg.svg</file>
         <file>resources/menu/minimal/mat-builtin-material.svg</file>
@@ -215,6 +242,10 @@
         <file>resources/menu/geometry/redo.svg</file>
         <file>resources/menu/geometry/check-repair.svg</file>
         <file>resources/menu/geometry/measure.svg</file>
+        <file>resources/menu/geometry/terrain.svg</file>
+        <file>resources/menu/geometry/template.svg</file>
+        <file>resources/menu/geometry/dam-earth.svg</file>
+        <file>resources/menu/geometry/sew.svg</file>
         <file>resources/menu/concept/view-visualization.svg</file>
         <file>resources/menu/concept/view-model.svg</file>
         <file>resources/menu/concept/view-quantity.svg</file>
@@ -235,5 +266,197 @@
         <file>resources/menu/concept/dark/view-reset-layout-dark.svg</file>
         <file>resources/menu/concept/dark/view-theme-dark.svg</file>
         <file>resources/menu/concept/dark/help-about-dark.svg</file>
+        <file>resources/tree/tree-project.svg</file>
+        <file>resources/tree/tree-param.svg</file>
+        <file>resources/tree/tree-geometry.svg</file>
+        <file>resources/tree/tree-geom-sketch.svg</file>
+        <file>resources/tree/tree-geom-shape.svg</file>
+        <file>resources/tree/tree-mesh.svg</file>
+        <file>resources/tree/tree-mesh-domain.svg</file>
+        <file>resources/tree/tree-mesh-item.svg</file>
+        <file>resources/tree/tree-material.svg</file>
+        <file>resources/tree/tree-material-item.svg</file>
+        <file>resources/tree/tree-load.svg</file>
+        <file>resources/tree/tree-load-item.svg</file>
+        <file>resources/tree/tree-solver.svg</file>
+        <file>resources/tree/tree-analysis.svg</file>
+        <file>resources/tree/tree-task.svg</file>
+        <file>resources/tree/tree-post.svg</file>
+        <file>resources/tree/tree-post-item.svg</file>
+        <file>resources/tree/tree-surrogate.svg</file>
+        <file>resources/actions/act-add.svg</file>
+        <file>resources/actions/act-check.svg</file>
+        <file>resources/actions/act-clear.svg</file>
+        <file>resources/actions/act-copy.svg</file>
+        <file>resources/actions/act-delete.svg</file>
+        <file>resources/actions/act-edit.svg</file>
+        <file>resources/actions/act-export.svg</file>
+        <file>resources/actions/act-eye-off.svg</file>
+        <file>resources/actions/act-eye-on.svg</file>
+        <file>resources/actions/act-folder.svg</file>
+        <file>resources/actions/act-import.svg</file>
+        <file>resources/actions/act-move-down.svg</file>
+        <file>resources/actions/act-move-up.svg</file>
+        <file>resources/actions/act-play.svg</file>
+        <file>resources/actions/act-rename.svg</file>
+        <file>resources/actions/act-reset.svg</file>
+        <file>resources/actions/act-stop.svg</file>
+        <file>resources/actions/sketch-arc.svg</file>
+        <file>resources/actions/sketch-circle.svg</file>
+        <file>resources/actions/sketch-close.svg</file>
+        <file>resources/actions/sketch-planar-face.svg</file>
+        <file>resources/actions/sketch-point.svg</file>
+        <file>resources/actions/sketch-polyline.svg</file>
+        <file>resources/actions/sketch-rect.svg</file>
+        <file>resources/actions/sketch-redo.svg</file>
+        <file>resources/actions/sketch-reverse.svg</file>
+        <file>resources/actions/sketch-select.svg</file>
+        <file>resources/actions/sketch-spline.svg</file>
+        <file>resources/actions/sketch-split-nodes.svg</file>
+        <file>resources/actions/sketch-undo.svg</file>
+        <file>resources/ribbon25d/analysis-block.png</file>
+        <file>resources/ribbon25d/analysis-cave.png</file>
+        <file>resources/ribbon25d/analysis-dam.png</file>
+        <file>resources/ribbon25d/analysis-seepage.png</file>
+        <file>resources/ribbon25d/analysis-slope.png</file>
+        <file>resources/ribbon25d/analysis-specification.png</file>
+        <file>resources/ribbon25d/app-exit.png</file>
+        <file>resources/ribbon25d/app-new.png</file>
+        <file>resources/ribbon25d/app-open.png</file>
+        <file>resources/ribbon25d/app-save.png</file>
+        <file>resources/ribbon25d/boolean-common.png</file>
+        <file>resources/ribbon25d/boolean-cut.png</file>
+        <file>resources/ribbon25d/boolean-fuse.png</file>
+        <file>resources/ribbon25d/chamfer.png</file>
+        <file>resources/ribbon25d/check-repair.png</file>
+        <file>resources/ribbon25d/circle.png</file>
+        <file>resources/ribbon25d/cone.png</file>
+        <file>resources/ribbon25d/constraint.png</file>
+        <file>resources/ribbon25d/cuboid.png</file>
+        <file>resources/ribbon25d/cut-extrude.png</file>
+        <file>resources/ribbon25d/cylinder.png</file>
+        <file>resources/ribbon25d/dam-earth.png</file>
+        <file>resources/ribbon25d/export.png</file>
+        <file>resources/ribbon25d/extrude.png</file>
+        <file>resources/ribbon25d/fillet.png</file>
+        <file>resources/ribbon25d/help-about.png</file>
+        <file>resources/ribbon25d/import.png</file>
+        <file>resources/ribbon25d/load-beam.png</file>
+        <file>resources/ribbon25d/load-body-force.png</file>
+        <file>resources/ribbon25d/load-concentrated.png</file>
+        <file>resources/ribbon25d/load-geostress-face.png</file>
+        <file>resources/ribbon25d/load-geostress-point.png</file>
+        <file>resources/ribbon25d/load-linear.png</file>
+        <file>resources/ribbon25d/load-seismic.png</file>
+        <file>resources/ribbon25d/load-surface.png</file>
+        <file>resources/ribbon25d/load-temperature.png</file>
+        <file>resources/ribbon25d/loft.png</file>
+        <file>resources/ribbon25d/mat-bar.png</file>
+        <file>resources/ribbon25d/mat-builtin-material.png</file>
+        <file>resources/ribbon25d/mat-builtin-seepage.png</file>
+        <file>resources/ribbon25d/mat-dagangshan.png</file>
+        <file>resources/ribbon25d/mat-drucker-prager.png</file>
+        <file>resources/ribbon25d/mat-dynamic.png</file>
+        <file>resources/ribbon25d/mat-hjp.png</file>
+        <file>resources/ribbon25d/mat-hoek-brown.png</file>
+        <file>resources/ribbon25d/mat-kg.png</file>
+        <file>resources/ribbon25d/mat-mohr-coulomb.png</file>
+        <file>resources/ribbon25d/mat-nanshui.png</file>
+        <file>resources/ribbon25d/mat-soil-eb.png</file>
+        <file>resources/ribbon25d/mat-soil-emu-crush.png</file>
+        <file>resources/ribbon25d/mat-soil-emu.png</file>
+        <file>resources/ribbon25d/mat-transition.png</file>
+        <file>resources/ribbon25d/measure.png</file>
+        <file>resources/ribbon25d/mesh-bar-placement.png</file>
+        <file>resources/ribbon25d/mesh-edge.png</file>
+        <file>resources/ribbon25d/mesh-edit.png</file>
+        <file>resources/ribbon25d/mesh-face.png</file>
+        <file>resources/ribbon25d/mesh-global.png</file>
+        <file>resources/ribbon25d/mesh-group.png</file>
+        <file>resources/ribbon25d/mesh-partition.png</file>
+        <file>resources/ribbon25d/mesh-quality.png</file>
+        <file>resources/ribbon25d/mesh-sweep.png</file>
+        <file>resources/ribbon25d/mesh-vol.png</file>
+        <file>resources/ribbon25d/mirror.png</file>
+        <file>resources/ribbon25d/pattern.png</file>
+        <file>resources/ribbon25d/polygon.png</file>
+        <file>resources/ribbon25d/post-animation.png</file>
+        <file>resources/ribbon25d/post-arrange.png</file>
+        <file>resources/ribbon25d/post-block.png</file>
+        <file>resources/ribbon25d/post-comparison.png</file>
+        <file>resources/ribbon25d/post-config.png</file>
+        <file>resources/ribbon25d/post-curve.png</file>
+        <file>resources/ribbon25d/post-export.png</file>
+        <file>resources/ribbon25d/post-isosurface-seg.png</file>
+        <file>resources/ribbon25d/post-isosurface.png</file>
+        <file>resources/ribbon25d/post-nephogram.png</file>
+        <file>resources/ribbon25d/post-probe.png</file>
+        <file>resources/ribbon25d/post-slice.png</file>
+        <file>resources/ribbon25d/post-vector.png</file>
+        <file>resources/ribbon25d/profile.png</file>
+        <file>resources/ribbon25d/rectangle.png</file>
+        <file>resources/ribbon25d/redo.png</file>
+        <file>resources/ribbon25d/revolve.png</file>
+        <file>resources/ribbon25d/ring.png</file>
+        <file>resources/ribbon25d/sew.png</file>
+        <file>resources/ribbon25d/sketch.png</file>
+        <file>resources/ribbon25d/sphere.png</file>
+        <file>resources/ribbon25d/split.png</file>
+        <file>resources/ribbon25d/sweep.png</file>
+        <file>resources/ribbon25d/template.png</file>
+        <file>resources/ribbon25d/terrain.png</file>
+        <file>resources/ribbon25d/torus.png</file>
+        <file>resources/ribbon25d/transform.png</file>
+        <file>resources/ribbon25d/undo.png</file>
+        <file>resources/ribbon25d/view-log.png</file>
+        <file>resources/ribbon25d/view-model.png</file>
+        <file>resources/ribbon25d/view-quantity.png</file>
+        <file>resources/ribbon25d/view-reset-layout.png</file>
+        <file>resources/ribbon25d/view-settings.png</file>
+        <file>resources/ribbon25d/view-show-all.png</file>
+        <file>resources/ribbon25d/view-theme.png</file>
+        <file>resources/ribbon25d/view-visualization.png</file>
+        <file>resources/ribbon25d/view-window.png</file>
+        <file>resources/icons25d/tree/tree-analysis.png</file>
+        <file>resources/icons25d/tree/tree-geom-shape.png</file>
+        <file>resources/icons25d/tree/tree-geom-sketch.png</file>
+        <file>resources/icons25d/tree/tree-geometry.png</file>
+        <file>resources/icons25d/tree/tree-load-item.png</file>
+        <file>resources/icons25d/tree/tree-load.png</file>
+        <file>resources/icons25d/tree/tree-material-item.png</file>
+        <file>resources/icons25d/tree/tree-material.png</file>
+        <file>resources/icons25d/tree/tree-mesh-domain.png</file>
+        <file>resources/icons25d/tree/tree-mesh-item.png</file>
+        <file>resources/icons25d/tree/tree-mesh.png</file>
+        <file>resources/icons25d/tree/tree-param.png</file>
+        <file>resources/icons25d/tree/tree-post-item.png</file>
+        <file>resources/icons25d/tree/tree-post.png</file>
+        <file>resources/icons25d/tree/tree-project.png</file>
+        <file>resources/icons25d/tree/tree-solver.png</file>
+        <file>resources/icons25d/tree/tree-surrogate.png</file>
+        <file>resources/icons25d/tree/tree-task.png</file>
+        <file>resources/icons25d/actions/act-check.png</file>
+        <file>resources/icons25d/actions/act-clear.png</file>
+        <file>resources/icons25d/actions/act-copy.png</file>
+        <file>resources/icons25d/actions/act-edit.png</file>
+        <file>resources/icons25d/actions/act-folder.png</file>
+        <file>resources/icons25d/actions/act-play.png</file>
+        <file>resources/icons25d/actions/act-stop.png</file>
+        <file>resources/icons25d/actions/ctl-display-mode.png</file>
+        <file>resources/icons25d/actions/ctl-opacity.png</file>
+        <file>resources/icons25d/actions/ctl-screenshot.png</file>
+        <file>resources/icons25d/sketch/sketch-arc.png</file>
+        <file>resources/icons25d/sketch/sketch-circle.png</file>
+        <file>resources/icons25d/sketch/sketch-close.png</file>
+        <file>resources/icons25d/sketch/sketch-planar-face.png</file>
+        <file>resources/icons25d/sketch/sketch-point.png</file>
+        <file>resources/icons25d/sketch/sketch-polyline.png</file>
+        <file>resources/icons25d/sketch/sketch-rect.png</file>
+        <file>resources/icons25d/sketch/sketch-redo.png</file>
+        <file>resources/icons25d/sketch/sketch-reverse.png</file>
+        <file>resources/icons25d/sketch/sketch-select.png</file>
+        <file>resources/icons25d/sketch/sketch-spline.png</file>
+        <file>resources/icons25d/sketch/sketch-split-nodes.png</file>
+        <file>resources/icons25d/sketch/sketch-undo.png</file>
     </qresource>
 </RCC>

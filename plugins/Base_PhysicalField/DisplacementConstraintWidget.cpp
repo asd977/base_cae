@@ -1,5 +1,6 @@
 ﻿#include <CompactDoubleSpinBox.h>
 #include "DisplacementConstraintWidget.h"
+#include "BoundarySelectionFeedback.h"
 
 #include <PublicConstants.h>
 #include <PublicVariables.h>
@@ -781,6 +782,25 @@ DisplacementConstraintWidget::DisplacementConstraintWidget(QWidget* parent)
     // 分组、点选控制和坐标范围都是常规选区入口，直接显示。
     ui->advancedPanel->setVisible(true);
 
+    m_clearSelectionBtn = new QPushButton(QStringLiteral("清空选区"), this);
+    m_clearSelectionBtn->setEnabled(false);
+    m_clearSelectionBtn->setToolTip(QStringLiteral("清空当前位移约束在三维视图中已选择的全部节点。"));
+    ui->pickOptionLayout->addWidget(m_clearSelectionBtn);
+    connect(m_clearSelectionBtn, &QPushButton::clicked, this,
+            [this]()
+            {
+                PickManager& pm = PickManager::instance();
+                pm.clearSelection(getPageType(), m_uuid, PickMode::Node);
+                pm.clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
+                ui->IDLabel->clear();
+                ui->XLabel->clear();
+                ui->YLabel->clear();
+                ui->ZLabel->clear();
+                ui->PrevUuidLabel->clear();
+                ui->OverlapSourceLabel->clear();
+                refreshOverlapFeedback(true);
+            });
+
     updateCoordinateControlState();
 }
 
@@ -829,6 +849,7 @@ void DisplacementConstraintWidget::beforeLoad()
                          if (domain == getPageType() && mode == PickMode::Node)
                              refreshOverlapFeedback();
                      });
+    PhysicalFieldUi::syncPickCheckboxWithEsc(this, ui->pickEnableCheckBox, getPageType(), m_uuid);
 
     // ===== 1) 从某处拿到映射（示例：meshSvc 提供 pick map）=====
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
@@ -962,6 +983,7 @@ void DisplacementConstraintWidget::onGroupChanged(int index)
     const MeshTagKey key = comboTagKey(ui->comboBoxGroup, index);
     pickManager.setSelectedPointIds(getPageType(), m_uuid, GridKind::Solid,
                                     toVtkIds(meshSvc->pointIdsOfTag(key)), false);
+    pickManager.clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
 }
 
 
@@ -1299,13 +1321,16 @@ void DisplacementConstraintWidget::refreshOverlapFeedback(bool renderNow)
         pickManager.conflictingSharedNodeIds(getPageType(), m_uuid);
     const int conflictCount = conflictingIds.size();
 
+    if (m_clearSelectionBtn)
+        m_clearSelectionBtn->setEnabled(!selectedIds.isEmpty());
+
     if (conflictCount > 0)
     {
         ui->overlapSummaryLabel->setText(
             QStringLiteral("已选择 %1 个节点；%2 个节点存在约束冲突，请检查。")
                 .arg(selectedIds.size())
                 .arg(conflictCount));
-        ui->overlapSummaryLabel->setStyleSheet(QStringLiteral("color:#c0392b;font-weight:600;"));
+        StyleManager::setStatusTone(ui->overlapSummaryLabel, QStringLiteral("error"));
     }
     else if (!sharedIds.isEmpty())
     {
@@ -1313,13 +1338,13 @@ void DisplacementConstraintWidget::refreshOverlapFeedback(bool renderNow)
             QStringLiteral("已选择 %1 个节点，其中 %2 个已有其他方向约束，最终约束已自动组合。")
                 .arg(selectedIds.size())
                 .arg(sharedIds.size()));
-        ui->overlapSummaryLabel->setStyleSheet(QString());
+        StyleManager::setStatusTone(ui->overlapSummaryLabel, QString());
     }
     else
     {
         ui->overlapSummaryLabel->setText(
             QStringLiteral("已选择 %1 个节点").arg(selectedIds.size()));
-        ui->overlapSummaryLabel->setStyleSheet(QString());
+        StyleManager::setStatusTone(ui->overlapSummaryLabel, QString());
     }
 
     if (!m_constraintPageActive)

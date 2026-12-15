@@ -22,8 +22,14 @@ class CORE_EXPORT ProjectNode : public QTreeWidgetItem
         RoleUuid = Qt::UserRole + 100,
         RoleModule = Qt::UserRole + 101, // group
         RoleKind = Qt::UserRole + 102,   // kind
-        RoleDimmed = Qt::UserRole + 103  // 几何节点显示/灰置状态
+        RoleDimmed = Qt::UserRole + 103, // 几何节点显示/灰置状态
+        RoleConditionallyHidden = Qt::UserRole + 120 // 条件隐藏意图（避开各模块 +104/+105 私有角色）
     };
+
+    void setData(int column, int role, const QVariant& value) override;
+    void updateDefaultIcon();
+    void syncSubtreeHiddenState();
+    static QString defaultIconPath(const QString& module, const QString& kind);
 
     /**
      * @brief 添加子节点，同时维护内部子节点列表

@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
-  <path d="M32 8c6 10 14 16 14 26a14 14 0 1 1-28 0c0-10 8-16 14-26z" stroke="#356793" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M24 36c2-2 4-2 6 0s4 2 6 0" stroke="#356793" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M22 42c2-2 4-2 6 0s4 2 6 0 4-2 6 0" stroke="#5C8EBC" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M26 48c2-1.5 3-1.5 5 0" stroke="#5C8EBC" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<polygon points="3.5,19 8.5,6.5 14.5,6.5 20.5,19" fill="#334155" fill-opacity="0.07" stroke="#334155" stroke-width="1.6"/>
+  <path d="M3.5 11.2C6.8 11.2 9.8 11.6 12.8 13.6C15.4 15.2 17.5 17 19.8 17.8V19H3.5Z" fill="#1E64A8" fill-opacity="0.22"/>
+  <path d="M3.5 11.2C6.8 11.2 9.8 11.6 12.8 13.6C15.4 15.2 17.5 17 19.8 17.8" stroke="#1E64A8" stroke-width="1.75"/>
+  <path d="M5 15.6C9 15.6 12.2 16 16.5 17.8" stroke="#1B8A7F" stroke-width="1.5"/>
+  <path d="M14.8 16.2L17 18L14.4 18.8" stroke="#1B8A7F" stroke-width="1.35"/>
 </svg>

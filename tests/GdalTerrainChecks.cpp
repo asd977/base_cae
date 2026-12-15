@@ -11,6 +11,7 @@
 #include "../plugins/Base_Gemo/terrain/TerrainSurfaceBuilder.h"
 #include "../plugins/Base_Gemo/builders/BooleanBuilder.h"
 #include "../plugins/Base_Gemo/builders/ImportGeometryBuilder.h"
+#include "../plugins/Base_Gemo/builders/ModifyBuilder.h"
 #include "../plugins/Base_Gemo/builders/OccPlanarFaceBuilder.h"
 #include "../plugins/Base_Gemo/core/CadDocument.h"
 #include "../plugins/Base_Gemo/core/CadBody.h"
@@ -22,12 +23,17 @@
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepGProp.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
+#include <GProp_GProps.hxx>
 #include <Geom_Circle.hxx>
+#include <IGESControl_Writer.hxx>
 #include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <gp_Ax2.hxx>
@@ -344,6 +350,151 @@ int main(int argc, char* argv[])
         }
         std::cout << "[Check C] Real 应力腐蚀.dxf conformal 2-domain import: PASS (faces=2, sharedEdges="
                   << sharedEdges << ")" << std::endl;
+    }
+
+    // Check D: Faithful IGES import (no silent solidification) + explicit ModifyBuilder::sewShape
+    {
+        TopoDS_Compound loose3dFaces;
+        BRep_Builder looseBuilder;
+        looseBuilder.MakeCompound(loose3dFaces);
+        const TopoDS_Shape refBox = BRepPrimAPI_MakeBox(10.0, 20.0, 30.0).Shape();
+        for (TopExp_Explorer exp(refBox, TopAbs_FACE); exp.More(); exp.Next())
+            looseBuilder.Add(loose3dFaces, exp.Current());
+
+        const QString closedIgesPath = temporary.filePath(QStringLiteral("loose_box.igs"));
+        IGESControl_Writer writer3d;
+        writer3d.AddShape(loose3dFaces);
+        writer3d.ComputeModel();
+        if (!writer3d.Write(closedIgesPath.toUtf8().constData()))
+        {
+            std::cerr << "FAIL: write loose 3d box iges" << std::endl;
+            return 1;
+        }
+
+        TopoDS_Shape imported3d;
+        QString err3d;
+        if (!ImportGeometryBuilder::readIgesShape(closedIgesPath, imported3d, err3d))
+        {
+            std::cerr << "FAIL: readIgesShape failed on closed 3d loose faces: " << err3d.toStdString() << std::endl;
+            return 1;
+        }
+        int solidsRaw = 0, facesRaw = 0;
+        for (TopExp_Explorer exp(imported3d, TopAbs_SOLID); exp.More(); exp.Next()) ++solidsRaw;
+        for (TopExp_Explorer exp(imported3d, TopAbs_FACE); exp.More(); exp.Next()) ++facesRaw;
+        if (solidsRaw != 0 || facesRaw != 6)
+        {
+            std::cerr << "FAIL: IGES import must stay faithful (expected solids=0 faces=6, got solids="
+                      << solidsRaw << " faces=" << facesRaw << ")" << std::endl;
+            return 1;
+        }
+
+        TopoDS_Shape sewnShell;
+        ModifyBuilder::SewReport shellReport;
+        QString shellMsg;
+        if (!ModifyBuilder::sewShape(imported3d, false, true, 0.0, sewnShell, &shellReport, &shellMsg) ||
+            shellReport.outputSolids != 0 || shellReport.freeEdges != 0)
+        {
+            std::cerr << "FAIL: sewShape shell-only mode expected solids=0 freeEdges=0, got solids="
+                      << shellReport.outputSolids << " freeEdges=" << shellReport.freeEdges
+                      << " (" << shellMsg.toStdString() << ")" << std::endl;
+            return 1;
+        }
+
+        TopoDS_Shape sewnSolid;
+        ModifyBuilder::SewReport solidReport;
+        QString solidMsg;
+        if (!ModifyBuilder::sewShape(imported3d, true, true, 0.0, sewnSolid, &solidReport, &solidMsg) ||
+            solidReport.outputSolids != 1 || !solidReport.createdSolid)
+        {
+            std::cerr << "FAIL: sewShape create-solid mode expected 1 solid, got "
+                      << solidReport.outputSolids << " (" << solidMsg.toStdString() << ")" << std::endl;
+            return 1;
+        }
+        GProp_GProps volProps;
+        BRepGProp::VolumeProperties(sewnSolid, volProps);
+        if (std::abs(volProps.Mass() - 6000.0) >= 1.0e-2)
+        {
+            std::cerr << "FAIL: sewn 3d solid volume expected 6000, got " << volProps.Mass() << std::endl;
+            return 1;
+        }
+        if (!BRepCheck_Analyzer(sewnSolid, Standard_True).IsValid())
+        {
+            std::cerr << "FAIL: sewn 3d solid invalid BRepCheck" << std::endl;
+            return 1;
+        }
+
+        const QString planarIgesPath = temporary.filePath(QStringLiteral("planar_2d.igs"));
+        const TopoDS_Shape planarFace = BRepBuilderAPI_MakeFace(
+            gp_Pln(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), 0.0, 10.0, 0.0, 10.0).Face();
+        IGESControl_Writer writer2d;
+        writer2d.AddShape(planarFace);
+        writer2d.ComputeModel();
+        if (!writer2d.Write(planarIgesPath.toUtf8().constData()))
+        {
+            std::cerr << "FAIL: write planar 2d iges" << std::endl;
+            return 1;
+        }
+
+        TopoDS_Shape imported2d;
+        QString err2d;
+        if (!ImportGeometryBuilder::readIgesShape(planarIgesPath, imported2d, err2d))
+        {
+            std::cerr << "FAIL: readIgesShape failed on 2d planar IGES: " << err2d.toStdString() << std::endl;
+            return 1;
+        }
+        int solids2d = 0, faces2d = 0;
+        for (TopExp_Explorer exp(imported2d, TopAbs_SOLID); exp.More(); exp.Next()) ++solids2d;
+        for (TopExp_Explorer exp(imported2d, TopAbs_FACE); exp.More(); exp.Next()) ++faces2d;
+        if (solids2d != 0 || faces2d != 1)
+        {
+            std::cerr << "FAIL: 2d planar IGES expected solids=0 faces=1, got solids="
+                      << solids2d << " faces=" << faces2d << std::endl;
+            return 1;
+        }
+        std::cout << "[Check D] Faithful IGES import (raw solids=" << solidsRaw << ", faces=" << facesRaw
+                  << ") + explicit Sew (shell freeEdges=" << shellReport.freeEdges
+                  << ", solid vol=" << volProps.Mass() << ") & 2D planar (faces=" << faces2d << "): PASS" << std::endl;
+    }
+
+    const QString envIges = QString::fromLocal8Bit(qgetenv("CAE_IGES_TEST_FILE"));
+    if (!envIges.isEmpty())
+    {
+        for (const QString& path : envIges.split(QLatin1Char(';'), Qt::SkipEmptyParts))
+        {
+            TopoDS_Shape s;
+            QString err;
+            if (!ImportGeometryBuilder::readIgesShape(path.trimmed(), s, err))
+            {
+                std::cerr << "FAIL: CAE_IGES_TEST_FILE import failed: "
+                          << path.trimmed().toUtf8().constData() << " -> " << err.toStdString() << std::endl;
+                return 1;
+            }
+            int solids = 0, faces = 0;
+            for (TopExp_Explorer exp(s, TopAbs_SOLID); exp.More(); exp.Next()) ++solids;
+            for (TopExp_Explorer exp(s, TopAbs_FACE); exp.More(); exp.Next()) ++faces;
+            const bool valid = BRepCheck_Analyzer(s, Standard_True).IsValid();
+            std::cout << "PASS CAE_IGES_TEST_FILE RAW: " << path.trimmed().toUtf8().constData()
+                      << " -> solids=" << solids << ", faces=" << faces
+                      << ", valid=" << (valid ? 1 : 0) << std::endl;
+            if (solids == 0 && faces > 1)
+            {
+                TopoDS_Shape sewn;
+                ModifyBuilder::SewReport rep;
+                QString sewMsg;
+                if (!ModifyBuilder::sewShape(s, true, true, 0.0, sewn, &rep, &sewMsg) ||
+                    rep.outputSolids < 1 || rep.freeEdges != 0)
+                {
+                    std::cerr << "FAIL: CAE_IGES_TEST_FILE explicit sew failed: "
+                              << sewMsg.toStdString() << std::endl;
+                    return 1;
+                }
+                GProp_GProps vProps;
+                BRepGProp::VolumeProperties(sewn, vProps);
+                std::cout << "PASS CAE_IGES_TEST_FILE SEWN: " << path.trimmed().toUtf8().constData()
+                          << " -> solids=" << rep.outputSolids << ", faces=" << rep.outputFaces
+                          << ", freeEdges=" << rep.freeEdges << ", volume=" << vProps.Mass() << std::endl;
+            }
+        }
     }
 
     std::cout << "=== ALL TERRAIN REGRESSION CHECKS PASSED ===" << std::endl;

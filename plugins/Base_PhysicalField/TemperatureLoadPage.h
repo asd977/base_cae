@@ -8,6 +8,11 @@ class QSpinBox;
 class QPushButton;
 class QComboBox;
 
+namespace PhysicalFieldUi
+{
+class BoundarySelectionBar;
+}
+
 namespace Ui
 {
 class TemperatureLoadPage;
@@ -26,6 +31,7 @@ class TemperatureLoadPage : public BasePage
 
     double alfaValue() const;
     double dtValue() const;
+    bool hasValidInputs(QString* errorField = nullptr) const;
 
   private slots:
     void onGroupChanged(int index);
@@ -34,8 +40,10 @@ class TemperatureLoadPage : public BasePage
   private:
     void setupBatchGroupCombo();
     void refreshGroupCombo();
+    void refreshSelectionSummary();
 
   private:
     Ui::TemperatureLoadPage* ui = nullptr;
     QComboBox* m_groupCombo = nullptr;
+    PhysicalFieldUi::BoundarySelectionBar* m_selectionBar = nullptr;
 };

@@ -28,6 +28,9 @@
    </property>
    <item>
     <widget class="QLabel" name="pageNameLabel">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
      <property name="text">
       <string>面尺寸</string>
      </property>

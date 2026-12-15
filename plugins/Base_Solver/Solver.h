@@ -140,6 +140,8 @@ class Solver : public QObject, public SolverService
     bool forceIiinLayersToOne(const QString& analysisDir) const;
     void removeNodeByUuid(const QString& uuid);
     void deleteNodeRecursively(ProjectNode* node) const;
+    void navigateToChildByPageType(ProjectNode* owner, const QString& pageType) const;
+    void setConditionalNodeVisibility(ProjectNode* node, bool enabled) const;
 
   private:
     ProjectNode* m_root = nullptr;

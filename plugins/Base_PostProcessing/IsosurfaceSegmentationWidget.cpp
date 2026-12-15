@@ -12,7 +12,7 @@
 #include <vtkCellDataToPointData.h>
 #include <vtkContourFilter.h>
 #include <vtkDataObject.h> // FIELD_ASSOCIATION_*
-#include <vtkDataSetMapper.h>
+#include <vtkGeometryFilter.h>
 #include <vtkLookupTable.h>
 #include <vtkMultiBlockDataSet.h>
 #include <vtkPointData.h>
@@ -132,16 +132,23 @@ IsosurfaceSegmentationWidget::IsosurfaceSegmentationWidget(
         postDisplaySettingsChangedEvent(), this,
         [this](const QVariantMap& data)
         {
-            if (!property("postDisplayActive").toBool())
+            const QString reason = data.value(QStringLiteral("reason")).toString();
+            if (!property("postDisplayActive").toBool() ||
+                reason == QStringLiteral("hover-readout"))
                 return;
             {
                 const QSignalBlocker scalarBarBlocker(ui->showScalarBarCheckBox);
                 ui->showScalarBarCheckBox->setChecked(postScalarBarStyle().visible);
             }
-            if (data.value(QStringLiteral("reason")).toString() == QStringLiteral("mesh-filter"))
+            const bool gridChanged = reason.isEmpty() ||
+                                     reason == QStringLiteral("mesh-filter") ||
+                                     reason == QStringLiteral("domain-filter") ||
+                                     reason == QStringLiteral("zero-display");
+            if (reason == QStringLiteral("mesh-filter"))
                 setIsoSpinRangeFromScalar();
             updateColoringFromUI();
-            updateIsoFromUI();
+            if (gridChanged)
+                updateIsoFromUI();
             updateVisibilityFromUI();
             renderNow();
         });
@@ -514,12 +521,15 @@ void IsosurfaceSegmentationWidget::buildPipelineIfNeeded()
 
     vtkSmartPointer<vtkUnstructuredGrid> displayGrid = postFilteredResultGrid(m_grid, true);
 
-    // 低值侧
+    // 低值侧（多线程抽取外表面，提速渲染与悬停拾取）
     m_threshLow = vtkSmartPointer<vtkThreshold>::New();
     m_threshLow->SetInputData(displayGrid);
 
-    m_mapperLow = vtkSmartPointer<vtkDataSetMapper>::New();
-    m_mapperLow->SetInputConnection(m_threshLow->GetOutputPort());
+    m_surfaceLow = vtkSmartPointer<vtkGeometryFilter>::New();
+    m_surfaceLow->SetInputConnection(m_threshLow->GetOutputPort());
+
+    m_mapperLow = vtkSmartPointer<vtkPolyDataMapper>::New();
+    m_mapperLow->SetInputConnection(m_surfaceLow->GetOutputPort());
 
     m_actorLow = vtkSmartPointer<vtkActor>::New();
     m_actorLow->SetMapper(m_mapperLow);
@@ -529,8 +539,11 @@ void IsosurfaceSegmentationWidget::buildPipelineIfNeeded()
     m_threshHigh = vtkSmartPointer<vtkThreshold>::New();
     m_threshHigh->SetInputData(displayGrid);
 
-    m_mapperHigh = vtkSmartPointer<vtkDataSetMapper>::New();
-    m_mapperHigh->SetInputConnection(m_threshHigh->GetOutputPort());
+    m_surfaceHigh = vtkSmartPointer<vtkGeometryFilter>::New();
+    m_surfaceHigh->SetInputConnection(m_threshHigh->GetOutputPort());
+
+    m_mapperHigh = vtkSmartPointer<vtkPolyDataMapper>::New();
+    m_mapperHigh->SetInputConnection(m_surfaceHigh->GetOutputPort());
 
     m_actorHigh = vtkSmartPointer<vtkActor>::New();
     m_actorHigh->SetMapper(m_mapperHigh);
@@ -539,8 +552,10 @@ void IsosurfaceSegmentationWidget::buildPipelineIfNeeded()
     // 等值面（中间界面）
     m_cellToPoint = vtkSmartPointer<vtkCellDataToPointData>::New();
     m_cellToPoint->PassCellDataOn();
+    m_cellToPoint->ProcessAllArraysOff();
 
     m_contourIso = vtkSmartPointer<vtkContourFilter>::New();
+    m_contourIso->UseScalarTreeOn();
     m_contourIso->SetInputData(displayGrid);
 
     m_mapperIso = vtkSmartPointer<vtkPolyDataMapper>::New();
@@ -609,8 +624,10 @@ void IsosurfaceSegmentationWidget::updateIsoFromUI()
     vtkSmartPointer<vtkUnstructuredGrid> displayGrid = postFilteredResultGrid(m_grid, true);
     if (!displayGrid || displayGrid->GetNumberOfCells() <= 0)
         return;
-    m_threshLow->SetInputData(displayGrid);
-    m_threshHigh->SetInputData(displayGrid);
+    if (m_threshLow->GetInputDataObject(0, 0) != displayGrid)
+        m_threshLow->SetInputData(displayGrid);
+    if (m_threshHigh->GetInputDataObject(0, 0) != displayGrid)
+        m_threshHigh->SetInputData(displayGrid);
 
     const PostFieldUtils::Field field = PostFieldUtils::selectedField(ui->scalarComboBox);
     vtkDataArray* selectedArray = PostFieldUtils::array(displayGrid, field);
@@ -663,24 +680,38 @@ void IsosurfaceSegmentationWidget::updateIsoFromUI()
     m_threshHigh->SetUpperThreshold(iso + eps);
 #endif
 
-    m_threshLow->Update();
-    m_threshHigh->Update();
+    if (m_surfaceLow)
+        m_surfaceLow->Update();
+    else
+        m_threshLow->Update();
+    if (m_surfaceHigh)
+        m_surfaceHigh->Update();
+    else
+        m_threshHigh->Update();
+
+    // 仅当界面显示开启时才计算中间分割等值面，避免未勾选时每次拖滑块白跑一遍 ContourFilter。
+    if (!ui->showInterfaceCheckBox || !ui->showInterfaceCheckBox->isChecked())
+        return;
 
     // —— 中间等值面 ——
-    // vtkContourFilter 需要节点标量；选择单元数据时先显式转换，避免界面为空或使用错误数组。
+    // vtkContourFilter 需要节点标量；选择单元数据时仅转换当前标量，避免插值全部数组。
     if (assoc == vtkDataObject::FIELD_ASSOCIATION_CELLS)
     {
         auto preparedGrid = PostFieldUtils::prepareCellScalarForPointConversion(
             displayGrid, field, &contourArrayName);
         if (!preparedGrid)
             return;
+        m_cellToPoint->ProcessAllArraysOff();
+        m_cellToPoint->ClearCellDataArrays();
+        m_cellToPoint->AddCellDataArray(contourArrayName.toUtf8().constData());
         m_cellToPoint->SetInputData(preparedGrid);
         m_cellToPoint->Update();
         m_contourIso->SetInputConnection(m_cellToPoint->GetOutputPort());
     }
     else
     {
-        m_contourIso->SetInputData(displayGrid);
+        if (m_contourIso->GetInputDataObject(0, 0) != displayGrid)
+            m_contourIso->SetInputData(displayGrid);
     }
     const QByteArray contourArray = contourArrayName.toUtf8();
     m_contourIso->SetInputArrayToProcess(0, 0, 0, vtkDataObject::FIELD_ASSOCIATION_POINTS,
@@ -704,8 +735,10 @@ void IsosurfaceSegmentationWidget::updateColoringFromUI()
             m_visualService->showScalarBar(false, false);
         return;
     }
-    m_threshLow->SetInputData(displayGrid);
-    m_threshHigh->SetInputData(displayGrid);
+    if (m_threshLow->GetInputDataObject(0, 0) != displayGrid)
+        m_threshLow->SetInputData(displayGrid);
+    if (m_threshHigh->GetInputDataObject(0, 0) != displayGrid)
+        m_threshHigh->SetInputData(displayGrid);
 
     const PostFieldUtils::Field field = PostFieldUtils::selectedField(ui->scalarComboBox);
     vtkDataArray* arr = PostFieldUtils::array(displayGrid, field);
@@ -904,6 +937,8 @@ void IsosurfaceSegmentationWidget::on_showHighCheckBox_toggled(bool checked)
 void IsosurfaceSegmentationWidget::on_showInterfaceCheckBox_toggled(bool checked)
 {
     ui->interfaceOpacitySpinBox->setEnabled(checked);
+    if (checked)
+        updateIsoFromUI();
     updateVisibilityFromUI();
     renderNow();
 }

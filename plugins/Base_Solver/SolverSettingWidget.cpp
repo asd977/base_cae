@@ -14,6 +14,7 @@
 #include <QTreeWidgetItem>
 
 #include "SolverUiLayoutHelper.h"
+#include <ThemedIcon.h>
 
 namespace
 {
@@ -55,6 +56,20 @@ SolverSettingWidget::SolverSettingWidget(QWidget* parent)
     ui->batchAnalysisTree->header()->setStretchLastSection(false);
     ui->batchAnalysisTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     ui->batchAnalysisTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+
+    auto bindCreateBtn = [](QPushButton* btn, const QString& iconPath) {
+        if (!btn)
+            return;
+        btn->setIcon(ThemedIcon::icon(iconPath));
+        btn->setIconSize(QSize(18, 18));
+    };
+    bindCreateBtn(ui->seepageButton, QStringLiteral(":/resources/menu/minimal/analysis-seepage.svg"));
+    bindCreateBtn(ui->damButton, QStringLiteral(":/resources/menu/geometry/dam-earth.svg"));
+    bindCreateBtn(ui->slopeButton, QStringLiteral(":/resources/menu/minimal/analysis-slope.svg"));
+    bindCreateBtn(ui->caveButton, QStringLiteral(":/resources/menu/minimal/analysis-cave.svg"));
+    bindCreateBtn(ui->blockButton, QStringLiteral(":/resources/menu/minimal/analysis-block.svg"));
+    bindCreateBtn(ui->batchComputeButton, QStringLiteral(":/resources/actions/act-play.svg"));
+    bindCreateBtn(ui->batchStopButton, QStringLiteral(":/resources/actions/act-stop.svg"));
 
     connect(ui->seepageButton, &QPushButton::clicked, this,
             &SolverSettingWidget::createSeepageRequested);

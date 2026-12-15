@@ -3,6 +3,8 @@
 #include <BasePage.h>
 #include <PickManager.h>
 
+class QLabel;
+
 namespace Ui
 {
 class GeoStressOuterForcePage;
@@ -23,9 +25,13 @@ class GeoStressOuterForcePage : public BasePage
 
     QString forceFile() const;
     int forceEnabled() const;
+    int selectionCount() const;
     void setCalculationMode(int calcMode);
     bool exportRoofFile() const;
     bool exportForceFile() const;
+
+  signals:
+    void selectionCountChanged(int count);
 
   private slots:
     void onClearClicked();
@@ -36,7 +42,9 @@ class GeoStressOuterForcePage : public BasePage
     QString pickDomain() const;
     PickMode currentPickMode() const;
     void refreshGroupCombo();
+    void refreshSelectionSummary();
 
   private:
     Ui::GeoStressOuterForcePage* ui = nullptr;
+    QLabel* m_selectionSummaryLabel = nullptr;
 };

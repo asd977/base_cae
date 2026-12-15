@@ -1,4 +1,5 @@
 #include "FeatureOperationPanels.h"
+#include "GeometryPanelUi.h"
 #include "../workbench/GeometryWorkbench.h"
 
 #include <CustomComboBox.h>
@@ -8,13 +9,18 @@
 #include <ProjectNode.h>
 #include <PublicConstants.h>
 #include <ServiceRegistry.h>
+#include <StyleManager.h>
 #include <services/ProjectManagerService.h>
 #include <services/VisualWidgetService.h>
 
 #include <QPushButton>
 #include <QAbstractItemView>
 #include <QCheckBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
 #include <QListWidget>
+#include <QVBoxLayout>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QJsonArray>
@@ -105,6 +111,7 @@ const QString kCutExtrudePickDomain = QStringLiteral("GeometryCutExtrudeInputs")
 const QString kTransformPickDomain = QStringLiteral("GeometryTransformSource");
 const QString kMirrorPickDomain = QStringLiteral("GeometryMirrorSource");
 const QString kSplitPickDomain = QStringLiteral("GeometrySplitInputs");
+const QString kSewPickDomain = QStringLiteral("GeometrySewInputs");
 const int kDirectionProfileNormal = -1;
 
 QString sourceDisplayName(const QString& uuid, GeomShapeObject* obj)
@@ -268,6 +275,7 @@ enum class ShapeComboFilter
     Solid,
     Path,
     EdgeSource,
+    FaceSource,
     PlanarFace
 };
 
@@ -437,6 +445,11 @@ bool shapeMatchesFilter(const QString& uuid, GeomShapeObject* obj, ShapeComboFil
     case ShapeComboFilter::EdgeSource:
     {
         TopExp_Explorer exp(shape, TopAbs_EDGE);
+        return exp.More();
+    }
+    case ShapeComboFilter::FaceSource:
+    {
+        TopExp_Explorer exp(shape, TopAbs_FACE);
         return exp.More();
     }
     case ShapeComboFilter::PlanarFace:
@@ -1137,8 +1150,7 @@ void setStatusText(QLabel* label, const QString& text, bool ok)
     label->setVisible(!trimmed.isEmpty());
     if (!trimmed.isEmpty())
     {
-        label->setStyleSheet(ok ? QStringLiteral("color:#167a36;")
-                                : QStringLiteral("color:#a33a00;"));
+        StyleManager::setStatusTone(label, ok ? QStringLiteral("ok") : QStringLiteral("warn"));
     }
 }
 
@@ -4432,4 +4444,305 @@ void SplitPartDialog::refreshText()
         ? tr("该对象是分割结果中的第 %1 个独立分块，可单独显示、变换、布尔运算、指定材料和划分网格。")
               .arg(m_partIndex + 1)
         : tr("分割结果分块。"));
+}
+
+SewDialog::SewDialog(QWidget* parent)
+    : BasePage(PublicConstants::kPageGeomSew)
+{
+    Q_UNUSED(parent);
+    auto* rootLayout = new QVBoxLayout(this);
+    rootLayout->setContentsMargins(10, 10, 10, 10);
+    rootLayout->setSpacing(10);
+
+    auto* sourceGroup = new QGroupBox(tr("输入几何"), this);
+    auto* sourceLayout = new QVBoxLayout(sourceGroup);
+    sourceLayout->setSpacing(6);
+
+    auto* addRow = new QHBoxLayout();
+    m_sourceCombo = new QComboBox(sourceGroup);
+    m_sourceCombo->setObjectName(QStringLiteral("sewSourceCombo"));
+    auto* addBtn = new QPushButton(tr("添加"), sourceGroup);
+    addBtn->setObjectName(QStringLiteral("sewAddButton"));
+    auto* pickBtn = new QPushButton(tr("选取"), sourceGroup);
+    pickBtn->setObjectName(QStringLiteral("sewPickButton"));
+    configurePickButton(pickBtn);
+    addRow->addWidget(m_sourceCombo, 1);
+    addRow->addWidget(addBtn);
+    addRow->addWidget(pickBtn);
+    sourceLayout->addLayout(addRow);
+
+    m_sourceList = new QListWidget(sourceGroup);
+    m_sourceList->setObjectName(QStringLiteral("sewSourceList"));
+    m_sourceList->setMinimumHeight(90);
+    m_sourceList->setMaximumHeight(150);
+    sourceLayout->addWidget(m_sourceList);
+
+    auto* listBtnRow = new QHBoxLayout();
+    auto* removeBtn = new QPushButton(tr("移除"), sourceGroup);
+    removeBtn->setObjectName(QStringLiteral("sewRemoveButton"));
+    auto* clearBtn = new QPushButton(tr("清空"), sourceGroup);
+    clearBtn->setObjectName(QStringLiteral("sewClearButton"));
+    listBtnRow->addWidget(removeBtn);
+    listBtnRow->addWidget(clearBtn);
+    listBtnRow->addStretch(1);
+    sourceLayout->addLayout(listBtnRow);
+    rootLayout->addWidget(sourceGroup);
+
+    auto* paramGroup = new QGroupBox(tr("缝合设置"), this);
+    auto* paramForm = new QFormLayout(paramGroup);
+    paramForm->setSpacing(8);
+
+    m_modeCombo = new QComboBox(paramGroup);
+    m_modeCombo->setObjectName(QStringLiteral("sewModeCombo"));
+    m_modeCombo->addItem(tr("缝合为实体（封闭时）"), true);
+    m_modeCombo->addItem(tr("仅缝合为壳"), false);
+    paramForm->addRow(tr("目标模式："), m_modeCombo);
+
+    m_autoToleranceCheck = new QCheckBox(tr("自动容差"), paramGroup);
+    m_autoToleranceCheck->setObjectName(QStringLiteral("sewAutoToleranceCheck"));
+    m_autoToleranceCheck->setChecked(true);
+    paramForm->addRow(QString(), m_autoToleranceCheck);
+
+    m_toleranceSpin = new QDoubleSpinBox(paramGroup);
+    m_toleranceSpin->setObjectName(QStringLiteral("sewToleranceSpin"));
+    m_toleranceSpin->setDecimals(7);
+    m_toleranceSpin->setRange(1.0e-7, 1000.0);
+    m_toleranceSpin->setSingleStep(1.0e-4);
+    m_toleranceSpin->setValue(1.0e-5);
+    m_toleranceSpin->setEnabled(false);
+    paramForm->addRow(tr("缝合容差："), m_toleranceSpin);
+    rootLayout->addWidget(paramGroup);
+
+    m_statusLabel = new QLabel(this);
+    m_statusLabel->setObjectName(QStringLiteral("sewStatusLabel"));
+    m_statusLabel->setWordWrap(true);
+    setStatusText(m_statusLabel, QString(), true);
+    rootLayout->addWidget(m_statusLabel);
+
+    auto* actionRow = new QHBoxLayout();
+    actionRow->addStretch(1);
+    auto* cancelBtn = new QPushButton(tr("取消"), this);
+    cancelBtn->setObjectName(QStringLiteral("cancelButton"));
+    m_applyButton = new QPushButton(tr("应用"), this);
+    m_applyButton->setObjectName(QStringLiteral("applyButton"));
+    actionRow->addWidget(cancelBtn);
+    actionRow->addWidget(m_applyButton);
+    rootLayout->addLayout(actionRow);
+    rootLayout->addStretch(1);
+
+    GeometryPanelUi::apply(this);
+
+    connect(m_applyButton, &QPushButton::clicked, this, &SewDialog::onApplyClicked);
+    connect(cancelBtn, &QPushButton::clicked, this, &SewDialog::onCancelClicked);
+    connect(addBtn, &QPushButton::clicked, this, &SewDialog::addCurrentSource);
+    connect(removeBtn, &QPushButton::clicked, this, &SewDialog::removeSelectedSource);
+    connect(clearBtn, &QPushButton::clicked, this, &SewDialog::clearSources);
+    connect(m_sourceList, &QListWidget::itemSelectionChanged, this, &SewDialog::syncHighlight);
+    connect(m_autoToleranceCheck, &QCheckBox::toggled, this, [this](bool checked)
+    {
+        if (m_toleranceSpin)
+            m_toleranceSpin->setEnabled(!checked);
+    });
+    connect(pickBtn, &QPushButton::clicked, this, [this, pickBtn]
+    {
+        startGeometryObjectPick(this, pickBtn, ShapeComboFilter::FaceSource, getUuid(),
+                                m_sourceUuids, [this](const QString& uuid)
+                                {
+                                    if (!uuid.isEmpty() && !m_sourceUuids.contains(uuid))
+                                        m_sourceUuids.push_back(uuid);
+                                    refreshSelectedList();
+                                    syncHighlight();
+                                    updateActionState();
+                                }, tr("请在模型中选择需要缝合的曲面对象"));
+    });
+}
+
+void SewDialog::beforeLoad()
+{
+    refreshSources();
+    if (m_committedState.isEmpty())
+        m_committedState = saveJson();
+}
+
+void SewDialog::beforeUnload()
+{
+    stopGeometryObjectPick(this);
+    clearGeometryPick(kSewPickDomain, getUuid());
+}
+
+QJsonObject SewDialog::saveJson()
+{
+    QJsonArray sources;
+    for (const QString& uuid : m_sourceUuids)
+        sources.append(uuid);
+    return {{QStringLiteral("sourceUuids"), sources},
+            {QStringLiteral("createSolid"), m_modeCombo ? m_modeCombo->currentData().toBool() : true},
+            {QStringLiteral("autoTolerance"), m_autoToleranceCheck ? m_autoToleranceCheck->isChecked() : true},
+            {QStringLiteral("tolerance"), m_toleranceSpin ? m_toleranceSpin->value() : 1.0e-5}};
+}
+
+void SewDialog::loadJson(const QJsonObject& obj)
+{
+    m_committedState = QJsonObject();
+    m_sourceUuids.clear();
+    const QJsonArray arr = obj.value(QStringLiteral("sourceUuids")).toArray();
+    for (const QJsonValue& value : arr)
+    {
+        const QString uuid = value.toString().trimmed();
+        if (!uuid.isEmpty() && !m_sourceUuids.contains(uuid))
+            m_sourceUuids.push_back(uuid);
+    }
+    const bool createSolid = obj.value(QStringLiteral("createSolid")).toBool(true);
+    if (m_modeCombo)
+    {
+        const int idx = m_modeCombo->findData(createSolid);
+        if (idx >= 0)
+            m_modeCombo->setCurrentIndex(idx);
+    }
+    const bool autoTol = obj.value(QStringLiteral("autoTolerance")).toBool(true);
+    if (m_autoToleranceCheck)
+        m_autoToleranceCheck->setChecked(autoTol);
+    if (m_toleranceSpin)
+    {
+        m_toleranceSpin->setValue(obj.value(QStringLiteral("tolerance")).toDouble(1.0e-5));
+        m_toleranceSpin->setEnabled(!autoTol);
+    }
+    refreshSources();
+    m_committedState = saveJson();
+}
+
+void SewDialog::setInitialSources(const QStringList& uuids)
+{
+    m_sourceUuids.clear();
+    for (const QString& raw : uuids)
+    {
+        const QString trimmed = raw.trimmed();
+        if (!trimmed.isEmpty() && !m_sourceUuids.contains(trimmed))
+            m_sourceUuids.push_back(trimmed);
+    }
+    m_committedState = QJsonObject();
+    refreshSources();
+}
+
+void SewDialog::refreshSources()
+{
+    QString preferred = m_sourceUuids.isEmpty() ? QString() : m_sourceUuids.front();
+    fillShapeComboFiltered(m_sourceCombo, preferred, getUuid(), ShapeComboFilter::FaceSource);
+    refreshSelectedList();
+    syncHighlight();
+    updateActionState();
+}
+
+void SewDialog::refreshSelectedList()
+{
+    if (!m_sourceList)
+        return;
+    m_sourceList->clear();
+    auto* mgr = GeomManager::GeomManagerInstance::getInstance();
+    for (int i = 0; i < m_sourceUuids.size(); ++i)
+    {
+        const QString uuid = m_sourceUuids.at(i);
+        GeomShapeObject* obj = mgr ? mgr->getGeomShapeObject(uuid) : nullptr;
+        m_sourceList->addItem(tr("%1. %2").arg(i + 1).arg(sourceDisplayName(uuid, obj)));
+    }
+}
+
+void SewDialog::addCurrentSource()
+{
+    const QString uuid = m_sourceCombo ? m_sourceCombo->currentData().toString() : QString();
+    if (uuid.isEmpty())
+    {
+        updateStatus(tr("未选择输入对象。"), false);
+        return;
+    }
+    if (m_sourceUuids.contains(uuid))
+    {
+        updateStatus(tr("该对象已在输入列表中。"), false);
+        return;
+    }
+    m_sourceUuids << uuid;
+    refreshSelectedList();
+    syncHighlight();
+    updateActionState();
+}
+
+void SewDialog::removeSelectedSource()
+{
+    const int row = m_sourceList ? m_sourceList->currentRow() : -1;
+    if (row < 0 || row >= m_sourceUuids.size())
+    {
+        updateStatus(tr("请先在列表中选择要移除的对象。"), false);
+        return;
+    }
+    m_sourceUuids.removeAt(row);
+    refreshSelectedList();
+    syncHighlight();
+    updateActionState();
+}
+
+void SewDialog::clearSources()
+{
+    m_sourceUuids.clear();
+    refreshSelectedList();
+    syncHighlight();
+    updateActionState();
+}
+
+void SewDialog::syncHighlight()
+{
+    syncMultiShapeHighlight(kSewPickDomain, getUuid(), m_sourceUuids);
+}
+
+void SewDialog::updateStatus(const QString& text, bool ok)
+{
+    setStatusText(m_statusLabel, text, ok);
+}
+
+void SewDialog::updateActionState()
+{
+    const bool ready = !m_sourceUuids.isEmpty();
+    if (m_applyButton)
+        m_applyButton->setEnabled(ready);
+    updateStatus(ready ? QString() : tr("请添加或选取至少一个包含曲面的几何对象。"), ready);
+}
+
+void SewDialog::onApplyClicked()
+{
+    if (m_sourceUuids.isEmpty())
+    {
+        updateStatus(tr("请至少选择一个包含曲面的输入对象。"), false);
+        return;
+    }
+
+    IGeometryService* service = requireGeometryService(this);
+    if (!service)
+    {
+        updateStatus(tr("几何服务不可用。"), false);
+        return;
+    }
+
+    const bool createSolid = m_modeCombo ? m_modeCombo->currentData().toBool() : true;
+    const bool autoTol = m_autoToleranceCheck ? m_autoToleranceCheck->isChecked() : true;
+    const double tol = m_toleranceSpin ? m_toleranceSpin->value() : 1.0e-5;
+
+    QString summary;
+    if (service->recreateSew(m_uuid, getDisplayName(), m_sourceUuids, createSolid, autoTol, tol, &summary))
+    {
+        m_committedState = saveJson();
+        updateStatus(summary.isEmpty() ? tr("缝合完成。") : summary, true);
+    }
+    else
+    {
+        updateStatus(summary.isEmpty() ? tr("缝合失败。") : summary, false);
+    }
+}
+
+void SewDialog::onCancelClicked()
+{
+    if (discardUnappliedGeometryNode(getUuid()))
+        return;
+    const QJsonObject state = m_committedState;
+    if (!state.isEmpty())
+        loadJson(state);
+    updateStatus(QString(), true);
 }

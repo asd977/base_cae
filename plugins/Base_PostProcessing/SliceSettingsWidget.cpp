@@ -132,127 +132,11 @@ static vtkSmartPointer<vtkActor2D> createSliceContourLabelActor(
     const vtkSmartPointer<vtkActor>& contourActor,
     const QString& scalarName,
     double minV,
-    double maxV)
+    double maxV,
+    vtkRenderer* renderer = nullptr)
 {
-    if (!contourActor || scalarName.isEmpty() || !postContourStyle().labels)
-        return nullptr;
-
-    auto* contourMapper = vtkPolyDataMapper::SafeDownCast(contourActor->GetMapper());
-    if (!contourMapper)
-        return nullptr;
-    contourMapper->Update();
-
-    vtkPolyData* contourData = contourMapper->GetInput();
-    const QByteArray scalarNameUtf8 = scalarName.toUtf8();
-    vtkDataArray* contourScalars = contourData && contourData->GetPointData()
-                                       ? contourData->GetPointData()->GetArray(
-                                             scalarNameUtf8.constData())
-                                       : nullptr;
-    if (!contourData || !contourScalars || contourData->GetNumberOfCells() <= 0 ||
-        contourScalars->GetNumberOfTuples() < contourData->GetNumberOfPoints())
-        return nullptr;
-
-    struct LabelCandidate
-    {
-        double value{0.0};
-        vtkIdType pointId{-1};
-        double length{0.0};
-    };
-
-    QVector<LabelCandidate> candidates;
-    candidates.reserve(qMax(2, postContourStyle().levels));
-    const double tolerance = std::max(std::abs(maxV - minV), 1.0e-12) * 1.0e-5;
-
-    for (vtkIdType cellIndex = 0; cellIndex < contourData->GetNumberOfCells(); ++cellIndex)
-    {
-        vtkCell* cell = contourData->GetCell(cellIndex);
-        vtkIdList* ids = cell ? cell->GetPointIds() : nullptr;
-        if (!ids || ids->GetNumberOfIds() < 2)
-            continue;
-
-        const vtkIdType midpointId = ids->GetId(ids->GetNumberOfIds() / 2);
-        if (midpointId < 0 || midpointId >= contourData->GetNumberOfPoints())
-            continue;
-        const double value = contourScalars->GetComponent(midpointId, 0);
-        if (!std::isfinite(value))
-            continue;
-
-        double lineLength = 0.0;
-        double previousPoint[3]{0.0, 0.0, 0.0};
-        contourData->GetPoint(ids->GetId(0), previousPoint);
-        for (vtkIdType pointIndex = 1; pointIndex < ids->GetNumberOfIds(); ++pointIndex)
-        {
-            double point[3]{0.0, 0.0, 0.0};
-            contourData->GetPoint(ids->GetId(pointIndex), point);
-            const double dx = point[0] - previousPoint[0];
-            const double dy = point[1] - previousPoint[1];
-            const double dz = point[2] - previousPoint[2];
-            lineLength += std::sqrt(dx * dx + dy * dy + dz * dz);
-            previousPoint[0] = point[0];
-            previousPoint[1] = point[1];
-            previousPoint[2] = point[2];
-        }
-
-        int existingIndex = -1;
-        for (int i = 0; i < candidates.size(); ++i)
-        {
-            if (std::abs(candidates[i].value - value) <= tolerance)
-            {
-                existingIndex = i;
-                break;
-            }
-        }
-
-        const LabelCandidate candidate{value, midpointId, lineLength};
-        if (existingIndex < 0)
-            candidates.push_back(candidate);
-        else if (lineLength > candidates[existingIndex].length)
-            candidates[existingIndex] = candidate;
-    }
-
-    if (candidates.isEmpty())
-        return nullptr;
-
-    std::sort(candidates.begin(), candidates.end(),
-              [](const LabelCandidate& left, const LabelCandidate& right) {
-                  return left.value < right.value;
-              });
-
-    auto labelPoints = vtkSmartPointer<vtkPoints>::New();
-    auto labelValues = vtkSmartPointer<vtkDoubleArray>::New();
-    labelValues->SetName("ContourLabels");
-    for (const LabelCandidate& candidate : candidates)
-    {
-        double point[3]{0.0, 0.0, 0.0};
-        contourData->GetPoint(candidate.pointId, point);
-        labelPoints->InsertNextPoint(point);
-        labelValues->InsertNextValue(candidate.value);
-    }
-
-    auto labelData = vtkSmartPointer<vtkPolyData>::New();
-    labelData->SetPoints(labelPoints);
-    labelData->GetPointData()->SetScalars(labelValues);
-
-    auto labelMapper = vtkSmartPointer<vtkLabeledDataMapper>::New();
-    labelMapper->SetInputData(labelData);
-    labelMapper->SetLabelModeToLabelScalars();
-    const QByteArray labelFormat =
-        QStringLiteral("%.%1g").arg(postScalarBarStyle().precision).toLatin1();
-    labelMapper->SetLabelFormat(labelFormat.constData());
-    vtkTextProperty* textProperty = labelMapper->GetLabelTextProperty();
-    textProperty->SetFontSize(postContourStyle().labelFont);
-    textProperty->SetColor(0.08, 0.08, 0.08);
-    textProperty->SetBold(0);
-    textProperty->SetShadow(0);
-    textProperty->SetBackgroundColor(1.0, 1.0, 1.0);
-    textProperty->SetBackgroundOpacity(0.72);
-    textProperty->SetJustificationToCentered();
-    textProperty->SetVerticalJustificationToCentered();
-
-    auto labelActor = vtkSmartPointer<vtkActor2D>::New();
-    labelActor->SetMapper(labelMapper);
-    labelActor->PickableOff();
-    return labelActor;
+    return createPostContourLabelActor(contourActor.GetPointer(), scalarName, minV, maxV,
+                                       renderer, false);
 }
 
 static vtkSmartPointer<vtkActor> createContextModelActor(vtkUnstructuredGrid* displayGrid)
@@ -403,12 +287,15 @@ SliceSettingsWidget::SliceSettingsWidget(VisualWidgetService* postProcessingWidg
     ui->modeStackedWidget->setCurrentIndex(0);
 
     connect(ui->sliceSlider, &QSlider::valueChanged, this, &SliceSettingsWidget::showCutPlane);
+    connect(ui->sliceSlider, &QSlider::sliderMoved, this, &SliceSettingsWidget::previewCutPlane);
 
     EventManager::instance().registerHandler(
         postDisplaySettingsChangedEvent(), this,
-        [this](const QVariantMap&)
+        [this](const QVariantMap& data)
         {
-            if (!property("postDisplayActive").toBool())
+            const QString reason = data.value(QStringLiteral("reason")).toString();
+            if (!property("postDisplayActive").toBool() ||
+                reason == QStringLiteral("hover-readout"))
                 return;
             {
                 const QSignalBlocker scalarBarBlocker(ui->showScalarBarCheckBox);
@@ -416,6 +303,8 @@ SliceSettingsWidget::SliceSettingsWidget(VisualWidgetService* postProcessingWidg
                 ui->showScalarBarCheckBox->setChecked(postScalarBarStyle().visible);
                 ui->showContourCheckBox->setChecked(postContourStyle().enabled);
             }
+            if (refreshSliceAppearance(reason))
+                return;
             if (ui->scalarComboBox->currentIndex() >= 0)
                 on_scalarComboBox_currentIndexChanged(ui->scalarComboBox->currentIndex());
         });
@@ -890,34 +779,34 @@ void SliceSettingsWidget::on_scalarComboBox_currentIndexChanged(int)
     mapper->StaticOn();
     mapper->SetLookupTable(lut);
     if (field.association == vtkDataObject::FIELD_ASSOCIATION_CELLS)
+    {
         mapper->SetScalarModeToUseCellFieldData();
+        mapper->InterpolateScalarsBeforeMappingOff();
+    }
     else
+    {
         mapper->SetScalarModeToUsePointFieldData();
+        mapper->SetInterpolateScalarsBeforeMapping(postSceneStyle().interpolateScalarsBeforeMapping);
+    }
     mapper->SelectColorArray(encodedName.constData());
     mapper->SetScalarRange(range);
 
     if (!m_actor)
         m_actor = vtkSmartPointer<vtkActor>::New();
     m_actor->SetMapper(mapper);
-    const bool monochromeContours = postContourStyle().enabled && postContourStyle().monochrome;
-    if (monochromeContours)
-    {
-        mapper->ScalarVisibilityOff();
-        m_actor->GetProperty()->SetColor(0.97, 0.97, 0.97);
-    }
-    else
-    {
-        mapper->ScalarVisibilityOn();
-        m_actor->GetProperty()->SetColor(1.0, 1.0, 1.0);
-    }
+    applyPostMonochromeSurfaceStyle(m_actor, postContourIsMonochrome());
     applyPostActorRepresentation(m_actor);
     applyStandardPostScalarBar(m_visualService, ResultDisplayNames::scalarBarName(field.name));
     m_visualService->showScalarBar(postScalarBarShouldBeVisible(), false);
 
     // 没有在显示结果时，才把整体云图挂上
     if (!m_singleDisplayed && !m_multiDisplayed)
+    {
         addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("surface")),
                           m_actor, QStringLiteral("结果表面"), false);
+        updatePostExtremaMarkers(m_visualService, m_cachedSurface, field.name,
+                                 field.association == vtkDataObject::FIELD_ASSOCIATION_POINTS);
+    }
 
     // 若已经在显示结果，重建结果以复用新 LUT
     if (m_singleDisplayed)
@@ -943,6 +832,62 @@ void SliceSettingsWidget::on_planeComboBox_currentIndexChanged(int)
     updatePositionControls(position);
     if (isSingleMode())
         showCutPlane();
+}
+
+void SliceSettingsWidget::previewCutPlane(int sliderValue)
+{
+    if (!m_grid || !m_visualService || !isSingleMode())
+        return;
+
+    const int maxVal = ui->sliceSlider ? ui->sliceSlider->maximum() : 1000;
+    const double ratio =
+        maxVal > 0 ? std::clamp(sliderValue / double(maxVal), 0.0, 1.0) : 0.5;
+    const int planeIndex = ui->planeComboBox->currentIndex();
+    const double minimum = planeIndex == 0 ? m_XRange[0]
+                                           : (planeIndex == 1 ? m_YRange[0] : m_ZRange[0]);
+    const double maximum = planeIndex == 0 ? m_XRange[1]
+                                           : (planeIndex == 1 ? m_YRange[1] : m_ZRange[1]);
+    const double coordinate = minimum + ratio * (maximum - minimum);
+
+    {
+        const QSignalBlocker blocker(ui->slicePositionSpin);
+        ui->slicePositionSpin->setValue(coordinate);
+    }
+
+    double orig[3]{0.0, 0.0, 0.0};
+    double normal[3]{0.0, 0.0, 0.0};
+    if (planeIndex == 0)
+    {
+        orig[0] = coordinate;
+        normal[0] = 1.0;
+    }
+    else if (planeIndex == 1)
+    {
+        orig[1] = coordinate;
+        normal[1] = 1.0;
+    }
+    else
+    {
+        orig[2] = coordinate;
+        normal[2] = 1.0;
+    }
+
+    auto previewPlane = vtkSmartPointer<vtkPlane>::New();
+    previewPlane->SetOrigin(orig);
+    previewPlane->SetNormal(normal);
+
+    double bounds[6]{m_XRange[0], m_XRange[1], m_YRange[0],
+                     m_YRange[1], m_ZRange[0], m_ZRange[1]};
+    if (m_cutIndicatorActor)
+        removeActorByService(m_visualService,
+                             postActorId(getUuid(), QStringLiteral("cut-indicator")), false);
+    m_cutIndicatorActor = createCutPlaneIndicatorActor(previewPlane, bounds);
+    if (m_cutIndicatorActor)
+        addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("cut-indicator")),
+                          m_cutIndicatorActor, QStringLiteral("切面预览"), false);
+
+    if (auto* rw = m_visualService->renderWindow())
+        rw->Render();
 }
 
 void SliceSettingsWidget::showCutPlane(int)
@@ -1157,6 +1102,9 @@ void SliceSettingsWidget::buildSingleSliceResult()
             displayGrid, field, &sliceArrayName);
         if (!preparedGrid)
             return;
+        m_cellToPoint->ProcessAllArraysOff();
+        m_cellToPoint->ClearCellDataArrays();
+        m_cellToPoint->AddCellDataArray(sliceArrayName.toUtf8().constData());
         m_cellToPoint->SetInputData(preparedGrid);
         m_cellToPoint->Update();
         cutter->SetInputConnection(m_cellToPoint->GetOutputPort());
@@ -1171,6 +1119,7 @@ void SliceSettingsWidget::buildSingleSliceResult()
     mapper->SetInputConnection(cutter->GetOutputPort());
     mapper->SetLookupTable(lut);
     mapper->SetScalarModeToUsePointFieldData();
+    mapper->SetInterpolateScalarsBeforeMapping(postSceneStyle().interpolateScalarsBeforeMapping);
     const QByteArray sliceArray = sliceArrayName.toUtf8();
     mapper->SelectColorArray(sliceArray.constData());
     mapper->SetScalarRange(range);
@@ -1193,16 +1142,7 @@ void SliceSettingsWidget::buildSingleSliceResult()
 
     m_sliceActor = vtkSmartPointer<vtkActor>::New();
     m_sliceActor->SetMapper(mapper);
-    if (postContourStyle().enabled && postContourStyle().monochrome)
-    {
-        mapper->ScalarVisibilityOff();
-        m_sliceActor->GetProperty()->SetColor(0.97, 0.97, 0.97);
-    }
-    else
-    {
-        mapper->ScalarVisibilityOn();
-        m_sliceActor->GetProperty()->SetColor(1.0, 1.0, 1.0);
-    }
+    applyPostMonochromeSurfaceStyle(m_sliceActor, postContourIsMonochrome());
     applyPostActorRepresentation(m_sliceActor);
 
     addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("slice")),
@@ -1219,13 +1159,14 @@ void SliceSettingsWidget::buildSingleSliceResult()
     if (postContourStyle().enabled &&
         resolveSliceContourRange(cutter->GetOutput(), sliceArrayName, range, contourRange))
         m_sliceContourActor = createPostContourActor(cutter->GetOutputPort(), sliceArrayName,
-                                                      contourRange[0], contourRange[1]);
+                                                      range[0], range[1]);
     if (m_sliceContourActor)
     {
         addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("slice-contour")),
                           m_sliceContourActor, QStringLiteral("切面等值线"), false);
         m_sliceContourLabelActor = createSliceContourLabelActor(
-            m_sliceContourActor, sliceArrayName, contourRange[0], contourRange[1]);
+            m_sliceContourActor, sliceArrayName, range[0], range[1],
+            m_visualService ? m_visualService->renderer() : nullptr);
     }
     if (m_sliceContourLabelActor)
         addPostPropByService(
@@ -1234,6 +1175,7 @@ void SliceSettingsWidget::buildSingleSliceResult()
             m_sliceContourLabelActor, QStringLiteral("切面等值线数值"), false);
     applyStandardPostScalarBar(m_visualService, ResultDisplayNames::scalarBarName(field.name));
     m_visualService->showScalarBar(postScalarBarShouldBeVisible(), false);
+    updatePostExtremaMarkers(m_visualService, cutter->GetOutput(), sliceArrayName, true);
 }
 
 void SliceSettingsWidget::buildMultiSliceResult()
@@ -1283,6 +1225,9 @@ void SliceSettingsWidget::buildMultiSliceResult()
             displayGrid, field, &sliceArrayName);
         if (!preparedGrid)
             return;
+        m_cellToPoint->ProcessAllArraysOff();
+        m_cellToPoint->ClearCellDataArrays();
+        m_cellToPoint->AddCellDataArray(sliceArrayName.toUtf8().constData());
         m_cellToPoint->SetInputData(preparedGrid);
         m_cellToPoint->Update();
     }
@@ -1327,6 +1272,7 @@ void SliceSettingsWidget::buildMultiSliceResult()
         mapper->SetInputConnection(cutter->GetOutputPort());
         mapper->SetLookupTable(lut);
         mapper->SetScalarModeToUsePointFieldData();
+        mapper->SetInterpolateScalarsBeforeMapping(postSceneStyle().interpolateScalarsBeforeMapping);
         const QByteArray sliceArray = sliceArrayName.toUtf8();
         mapper->SelectColorArray(sliceArray.constData());
         mapper->SetScalarRange(range);
@@ -1334,16 +1280,7 @@ void SliceSettingsWidget::buildMultiSliceResult()
 
         auto actor = vtkSmartPointer<vtkActor>::New();
         actor->SetMapper(mapper);
-        if (postContourStyle().enabled && postContourStyle().monochrome)
-        {
-            mapper->ScalarVisibilityOff();
-            actor->GetProperty()->SetColor(0.97, 0.97, 0.97);
-        }
-        else
-        {
-            mapper->ScalarVisibilityOn();
-            actor->GetProperty()->SetColor(1.0, 1.0, 1.0);
-        }
+        applyPostMonochromeSurfaceStyle(actor, postContourIsMonochrome());
         const int sliceIndex = m_multiActors.size();
         addActorByService(m_visualService,
                           postActorId(getUuid(), QStringLiteral("slice-%1").arg(sliceIndex)),
@@ -1355,14 +1292,15 @@ void SliceSettingsWidget::buildMultiSliceResult()
         if (postContourStyle().enabled &&
             resolveSliceContourRange(cutter->GetOutput(), sliceArrayName, range, contourRange))
             contourActor = createPostContourActor(cutter->GetOutputPort(), sliceArrayName,
-                                                   contourRange[0], contourRange[1]);
+                                                   range[0], range[1]);
         if (contourActor)
         {
             addActorByService(m_visualService,
                               postActorId(getUuid(), QStringLiteral("slice-contour-%1").arg(sliceIndex)),
                               contourActor, QStringLiteral("切面等值线 %1").arg(sliceIndex + 1), false);
             contourLabelActor = createSliceContourLabelActor(
-                contourActor, sliceArrayName, contourRange[0], contourRange[1]);
+                contourActor, sliceArrayName, range[0], range[1],
+                m_visualService ? m_visualService->renderer() : nullptr);
         }
         if (contourLabelActor)
             addPostPropByService(
@@ -1393,8 +1331,261 @@ void SliceSettingsWidget::buildMultiSliceResult()
 
     updateContextActors(displayGrid);
 
+    QVector<vtkDataSet*> multiSliceData;
+    multiSliceData.reserve(m_multiCutters.size());
+    for (const auto& c : m_multiCutters)
+        if (c && c->GetOutput())
+            multiSliceData.push_back(c->GetOutput());
+    updatePostExtremaMarkers(m_visualService, multiSliceData, sliceArrayName, true);
+
     applyStandardPostScalarBar(m_visualService, ResultDisplayNames::scalarBarName(field.name));
     m_visualService->showScalarBar(postScalarBarShouldBeVisible(), false);
+}
+
+bool SliceSettingsWidget::refreshSliceAppearance(const QString& reason)
+{
+    if (!m_grid || !m_visualService)
+        return false;
+    if (!m_singleDisplayed && !m_multiDisplayed)
+        return false;
+
+    static const QStringList kFastReasons{
+        QStringLiteral("context-outline"),
+        QStringLiteral("color-map"),
+        QStringLiteral("range"),
+        QStringLiteral("scalar-bar"),
+        QStringLiteral("visibility"),
+        QStringLiteral("representation"),
+        QStringLiteral("contour"),
+        QStringLiteral("extrema"),
+        QStringLiteral("surface-lighting"),
+        QStringLiteral("surface-normals"),
+        QStringLiteral("scalar-interpolation"),
+    };
+    if (!kFastReasons.contains(reason))
+        return false;
+
+    vtkSmartPointer<vtkUnstructuredGrid> displayGrid = postFilteredResultGrid(m_grid, true);
+    if (!displayGrid || displayGrid->GetNumberOfCells() <= 0)
+        return false;
+
+    if (reason == QStringLiteral("context-outline"))
+    {
+        updateContextActors(displayGrid);
+        double bounds[6]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        displayGrid->GetBounds(bounds);
+        if (m_singleDisplayed)
+        {
+            if (m_cutIndicatorActor)
+            {
+                removeActorByService(m_visualService,
+                                     postActorId(getUuid(), QStringLiteral("cut-indicator")),
+                                     false);
+                m_cutIndicatorActor = nullptr;
+            }
+            if (postSceneStyle().showContextOutline && m_plane)
+            {
+                m_cutIndicatorActor = createCutPlaneIndicatorActor(m_plane, bounds);
+                if (m_cutIndicatorActor)
+                    addActorByService(m_visualService,
+                                      postActorId(getUuid(), QStringLiteral("cut-indicator")),
+                                      m_cutIndicatorActor, QStringLiteral("切割位置"), false);
+            }
+        }
+        else if (m_multiDisplayed)
+        {
+            for (int i = 0; i < m_multiCutIndicatorActors.size(); ++i)
+            {
+                if (m_multiCutIndicatorActors[i])
+                    removeActorByService(
+                        m_visualService,
+                        postActorId(getUuid(), QStringLiteral("cut-indicator-%1").arg(i)), false);
+            }
+            m_multiCutIndicatorActors.clear();
+            for (int i = 0; i < m_multiPlanes.size(); ++i)
+            {
+                vtkSmartPointer<vtkActor> indicator =
+                    (postSceneStyle().showContextOutline && m_multiPlanes[i])
+                        ? createCutPlaneIndicatorActor(m_multiPlanes[i], bounds)
+                        : vtkSmartPointer<vtkActor>{};
+                if (indicator)
+                    addActorByService(
+                        m_visualService,
+                        postActorId(getUuid(), QStringLiteral("cut-indicator-%1").arg(i)),
+                        indicator, QStringLiteral("切割位置 %1").arg(i + 1), false);
+                m_multiCutIndicatorActors << indicator;
+            }
+        }
+        if (!m_suppressRender)
+            if (auto* rw = m_visualService->renderWindow())
+                rw->Render();
+        return true;
+    }
+
+    const PostFieldUtils::Field field = PostFieldUtils::selectedField(ui->scalarComboBox);
+    vtkDataArray* arr = PostFieldUtils::array(displayGrid, field);
+    if (!arr || arr->GetNumberOfTuples() <= 0)
+        return false;
+
+    auto* scalarBar = m_visualService->scalarBarActor();
+    auto* lut = scalarBar ? vtkLookupTable::SafeDownCast(scalarBar->GetLookupTable()) : nullptr;
+    if (!lut)
+        return false;
+
+    double dataRange[2]{0.0, 1.0};
+    arr->GetRange(dataRange);
+    double range[2]{dataRange[0], dataRange[1]};
+    resolvePostDisplayRange(field.name, dataRange[0], dataRange[1], range[0], range[1]);
+    applyPostFieldLookupTable(lut, field.name, range[0], range[1]);
+
+    const bool monochrome = postContourIsMonochrome();
+    const bool interp = postSceneStyle().interpolateScalarsBeforeMapping;
+
+    if (m_singleDisplayed)
+    {
+        auto* mapper = m_sliceActor ? vtkPolyDataMapper::SafeDownCast(m_sliceActor->GetMapper())
+                                    : nullptr;
+        auto* slicePort =
+            (mapper && mapper->GetNumberOfInputConnections(0) > 0)
+                ? mapper->GetInputConnection(0, 0)
+                : nullptr;
+        auto* slicePoly = mapper ? vtkPolyData::SafeDownCast(mapper->GetInput()) : nullptr;
+        if (!mapper || !slicePort || !slicePoly)
+            return false;
+
+        const QString sliceArrayName =
+            (mapper->GetArrayName() && *mapper->GetArrayName())
+                ? QString::fromUtf8(mapper->GetArrayName())
+                : field.name;
+
+        mapper->SetLookupTable(lut);
+        mapper->SetScalarRange(range);
+        mapper->SetInterpolateScalarsBeforeMapping(interp);
+        applyPostMonochromeSurfaceStyle(m_sliceActor, monochrome);
+        applyPostActorRepresentation(m_sliceActor);
+        if (m_visualService)
+            m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slice")),
+                                        postSceneStyle().visible, false);
+
+        if (m_sliceContourActor)
+        {
+            removeActorByService(m_visualService,
+                                 postActorId(getUuid(), QStringLiteral("slice-contour")), false);
+            m_sliceContourActor = nullptr;
+        }
+        if (m_sliceContourLabelActor)
+        {
+            removePostPropByService(
+                m_visualService, postActorId(getUuid(), QStringLiteral("slice-contour-labels")),
+                m_sliceContourLabelActor, false);
+            m_sliceContourLabelActor = nullptr;
+        }
+        double contourRange[2]{0.0, 0.0};
+        if (postContourStyle().enabled &&
+            resolveSliceContourRange(slicePoly, sliceArrayName, range, contourRange))
+            m_sliceContourActor = createPostContourActor(slicePort, sliceArrayName, range[0],
+                                                         range[1]);
+        if (m_sliceContourActor)
+        {
+            addActorByService(m_visualService,
+                              postActorId(getUuid(), QStringLiteral("slice-contour")),
+                              m_sliceContourActor, QStringLiteral("切面等值线"), false);
+            m_sliceContourLabelActor = createSliceContourLabelActor(
+                m_sliceContourActor, sliceArrayName, range[0], range[1],
+                m_visualService->renderer());
+        }
+        if (m_sliceContourLabelActor)
+            addPostPropByService(
+                m_visualService, postActorId(getUuid(), QStringLiteral("slice-contour-labels")),
+                m_sliceContourLabelActor, QStringLiteral("切面等值线数值"), false);
+
+        updatePostExtremaMarkers(m_visualService, slicePoly, sliceArrayName, true);
+    }
+    else if (m_multiDisplayed)
+    {
+        if (m_multiActors.isEmpty() || m_multiActors.size() != m_multiCutters.size())
+            return false;
+
+        QString sliceArrayName = field.name;
+        if (!m_multiMappers.isEmpty() && m_multiMappers.first() &&
+            m_multiMappers.first()->GetArrayName() && *m_multiMappers.first()->GetArrayName())
+        {
+            sliceArrayName = QString::fromUtf8(m_multiMappers.first()->GetArrayName());
+        }
+
+        for (int i = 0; i < m_multiContourActors.size(); ++i)
+        {
+            if (m_multiContourActors[i])
+                removeActorByService(
+                    m_visualService,
+                    postActorId(getUuid(), QStringLiteral("slice-contour-%1").arg(i)), false);
+        }
+        for (int i = 0; i < m_multiContourLabelActors.size(); ++i)
+        {
+            if (m_multiContourLabelActors[i])
+                removePostPropByService(
+                    m_visualService,
+                    postActorId(getUuid(), QStringLiteral("slice-contour-labels-%1").arg(i)),
+                    m_multiContourLabelActors[i], false);
+        }
+        m_multiContourActors.clear();
+        m_multiContourLabelActors.clear();
+
+        QVector<vtkDataSet*> multiSliceData;
+        multiSliceData.reserve(m_multiCutters.size());
+        for (int i = 0; i < m_multiActors.size(); ++i)
+        {
+            auto* mapper = i < m_multiMappers.size() ? m_multiMappers[i].GetPointer() : nullptr;
+            auto* actor = m_multiActors[i].GetPointer();
+            auto* cutter = m_multiCutters[i].GetPointer();
+            if (!mapper || !actor || !cutter)
+                return false;
+
+            mapper->SetLookupTable(lut);
+            mapper->SetScalarRange(range);
+            mapper->SetInterpolateScalarsBeforeMapping(interp);
+            applyPostMonochromeSurfaceStyle(actor, monochrome);
+            applyPostActorRepresentation(actor);
+            m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slice-%1").arg(i)),
+                                        postSceneStyle().visible, false);
+
+            vtkSmartPointer<vtkActor> contourActor;
+            vtkSmartPointer<vtkActor2D> contourLabelActor;
+            double contourRange[2]{0.0, 0.0};
+            if (postContourStyle().enabled &&
+                resolveSliceContourRange(cutter->GetOutput(), sliceArrayName, range, contourRange))
+                contourActor = createPostContourActor(cutter->GetOutputPort(), sliceArrayName,
+                                                      range[0], range[1]);
+            if (contourActor)
+            {
+                addActorByService(
+                    m_visualService,
+                    postActorId(getUuid(), QStringLiteral("slice-contour-%1").arg(i)),
+                    contourActor, QStringLiteral("切面等值线 %1").arg(i + 1), false);
+                contourLabelActor = createSliceContourLabelActor(
+                    contourActor, sliceArrayName, range[0], range[1],
+                    m_visualService->renderer());
+            }
+            if (contourLabelActor)
+                addPostPropByService(
+                    m_visualService,
+                    postActorId(getUuid(), QStringLiteral("slice-contour-labels-%1").arg(i)),
+                    contourLabelActor, QStringLiteral("切面等值线数值 %1").arg(i + 1), false);
+
+            m_multiContourActors << contourActor;
+            m_multiContourLabelActors << contourLabelActor;
+            if (cutter->GetOutput())
+                multiSliceData.push_back(cutter->GetOutput());
+        }
+        updatePostExtremaMarkers(m_visualService, multiSliceData, sliceArrayName, true);
+    }
+
+    applyStandardPostScalarBar(m_visualService, ResultDisplayNames::scalarBarName(field.name));
+    m_visualService->showScalarBar(postScalarBarShouldBeVisible(), false);
+    if (!m_suppressRender)
+        if (auto* rw = m_visualService->renderWindow())
+            rw->Render();
+    return true;
 }
 
 void SliceSettingsWidget::updateContextActors(vtkUnstructuredGrid* displayGrid)

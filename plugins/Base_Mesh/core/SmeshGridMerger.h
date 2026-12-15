@@ -133,6 +133,9 @@ public:
             int ketype = 0;
             int tail1 = 0;
             int tail2 = 0;
+            int barGroup = 0;
+            std::string barGroupName;
+            std::string barPlacementUuid;
             std::string groupName;
         };
 
@@ -147,6 +150,9 @@ public:
         auto* baseKetype = vtkDataArray::SafeDownCast(baseGrid->GetCellData()->GetArray("KETYPE"));
         auto* baseTail1 = vtkDataArray::SafeDownCast(baseGrid->GetCellData()->GetArray("TAIL1"));
         auto* baseTail2 = vtkDataArray::SafeDownCast(baseGrid->GetCellData()->GetArray("TAIL2"));
+        auto* baseBarGroup = vtkDataArray::SafeDownCast(baseGrid->GetCellData()->GetArray("BAR_GROUP"));
+        auto* baseBarGroupName = vtkStringArray::SafeDownCast(baseGrid->GetCellData()->GetAbstractArray("BAR_GROUP_NAME"));
+        auto* baseBarPlacementUuid = vtkStringArray::SafeDownCast(baseGrid->GetCellData()->GetAbstractArray("BAR_PLACEMENT_UUID"));
         auto* baseGroupName = vtkStringArray::SafeDownCast(baseGrid->GetCellData()->GetAbstractArray("GroupName"));
 
         auto* incMatype = vtkDataArray::SafeDownCast(incomingGrid->GetCellData()->GetArray("MATYPE"));
@@ -205,6 +211,13 @@ public:
             ref.ketype = baseKetype ? static_cast<int>(baseKetype->GetTuple1(cid)) : 0;
             ref.tail1 = baseTail1 ? static_cast<int>(baseTail1->GetTuple1(cid)) : 0;
             ref.tail2 = baseTail2 ? static_cast<int>(baseTail2->GetTuple1(cid)) : 0;
+            ref.barGroup = baseBarGroup && cid < baseBarGroup->GetNumberOfTuples()
+                               ? static_cast<int>(baseBarGroup->GetTuple1(cid))
+                               : 0;
+            if (baseBarGroupName && cid < baseBarGroupName->GetNumberOfValues())
+                ref.barGroupName = baseBarGroupName->GetValue(cid);
+            if (baseBarPlacementUuid && cid < baseBarPlacementUuid->GetNumberOfValues())
+                ref.barPlacementUuid = baseBarPlacementUuid->GetValue(cid);
             if (baseGroupName && cid < baseGroupName->GetNumberOfValues())
                 ref.groupName = baseGroupName->GetValue(cid);
             refs.push_back(std::move(ref));
@@ -273,6 +286,14 @@ public:
         originalCellIds->SetName("vtkOriginalCellIds");
         auto groupName = vtkSmartPointer<vtkStringArray>::New();
         groupName->SetName("GroupName");
+        const bool keepBarMetadata = baseBarGroup != nullptr || baseBarGroupName != nullptr ||
+                                     baseBarPlacementUuid != nullptr;
+        auto barGroup = vtkSmartPointer<vtkIntArray>::New();
+        barGroup->SetName("BAR_GROUP");
+        auto barGroupName = vtkSmartPointer<vtkStringArray>::New();
+        barGroupName->SetName("BAR_GROUP_NAME");
+        auto barPlacementUuid = vtkSmartPointer<vtkStringArray>::New();
+        barPlacementUuid->SetName("BAR_PLACEMENT_UUID");
 
         matype->SetNumberOfTuples(totalCells);
         const bool keepOriginalMatype = materialMode == MaterialMode::PreserveRetained &&
@@ -287,6 +308,12 @@ public:
         tail2->SetNumberOfTuples(totalCells);
         originalCellIds->SetNumberOfTuples(totalCells);
         groupName->SetNumberOfValues(totalCells);
+        if (keepBarMetadata)
+        {
+            barGroup->SetNumberOfTuples(totalCells);
+            barGroupName->SetNumberOfValues(totalCells);
+            barPlacementUuid->SetNumberOfValues(totalCells);
+        }
 
         for (vtkIdType cid = 0; cid < totalCells; ++cid)
         {
@@ -298,7 +325,8 @@ public:
             matype->SetValue(cid, retained ? ref.matype : mappedMatype);
             if (keepOriginalMatype)
                 originalMatype->SetValue(cid, retained || incomingOriginalMatype ? ref.originalMatype : mappedMatype);
-            layer->SetValue(cid, ref.layer > 0 ? ref.layer : 1);
+            // 保留负施工/开挖/锚杆安装层号，仅将非法 0 值规整为默认第 1 层。
+            layer->SetValue(cid, ref.layer != 0 ? ref.layer : 1);
             ketype->SetValue(cid, ref.ketype);
             elemId->SetValue(cid, static_cast<int>(cid) + 1);
             srcPart->SetValue(cid, ref.srcPart);
@@ -306,6 +334,12 @@ public:
             tail2->SetValue(cid, ref.tail2);
             originalCellIds->SetValue(cid, cid);
             groupName->SetValue(cid, ref.groupName);
+            if (keepBarMetadata)
+            {
+                barGroup->SetValue(cid, ref.barGroup);
+                barGroupName->SetValue(cid, ref.barGroupName);
+                barPlacementUuid->SetValue(cid, ref.barPlacementUuid);
+            }
         }
 
         merged->GetCellData()->AddArray(matype);
@@ -319,6 +353,12 @@ public:
         merged->GetCellData()->AddArray(tail2);
         merged->GetCellData()->AddArray(originalCellIds);
         merged->GetCellData()->AddArray(groupName);
+        if (keepBarMetadata)
+        {
+            merged->GetCellData()->AddArray(barGroup);
+            merged->GetCellData()->AddArray(barGroupName);
+            merged->GetCellData()->AddArray(barPlacementUuid);
+        }
 
         // Pass 4: Merge FieldData "SmeshBoundaryFacets" with remapped point IDs.
         auto* baseFacets = vtkIntArray::SafeDownCast(baseGrid->GetFieldData()->GetArray("SmeshBoundaryFacets"));

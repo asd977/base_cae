@@ -13,6 +13,7 @@ class QComboBox;
 class QSpinBox;
 class QDoubleSpinBox;
 class QFormLayout;
+class QPushButton;
 
 namespace Ui
 {
@@ -32,6 +33,7 @@ class PostDisplayControlWidget : public QWidget
 
   private:
     void syncRangeControls();
+    void syncContourSubControls();
     void applyScalarBarAppearance(bool renderNow = true);
     void notifyRefresh(const QString& reason);
     void installScalarBarDragInteraction();
@@ -63,6 +65,8 @@ class PostDisplayControlWidget : public QWidget
     QCheckBox* m_showOutlineCheckBox{nullptr};
     QCheckBox* m_showContextOutlineCheckBox{nullptr};
     QCheckBox* m_showContextLinesCheckBox{nullptr};
+    QCheckBox* m_showExtremaCheckBox{nullptr};
+    QCheckBox* m_hoverReadoutCheckBox{nullptr};
     QComboBox* m_surfaceInterpolationComboBox{nullptr};
     QCheckBox* m_scalarInterpolationCheckBox{nullptr};
     QCheckBox* m_computeNormalsCheckBox{nullptr};
@@ -70,6 +74,9 @@ class PostDisplayControlWidget : public QWidget
     QDoubleSpinBox* m_normalsFeatureAngleSpinBox{nullptr};
     QComboBox* m_tickModeComboBox{nullptr};
     QDoubleSpinBox* m_tickStepSpinBox{nullptr};
+    QComboBox* m_colorMapComboBox{nullptr};
     QCheckBox* m_reverseColorsCheckBox{nullptr};
     QComboBox* m_contourModeComboBox{nullptr};
+    QDoubleSpinBox* m_contourLineWidthSpinBox{nullptr};
+    QPushButton* m_resetDisplayButton{nullptr};
 };

@@ -1,4 +1,5 @@
 ﻿#include "GeoStressPointPage.h"
+#include "BoundarySelectionFeedback.h"
 
 #include <PickManager.h>
 #include <PublicConstants.h>
@@ -62,7 +63,10 @@ static QString boundaryDisplayText(MeshModuleControllerService* meshSvc, const M
 GeoStressPointPage::GeoStressPointPage(QWidget* parent)
     : BasePage("GeoStressPointPage"), ui(new Ui::GeoStressPointPage)
 {
+    Q_UNUSED(parent);
     ui->setupUi(this);
+    ui->boxSelectHintLabel->setWordWrap(true);
+    ui->boxSelectHintLabel->setProperty("secondary", true);
 
     // 默认值
     ui->spinSx->setValue(0.0);
@@ -71,6 +75,23 @@ GeoStressPointPage::GeoStressPointPage(QWidget* parent)
     ui->spinSxy->setValue(0.0);
     ui->spinSxz->setValue(0.0);
     ui->spinSyz->setValue(0.0);
+
+    m_selectionBar = new PhysicalFieldUi::BoundarySelectionBar(this);
+    if (ui->contentLayout)
+        ui->contentLayout->insertWidget(0, m_selectionBar);
+
+    connect(m_selectionBar->clearButton(), &QPushButton::clicked, this,
+            [this]()
+            {
+                PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Node);
+                PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
+                ui->labelNodeIdValue->clear();
+                ui->labelXValue->clear();
+                ui->labelYValue->clear();
+                ui->labelZValue->clear();
+                ui->labelPrevOwnerValue->clear();
+                refreshSelectionSummary();
+            });
 
     setupBatchGroupCombo();
 }
@@ -91,8 +112,16 @@ void GeoStressPointPage::beforeLoad()
 
     applyDimensionUi(m_dim);
 
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     QObject::connect(&PickManager::instance(), &PickManager::nodePicked, this,
                      &GeoStressPointPage::onNodePicked, Qt::UniqueConnection);
+    QObject::connect(&PickManager::instance(), &PickManager::selectionChanged, this,
+                     [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
+                     {
+                         if (domain == getPageType() && uuid == m_uuid && mode == PickMode::Node)
+                             refreshSelectionSummary();
+                     });
+    PhysicalFieldUi::syncPickCheckboxWithEsc(this, ui->pickEnableCheckBox, getPageType(), m_uuid);
     pickManager.activate(getPageType(), m_uuid, PickMode::Node);
     setupBatchGroupCombo();
 
@@ -100,26 +129,33 @@ void GeoStressPointPage::beforeLoad()
     connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
             [this](bool on)
             {
-                PickManager& pickManager = PickManager::instance();
+                PickManager& pm = PickManager::instance();
                 if (on)
                 {
-                    pickManager.updateStructure();
-                    pickManager.activate(getPageType(), m_uuid, PickMode::Node);
+                    pm.updateStructure();
+                    pm.activate(getPageType(), m_uuid, PickMode::Node);
                 }
-                pickManager.setClickPickEnabled(getPageType(), m_uuid, on);
+                pm.setClickPickEnabled(getPageType(), m_uuid, on);
             });
 
     ui->pickEnableCheckBox->setChecked(false);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
+    refreshSelectionSummary();
 }
 
 void GeoStressPointPage::beforeUnload()
 {
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
+}
 
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this,
-                        &GeoStressPointPage::onNodePicked);
+void GeoStressPointPage::refreshSelectionSummary()
+{
+    if (!m_selectionBar)
+        return;
+    const int count = PickManager::instance().selectedNodeIds(getPageType(), m_uuid).size();
+    m_selectionBar->updateCount(count, QStringLiteral("个节点"));
 }
 
 void GeoStressPointPage::applyDimensionUi(int dim)
@@ -222,6 +258,7 @@ void GeoStressPointPage::refreshGroupCombo()
     for (const MeshTagSet& set : sets)
         ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
     ui->comboBoxGroup->blockSignals(false);
+    PhysicalFieldUi::updateGroupControlsAvailability(ui->comboBoxGroup, ui->btnBatchAdd);
 }
 
 

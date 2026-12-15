@@ -1,4 +1,5 @@
 ﻿#include "TemperatureLoadPage.h"
+#include "BoundarySelectionFeedback.h"
 
 #include <CustomComboBox.h>
 #include <ServiceRegistry.h>
@@ -58,12 +59,39 @@ static QString boundaryDisplayText(MeshModuleControllerService* meshSvc, const M
 
 TemperatureLoadPage::TemperatureLoadPage(QWidget* parent) : BasePage("TemperatureLoadPage")
 {
+    Q_UNUSED(parent);
     ui = new Ui::TemperatureLoadPage;
     ui->setupUi(this);
+    ui->boxSelectHintLabel->setWordWrap(true);
+    ui->boxSelectHintLabel->setProperty("secondary", true);
+
+    PhysicalFieldUi::installLoadNumericValidator(ui->lineEditAlfa, QStringLiteral("如 1e-5"));
+    PhysicalFieldUi::installLoadNumericValidator(ui->lineEditDT, QStringLiteral("如 20"));
+
+    m_selectionBar = new PhysicalFieldUi::BoundarySelectionBar(this);
+    if (ui->contentLayout)
+        ui->contentLayout->insertWidget(0, m_selectionBar);
+
+    connect(m_selectionBar->clearButton(), &QPushButton::clicked, this,
+            [this]()
+            {
+                PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Node);
+                PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
+                ui->labelNodeIdValue->clear();
+                ui->labelXValue->clear();
+                ui->labelYValue->clear();
+                ui->labelZValue->clear();
+                ui->labelPrevOwnerValue->clear();
+                refreshSelectionSummary();
+            });
+
     setupBatchGroupCombo();
 }
 
-TemperatureLoadPage::~TemperatureLoadPage() = default;
+TemperatureLoadPage::~TemperatureLoadPage()
+{
+    delete ui;
+}
 
 void TemperatureLoadPage::beforeLoad()
 {
@@ -72,7 +100,7 @@ void TemperatureLoadPage::beforeLoad()
     pickManager.activate(getPageType(), m_uuid, PickMode::Node);
     setupBatchGroupCombo();
 
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this, nullptr);
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     QObject::connect(&PickManager::instance(), &PickManager::nodePicked, this,
                      [this](const QString& domain, const QString& activeUuid, GridKind, vtkIdType,
                             int nodeId, double x, double y, double z, const QString& prevUuid)
@@ -83,41 +111,69 @@ void TemperatureLoadPage::beforeLoad()
                          ui->labelXValue->setText(QString::number(x, 'g', 12));
                          ui->labelYValue->setText(QString::number(y, 'g', 12));
                          ui->labelZValue->setText(QString::number(z, 'g', 12));
-                         ui->labelPrevOwnerValue->setText(prevUuid);
+                         ui->labelPrevOwnerValue->setText(
+                             PhysicalFieldUi::resolveOwnerPageTitle(prevUuid));
                      });
+    QObject::connect(&PickManager::instance(), &PickManager::selectionChanged, this,
+                     [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
+                     {
+                         if (domain == getPageType() && uuid == m_uuid && mode == PickMode::Node)
+                             refreshSelectionSummary();
+                     });
+    PhysicalFieldUi::syncPickCheckboxWithEsc(this, ui->pickEnableCheckBox, getPageType(), m_uuid);
+
     QObject::disconnect(ui->pickEnableCheckBox, nullptr, this, nullptr);
     QObject::connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
                      [this](bool on)
                      {
-                         PickManager& pickManager = PickManager::instance();
+                         PickManager& pm = PickManager::instance();
                          if (on)
                          {
-                             pickManager.updateStructure();
-                             pickManager.activate(getPageType(), m_uuid, PickMode::Node);
+                             pm.updateStructure();
+                             pm.activate(getPageType(), m_uuid, PickMode::Node);
                          }
-                         pickManager.setClickPickEnabled(getPageType(), m_uuid, on);
+                         pm.setClickPickEnabled(getPageType(), m_uuid, on);
                      });
     ui->pickEnableCheckBox->setChecked(false);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
+
+    refreshSelectionSummary();
 }
 
 void TemperatureLoadPage::beforeUnload()
 {
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this, nullptr);
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
 }
 
 double TemperatureLoadPage::alfaValue() const
 {
-    return ui->lineEditAlfa->text().toDouble();
+    return PhysicalFieldUi::parseLoadLineEdit(ui->lineEditAlfa);
 }
 
 double TemperatureLoadPage::dtValue() const
 {
-    return ui->lineEditDT->text().toDouble();
+    return PhysicalFieldUi::parseLoadLineEdit(ui->lineEditDT);
 }
 
+bool TemperatureLoadPage::hasValidInputs(QString* errorField) const
+{
+    bool ok = true;
+    PhysicalFieldUi::parseLoadLineEdit(ui->lineEditAlfa, &ok);
+    if (!ok) { if (errorField) *errorField = QStringLiteral("线膨胀系数"); return false; }
+    PhysicalFieldUi::parseLoadLineEdit(ui->lineEditDT, &ok);
+    if (!ok) { if (errorField) *errorField = QStringLiteral("温度变化量"); return false; }
+    return true;
+}
+
+void TemperatureLoadPage::refreshSelectionSummary()
+{
+    if (!m_selectionBar)
+        return;
+    const int count = PickManager::instance().selectedNodeIds(getPageType(), m_uuid).size();
+    m_selectionBar->updateCount(count, QStringLiteral("个节点"));
+}
 
 void TemperatureLoadPage::setupBatchGroupCombo()
 {
@@ -170,31 +226,27 @@ void TemperatureLoadPage::setupBatchGroupCombo()
     refreshGroupCombo();
 }
 
-
-
 void TemperatureLoadPage::refreshGroupCombo()
 {
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshSvc)
-        return;
-
-    const int dimFilter = ui->comboBoxDim->currentData().toInt();
-    const QVector<MeshTagSet> sets = meshSvc->boundaryTagSets(dimFilter);
-    const bool showDimPrefix = (dimFilter < 0);
-
     ui->comboBoxGroup->blockSignals(true);
     ui->comboBoxGroup->clear();
-    for (const MeshTagSet& set : sets)
-        ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
+    if (meshSvc)
+    {
+        const int dimFilter = ui->comboBoxDim->currentData().toInt();
+        const QVector<MeshTagSet> sets = meshSvc->boundaryTagSets(dimFilter);
+        const bool showDimPrefix = (dimFilter < 0);
+        for (const MeshTagSet& set : sets)
+            ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
+    }
     ui->comboBoxGroup->blockSignals(false);
+    PhysicalFieldUi::updateGroupControlsAvailability(ui->comboBoxGroup, ui->btnBatchAdd);
 }
-
 
 void TemperatureLoadPage::onDimChanged(int)
 {
     refreshGroupCombo();
 }
-
 
 void TemperatureLoadPage::onGroupChanged(int index)
 {
@@ -206,5 +258,7 @@ void TemperatureLoadPage::onGroupChanged(int index)
     const MeshTagKey key = comboTagKey(ui->comboBoxGroup, index);
     PickManager::instance().setSelectedPointIds(getPageType(), m_uuid, GridKind::Solid,
                                                 toVtkIds(meshSvc->pointIdsOfTag(key)), false);
+    PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
 }
+
 

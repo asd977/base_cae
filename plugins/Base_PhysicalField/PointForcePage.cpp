@@ -1,4 +1,6 @@
 ﻿#include "PointForcePage.h"
+#include "BoundarySelectionFeedback.h"
+#include "LoadArrowPreview.h"
 
 #include <PublicConstants.h>
 #include <PublicVariables.h>
@@ -14,6 +16,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include "PickManager.h"
@@ -61,24 +64,80 @@ static QString boundaryDisplayText(MeshModuleControllerService* meshSvc, const M
 PointForcePage::PointForcePage(QWidget* parent)
     : BasePage("PointForcePage"), ui(new Ui::PointForcePage)
 {
+    Q_UNUSED(parent);
     ui->setupUi(this);
+    ui->boxSelectHintLabel->setWordWrap(true);
+    ui->boxSelectHintLabel->setProperty("secondary", true);
+
     for(auto* field:{ui->spinFx,ui->spinFy,ui->spinFz,ui->spinMx,ui->spinMy,ui->spinMz})
     {
         field->setDecimals(6);field->setRange(-1.e15,1.e15);
     }
+
+    m_selectionBar = new PhysicalFieldUi::BoundarySelectionBar(this);
+    m_showPreviewCheckBox = new QCheckBox(QStringLiteral("显示荷载方向预览"), this);
+    m_showPreviewCheckBox->setChecked(true);
+    m_showPreviewCheckBox->setToolTip(
+        QStringLiteral("在三维视图中按集中力分量绘制方向箭头。"));
+
+    if (ui->contentLayout)
+    {
+        ui->contentLayout->insertWidget(0, m_selectionBar);
+        const int forceIdx = ui->contentLayout->indexOf(ui->groupBoxForce);
+        ui->contentLayout->insertWidget(forceIdx >= 0 ? forceIdx + 1 : ui->contentLayout->count(),
+                                        m_showPreviewCheckBox);
+    }
+
+    m_previewTimer = new QTimer(this);
+    m_previewTimer->setSingleShot(true);
+    m_previewTimer->setInterval(60);
+    connect(m_previewTimer, &QTimer::timeout, this, &PointForcePage::updateArrowPreview);
+
+    connect(m_selectionBar->clearButton(), &QPushButton::clicked, this,
+            [this]()
+            {
+                PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Node);
+                PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
+                ui->labelNodeIdValue->clear();
+                ui->labelXValue->clear();
+                ui->labelYValue->clear();
+                ui->labelZValue->clear();
+                ui->labelPrevOwnerValue->clear();
+                refreshSelectionSummary();
+                updateArrowPreview();
+            });
+    connect(m_showPreviewCheckBox, &QCheckBox::toggled, this,
+            [this](bool) { updateArrowPreview(); });
+
+    const auto onForceChanged = [this](double) { scheduleArrowPreview(); };
+    connect(ui->spinFx, qOverload<double>(&QDoubleSpinBox::valueChanged), this, onForceChanged);
+    connect(ui->spinFy, qOverload<double>(&QDoubleSpinBox::valueChanged), this, onForceChanged);
+    connect(ui->spinFz, qOverload<double>(&QDoubleSpinBox::valueChanged), this, onForceChanged);
+
     setupBatchGroupCombo();
 }
 
-PointForcePage::~PointForcePage() = default;
+PointForcePage::~PointForcePage()
+{
+    m_pageActive = false;
+    LoadArrowPreview::clear(previewPropId(), false);
+    delete ui;
+}
+
+QString PointForcePage::previewPropId() const
+{
+    return QStringLiteral("physical.load.preview.point.%1").arg(m_uuid);
+}
 
 void PointForcePage::beforeLoad()
 {
+    m_pageActive = true;
     PickManager& pickManager = PickManager::instance();
     pickManager.updateStructure();
     pickManager.activate(getPageType(), m_uuid, PickMode::Node);
     setupBatchGroupCombo();
 
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this, nullptr);
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     QObject::connect(&PickManager::instance(), &PickManager::nodePicked, this,
                      [this](const QString& domain, const QString& activeUuid, GridKind, vtkIdType,
                             int nodeId, double x, double y, double z, const QString& prevUuid)
@@ -89,44 +148,61 @@ void PointForcePage::beforeLoad()
                          ui->labelXValue->setText(QString::number(x, 'g', 12));
                          ui->labelYValue->setText(QString::number(y, 'g', 12));
                          ui->labelZValue->setText(QString::number(z, 'g', 12));
-                         ui->labelPrevOwnerValue->setText(prevUuid);
+                         ui->labelPrevOwnerValue->setText(
+                             PhysicalFieldUi::resolveOwnerPageTitle(prevUuid));
                      });
+    QObject::connect(&PickManager::instance(), &PickManager::selectionChanged, this,
+                     [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
+                     {
+                         if (domain == getPageType() && uuid == m_uuid && mode == PickMode::Node)
+                         {
+                             refreshSelectionSummary();
+                             scheduleArrowPreview();
+                         }
+                     });
+    PhysicalFieldUi::syncPickCheckboxWithEsc(this, ui->pickEnableCheckBox, getPageType(), m_uuid);
+
     QObject::disconnect(ui->pickEnableCheckBox, nullptr, this, nullptr);
     QObject::connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
                      [this](bool on)
                      {
-                         PickManager& pickManager = PickManager::instance();
+                         PickManager& pm = PickManager::instance();
                          if (on)
                          {
-                             pickManager.updateStructure();
-                             pickManager.activate(getPageType(), m_uuid, PickMode::Node);
+                             pm.updateStructure();
+                             pm.activate(getPageType(), m_uuid, PickMode::Node);
                          }
-                         pickManager.setClickPickEnabled(getPageType(), m_uuid, on);
+                         pm.setClickPickEnabled(getPageType(), m_uuid, on);
                      });
     ui->pickEnableCheckBox->setChecked(false);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
 
     const int NDIM = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
-    const bool is3D = (NDIM == 3);
+    const bool is3D = (NDIM != 2);
 
-    // 1. 对于 3D 特有的参数，2D 时置灰 (Enabled = false)
     ui->spinFz->setEnabled(is3D);
     ui->spinMx->setEnabled(is3D);
     ui->spinMy->setEnabled(is3D);
-
-    // 建议：对应的 Label 也同步置灰，视觉上更统一
     ui->labelFz->setEnabled(is3D);
     ui->labelMx->setEnabled(is3D);
     ui->labelMy->setEnabled(is3D);
 
-    // 2. 对于 Mz/M，始终可用，仅根据维度切换标签文字
     ui->spinMz->setEnabled(true);
-    ui->labelMz->setText(is3D ? "MZ" : "M");
+    ui->labelMz->setText(is3D ? QStringLiteral("绕 Z 轴力矩 (N·m)")
+                              : QStringLiteral("面内弯矩 M (N·m)"));
+
+    refreshSelectionSummary();
+    updateArrowPreview();
 }
 
 void PointForcePage::beforeUnload()
 {
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this, nullptr);
+    m_pageActive = false;
+    if (m_previewTimer)
+        m_previewTimer->stop();
+    LoadArrowPreview::clear(previewPropId(), false);
+
+    QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
 }
@@ -157,6 +233,34 @@ double PointForcePage::mzValue() const
     return ui->spinMz->value();
 }
 
+void PointForcePage::refreshSelectionSummary()
+{
+    if (!m_selectionBar)
+        return;
+    PickManager& pm = PickManager::instance();
+    const int count = pm.selectedNodeIds(getPageType(), m_uuid).size();
+    m_selectionBar->updateCount(count, QStringLiteral("个节点"));
+}
+
+void PointForcePage::scheduleArrowPreview()
+{
+    if (m_pageActive && m_previewTimer)
+        m_previewTimer->start();
+}
+
+void PointForcePage::updateArrowPreview()
+{
+    if (!m_pageActive || !m_showPreviewCheckBox || !m_showPreviewCheckBox->isChecked())
+    {
+        LoadArrowPreview::clear(previewPropId(), m_pageActive);
+        return;
+    }
+    const bool is2D = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt() == 2;
+    LoadArrowPreview::showNodeVectorPreview(
+        previewPropId(), QStringLiteral("集中力荷载方向预览"),
+        getPageType(), m_uuid,
+        fxValue(), fyValue(), is2D ? 0.0 : fzValue(), {235, 112, 20}, false);
+}
 
 void PointForcePage::setupBatchGroupCombo()
 {
@@ -209,31 +313,27 @@ void PointForcePage::setupBatchGroupCombo()
     refreshGroupCombo();
 }
 
-
-
 void PointForcePage::refreshGroupCombo()
 {
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!meshSvc)
-        return;
-
-    const int dimFilter = ui->comboBoxDim->currentData().toInt();
-    const QVector<MeshTagSet> sets = meshSvc->boundaryTagSets(dimFilter);
-    const bool showDimPrefix = (dimFilter < 0);
-
     ui->comboBoxGroup->blockSignals(true);
     ui->comboBoxGroup->clear();
-    for (const MeshTagSet& set : sets)
-        ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
+    if (meshSvc)
+    {
+        const int dimFilter = ui->comboBoxDim->currentData().toInt();
+        const QVector<MeshTagSet> sets = meshSvc->boundaryTagSets(dimFilter);
+        const bool showDimPrefix = (dimFilter < 0);
+        for (const MeshTagSet& set : sets)
+            ui->comboBoxGroup->addItem(boundaryDisplayText(meshSvc, set, showDimPrefix), QVariant::fromValue(set.key));
+    }
     ui->comboBoxGroup->blockSignals(false);
+    PhysicalFieldUi::updateGroupControlsAvailability(ui->comboBoxGroup, ui->btnBatchAdd);
 }
-
 
 void PointForcePage::onDimChanged(int)
 {
     refreshGroupCombo();
 }
-
 
 void PointForcePage::onGroupChanged(int index)
 {
@@ -245,5 +345,7 @@ void PointForcePage::onGroupChanged(int index)
     const MeshTagKey key = comboTagKey(ui->comboBoxGroup, index);
     PickManager::instance().setSelectedPointIds(getPageType(), m_uuid, GridKind::Solid,
                                                 toVtkIds(meshSvc->pointIdsOfTag(key)), false);
+    PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
 }
+
 

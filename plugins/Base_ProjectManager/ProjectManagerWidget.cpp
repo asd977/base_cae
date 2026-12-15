@@ -1,6 +1,7 @@
 ﻿#include "ProjectManagerWidget.h"
 
 #include <ServiceRegistry.h>
+#include <ThemedIcon.h>
 #include <qheaderview.h>
 #include <services/UiFrameService.h>
 
@@ -59,20 +60,20 @@ void ProjectManagerWidget::setupMenuButton()
     // 添加到开始 新建 打开 保存
     QToolButton* newProjectButton = new QToolButton;
     newProjectButton->setText(("新建"));
-    newProjectButton->setIcon(QIcon(":/resources/menu/new"));
+    newProjectButton->setIcon(ThemedIcon::icon(":/resources/menu/minimal/app-new.svg"));
     m_uiFrameService->addMenuButton(("开始"), "project", newProjectButton);
     connect(newProjectButton, &QToolButton::clicked, m_projectManager, &ProjectManager::newProject);
 
     QToolButton* openProjectButton = new QToolButton;
     openProjectButton->setText(("打开"));
-    openProjectButton->setIcon(QIcon(":/resources/menu/open"));
+    openProjectButton->setIcon(ThemedIcon::icon(":/resources/menu/minimal/app-open.svg"));
     m_uiFrameService->addMenuButton(("开始"), "project", openProjectButton);
     connect(openProjectButton, &QToolButton::clicked, m_projectManager,
             &ProjectManager::openProject);
 
     QToolButton* storeProjectButton = new QToolButton;
     storeProjectButton->setText(("保存"));
-    storeProjectButton->setIcon(QIcon(":/resources/menu/save"));
+    storeProjectButton->setIcon(ThemedIcon::icon(":/resources/menu/minimal/app-save.svg"));
     m_uiFrameService->addMenuButton(("开始"), "project", storeProjectButton);
     connect(storeProjectButton, &QToolButton::clicked, m_projectManager,
             &ProjectManager::saveProject);
@@ -101,7 +102,7 @@ void ProjectManagerWidget::setupTreeWidget()
 
     QToolButton* toolButton = new QToolButton(this); // 'this' should be the parent widget
     toolButton->setText(("模型开发器"));
-    toolButton->setIcon(QIcon(":/resources/menu/model.png"));
+    toolButton->setIcon(ThemedIcon::icon(":/resources/menu/concept/view-model.svg"));
     m_uiFrameService->addMenuButton(("视图"), "1", toolButton);
     connect(toolButton, &QToolButton::clicked, toggleAction, &QAction::trigger);
 
@@ -195,7 +196,7 @@ void ProjectManagerWidget::setupSettingWidget()
 
     QToolButton* toolButton = new QToolButton(this); // 'this' should be the parent widget
     toolButton->setText(("设置"));
-    toolButton->setIcon(QIcon(":/resources/menu/settings.png"));
+    toolButton->setIcon(ThemedIcon::icon(":/resources/menu/concept/view-settings.svg"));
     m_uiFrameService->addMenuButton(("视图"), "1", toolButton);
     connect(toolButton, &QToolButton::clicked, toggleAction, &QAction::trigger);
 }

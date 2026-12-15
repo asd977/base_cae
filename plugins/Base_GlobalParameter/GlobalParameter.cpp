@@ -25,6 +25,9 @@ BasePage* GlobalParameter::newGlobalParameterSettingWidget()
 void GlobalParameter::newProject()
 {
     m_node = new ProjectNode("自定义参数");
+    m_node->setData(0, ProjectNode::RoleUuid, m_node->getUuid());
+    m_node->setData(0, ProjectNode::RoleModule, QStringLiteral("GlobalParameter"));
+    m_node->setData(0, ProjectNode::RoleKind, QStringLiteral("GlobalParameterRoot"));
     ProjectManagerService* projectManagerService =
         ServiceRegistry::instance().getService<ProjectManagerService>();
     projectManagerService->addTreeItem(m_node);

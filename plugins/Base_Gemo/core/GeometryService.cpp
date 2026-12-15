@@ -244,3 +244,15 @@ bool GeometryService::recreateSplitPart(const QString& uuid, const QString& name
     return notifyGeometryChanged(
         GeometryCreator::recreateSplitPart(uuid, name, splitUuid, partIndex), uuid);
 }
+
+bool GeometryService::recreateSew(const QString& uuid, const QString& name,
+                                  const QStringList& sourceUuids,
+                                  bool createSolid,
+                                  bool autoTolerance,
+                                  double tolerance,
+                                  QString* summary)
+{
+    return notifyGeometryChanged(
+        GeometryCreator::recreateSew(uuid, name, sourceUuids, createSolid, autoTolerance, tolerance, summary),
+        uuid);
+}

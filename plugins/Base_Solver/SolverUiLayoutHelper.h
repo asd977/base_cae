@@ -1,6 +1,7 @@
 #pragma once
 
 #include <BasePage.h>
+#include <ThemedIcon.h>
 
 #include <QAbstractItemModel>
 #include <QAbstractItemView>
@@ -418,8 +419,20 @@ class ComputeControlsBinder final : public QObject
         const bool computing = m_numericalButton->property("computing").toBool();
         m_numericalButton->setText(computing ? QStringLiteral("停止计算")
                                              : QStringLiteral("数值法计算"));
+        m_numericalButton->setIcon(ThemedIcon::icon(
+            computing ? QStringLiteral(":/resources/actions/act-stop.svg")
+                      : QStringLiteral(":/resources/actions/act-play.svg")));
+        m_numericalButton->setIconSize(QSize(15, 15));
         if (m_standardButton)
+        {
             m_standardButton->setEnabled(!computing);
+            if (m_standardButton->icon().isNull())
+            {
+                m_standardButton->setIcon(
+                    ThemedIcon::icon(QStringLiteral(":/resources/actions/act-check.svg")));
+                m_standardButton->setIconSize(QSize(15, 15));
+            }
+        }
     }
 
     QPointer<QWidget> m_page;
@@ -465,6 +478,7 @@ inline void setupComputeControls(QWidget* page)
     standardButton->setToolTip(QStringLiteral("当前分析暂不支持规范法计算。"));
 
     numericalButton->setProperty("computeMethod", QStringLiteral("numerical"));
+    numericalButton->setProperty("primary", true);
     numericalButton->setText(QStringLiteral("数值法计算"));
 
     if (!replaceWidgetInLayout(page->layout(), numericalButton, panel))

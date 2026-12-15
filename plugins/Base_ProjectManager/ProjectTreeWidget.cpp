@@ -5,6 +5,7 @@
 #include <ContextMenuHub.h>
 #include <EventManager.h>
 #include <PublicConstants.h>
+#include <ThemedIcon.h>
 #include <QHeaderView.h>
 #include <services/UiFrameService.h>
 #include <services/VisualWidgetService.h>
@@ -21,8 +22,11 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPalette>
+#include <QPainter>
 #include <QRegularExpression>
+#include <QStyledItemDelegate>
 #include <QVariant>
+#include <StyleManager.h>
 
 #include "ui_ProjectTreeWidget.h"
 
@@ -35,18 +39,206 @@ QString normalizedPageTitle(QWidget* widget, QTreeWidgetItem* item)
     QString title;
     if (widget)
     {
-        if (auto* header = widget->findChild<QLabel*>(QStringLiteral("pageHeaderLabel")))
-            title = header->text().trimmed();
+        for (const QLatin1String& name : {QLatin1String("pageHeaderLabel"),
+                                          QLatin1String("pageNameLabel"),
+                                          QLatin1String("labelTitle")})
+        {
+            if (auto* header = widget->findChild<QLabel*>(name))
+            {
+                title = header->text().trimmed();
+                if (!title.isEmpty())
+                    break;
+            }
+        }
     }
 
     if (title.isEmpty() && item)
         title = item->text(0).trimmed();
 
-    // Tree items may carry an instance suffix, e.g. 位移约束(3). The dock
-    // describes the task type, while the selected tree row keeps the instance.
+    // Strip redundant " - 管理面板" suffix from dashboard headers and instance counts like (3)
+    if (title.endsWith(QStringLiteral(" - 管理面板")))
+        title.chop(7);
     title.remove(QRegularExpression(QStringLiteral("\\(\\d+\\)$")));
     return title.trimmed();
 }
+
+class ProjectTreeItemDelegate final : public QStyledItemDelegate
+{
+  public:
+    explicit ProjectTreeItemDelegate(QTreeWidget* tree)
+        : QStyledItemDelegate(tree), m_tree(tree)
+    {
+    }
+
+    static int itemDepth(const QModelIndex& index)
+    {
+        int d = 0;
+        for (QModelIndex p = index.parent(); p.isValid(); p = p.parent())
+            ++d;
+        return d;
+    }
+
+    int visibleChildCount(const QModelIndex& index) const
+    {
+        if (!m_tree || !index.isValid())
+            return 0;
+        const int total = index.model() ? index.model()->rowCount(index) : 0;
+        if (total <= 0)
+            return 0;
+        int visible = 0;
+        for (int r = 0; r < total; ++r)
+        {
+            const QModelIndex childIdx = index.model()->index(r, 0, index);
+            if (!m_tree->isRowHidden(r, index))
+                ++visible;
+            Q_UNUSED(childIdx);
+        }
+        return visible;
+    }
+
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option, index);
+        if (!option)
+            return;
+        const int depth = itemDepth(index);
+        if (depth == 0)
+        {
+            option->font.setPointSizeF(11.0);
+            option->font.setWeight(QFont::DemiBold);
+            option->decorationSize = QSize(20, 20);
+        }
+        else if (depth == 1)
+        {
+            option->font.setPointSizeF(10.5);
+            option->font.setWeight(QFont::DemiBold);
+            option->decorationSize = QSize(18, 18);
+        }
+        else
+        {
+            option->font.setPointSizeF(10.0);
+            option->font.setWeight(option->state.testFlag(QStyle::State_Selected)
+                                       ? QFont::DemiBold
+                                       : QFont::Normal);
+            option->decorationSize = QSize(16, 16);
+        }
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        QSize sz = QStyledItemDelegate::sizeHint(option, index);
+        const int depth = itemDepth(index);
+        const int minH = (depth == 0) ? 36 : (depth == 1 ? 32 : 29);
+        sz.setHeight(qMax(minH, sz.height()));
+        return sz;
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override
+    {
+        if (!painter)
+            return;
+
+        const int depth = itemDepth(index);
+        const int count = (depth == 1) ? visibleChildCount(index) : 0;
+
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+
+        // Paint standard item (selection, hover, icon, text) with badge clearance if needed.
+        QStyledItemDelegate::paint(painter, opt, index);
+
+        const QString theme = StyleManager::currentThemeName();
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        if (opt.state.testFlag(QStyle::State_Selected))
+        {
+            // Sleek rounded accent pill anchored along the true left edge of the tree viewport.
+            const QColor accent = (theme == QLatin1String("dark"))   ? QColor(QStringLiteral("#6aa6d1"))
+                                  : (theme == QLatin1String("blue")) ? QColor(QStringLiteral("#1e6bc0"))
+                                                                     : QColor(QStringLiteral("#2f6f9f"));
+            painter->save();
+            if (m_tree && m_tree->viewport())
+                painter->setClipRect(m_tree->viewport()->rect());
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(accent);
+            const QRectF barRect(2.0, option.rect.top() + 5.0, 3.0,
+                                 qMax(12.0, option.rect.height() - 10.0));
+            painter->drawRoundedRect(barRect, 1.5, 1.5);
+            painter->restore();
+        }
+
+        if (depth == 0)
+        {
+            // Subtle full-width bottom anchor rule under the Project Root row.
+            const QColor sep = (theme == QLatin1String("dark"))   ? QColor(QStringLiteral("#3a4550"))
+                               : (theme == QLatin1String("blue")) ? QColor(QStringLiteral("#bfd7ef"))
+                                                                  : QColor(QStringLiteral("#dfe4e8"));
+            painter->save();
+            if (m_tree && m_tree->viewport())
+                painter->setClipRect(m_tree->viewport()->rect());
+            painter->setPen(QPen(sep, 1.0));
+            painter->drawLine(QPointF(10.0, option.rect.bottom() - 0.5),
+                              QPointF(option.rect.right() - 10.0, option.rect.bottom() - 0.5));
+            painter->restore();
+        }
+        else if (depth == 1 && count > 0)
+        {
+            // Whisper-quiet right-aligned child count pill for populated module pillars.
+            const QString badgeText = QString::number(count);
+            QFont badgeFont = opt.font;
+            badgeFont.setPointSizeF(8.5);
+            badgeFont.setWeight(QFont::DemiBold);
+            painter->setFont(badgeFont);
+
+            const QFontMetrics fm(badgeFont);
+            const int pillW = qMax(20, fm.horizontalAdvance(badgeText) + 12);
+            const int pillH = 18;
+            const int rightMargin = 8;
+            const QRect pillRect(option.rect.right() - rightMargin - pillW,
+                                 option.rect.center().y() - pillH / 2, pillW, pillH);
+
+            if (pillRect.left() > option.rect.left() + 80)
+            {
+                const bool selected = opt.state.testFlag(QStyle::State_Selected);
+                QColor pillBg;
+                QColor pillFg;
+                if (theme == QLatin1String("dark"))
+                {
+                    pillBg = selected ? QColor(QStringLiteral("#466a8c"))
+                                      : QColor(QStringLiteral("#323c46"));
+                    pillFg = selected ? QColor(QStringLiteral("#f0f6fb"))
+                                      : QColor(QStringLiteral("#a8bac9"));
+                }
+                else if (theme == QLatin1String("blue"))
+                {
+                    pillBg = selected ? QColor(QStringLiteral("#9ec6ee"))
+                                      : QColor(QStringLiteral("#d6e7f8"));
+                    pillFg = selected ? QColor(QStringLiteral("#0a3261"))
+                                      : QColor(QStringLiteral("#23558a"));
+                }
+                else
+                {
+                    pillBg = selected ? QColor(QStringLiteral("#cedce3"))
+                                      : QColor(QStringLiteral("#edf1f4"));
+                    pillFg = selected ? QColor(QStringLiteral("#1d3e52"))
+                                      : QColor(QStringLiteral("#4a5b68"));
+                }
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(pillBg);
+                painter->drawRoundedRect(QRectF(pillRect), 9.0, 9.0);
+                painter->setPen(pillFg);
+                painter->drawText(pillRect, Qt::AlignCenter, badgeText);
+            }
+        }
+
+        painter->restore();
+    }
+
+  private:
+    QTreeWidget* m_tree = nullptr;
+};
 }
 
 ProjectTreeWidget::ProjectTreeWidget(QWidget* parent)
@@ -91,17 +283,18 @@ void ProjectTreeWidget::applyTreeTheme()
         return;
     }
 
-    m_treeWidget->setIndentation(18);
+    m_treeWidget->setIndentation(20);
     m_treeWidget->setObjectName("projectTreeWidget");
     m_treeWidget->setColumnCount(1);
     m_treeWidget->header()->setVisible(false);
     //    m_treeWidget->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_treeWidget->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_treeWidget->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_treeWidget->setExpandsOnDoubleClick(true);
-    m_treeWidget->setEditTriggers(QAbstractItemView::EditKeyPressed);
+    m_treeWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_treeWidget->setAnimated(false);
-    m_treeWidget->setUniformRowHeights(true);
-    m_treeWidget->setIconSize(QSize(16, 16));
+    m_treeWidget->setUniformRowHeights(false);
+    m_treeWidget->setIconSize(QSize(18, 18));
+    m_treeWidget->setItemDelegate(new ProjectTreeItemDelegate(m_treeWidget));
     m_treeWidget->setRootIsDecorated(true);
     m_treeWidget->setItemsExpandable(true);
     m_treeWidget->setFocusPolicy(Qt::StrongFocus);
@@ -120,6 +313,8 @@ void ProjectTreeWidget::buildDefaultProjectTree(const QString& projectName)
     rootFont.setWeight(QFont::DemiBold);
     m_rootNode->setFont(0, rootFont);
     m_rootNode->setData(0, Qt::UserRole, QVariant::fromValue(m_rootNode));
+    m_rootNode->setData(0, ProjectNode::RoleModule, QStringLiteral("Project"));
+    m_rootNode->setData(0, ProjectNode::RoleKind, QStringLiteral("ProjectRoot"));
     m_treeWidget->addTopLevelItem(m_rootNode);
     m_rootNode->setExpanded(true);
     m_treeWidget->setCurrentItem(m_rootNode);
@@ -219,6 +414,14 @@ void ProjectTreeWidget::ensureSceneVisibleForCurrentNode(QTreeWidgetItem* curren
     if(!visual||!current)return;
     const QString module=resolveNodeModule(current);
     auto* node=dynamic_cast<ProjectNode*>(current);
+    const QString kind = node ? node->data(0, ProjectNode::RoleKind).toString() : QString();
+    // 纯属性/管理类节点不强行切换当前 3D 视口图层（例如看云图时查材料总览或自定义参数）
+    if (module.isEmpty() || module == QLatin1String("Project") ||
+        module == QLatin1String("GlobalParameter") || module == QLatin1String("SurrogateModel") ||
+        (module == QLatin1String("Material") && kind != QLatin1String("MaterialEntry")))
+    {
+        return;
+    }
     if(node&&node->getPage()&&node->getPage()->getWidget()
        &&node->getPage()->getWidget()->property("mesh.ownsScene").toBool())
     {
@@ -284,7 +487,9 @@ void ProjectTreeWidget::contextMenuEvent(QContextMenuEvent* event)
     if (!node)
         return;
 
-    m_treeWidget->setCurrentItem(node);
+    // 仅在点击项不在当前多选集合内时才切换焦点，保留几何/批量操作的多选集合
+    if (!m_treeWidget->selectedItems().contains(node))
+        m_treeWidget->setCurrentItem(node);
 
     QVariantMap ctx;
     ctx["uuid"] = node->data(0, ProjectNode::RoleUuid).toString();
@@ -304,7 +509,9 @@ void ProjectTreeWidget::contextMenuEvent(QContextMenuEvent* event)
     {
         if (!menu.isEmpty())
             menu.addSeparator();
-        renameProjectAction = menu.addAction(QStringLiteral("重命名"));
+        renameProjectAction = menu.addAction(
+            ThemedIcon::icon(QStringLiteral(":/resources/actions/act-rename.svg")),
+            QStringLiteral("重命名"));
     }
 
     if (menu.isEmpty())
@@ -403,6 +610,18 @@ void ProjectTreeWidget::triggerContextMenuShortcut(ProjectNode* node, bool isDel
     ctx.insert("name", node->text(0));
     ctx.insert("projectTreeWidget", QVariant::fromValue(static_cast<QObject*>(this)));
     ContextMenuHub::instance().buildMenu(kScope_ProjectTreeNode, &menu, ctx);
+
+    const QString targetCmdId = isDelete ? QStringLiteral("delete") : QStringLiteral("rename");
+    for (QAction* act : menu.actions())
+    {
+        if (!act || act->isSeparator() || !act->isEnabled() || act->menu())
+            continue;
+        if (act->property("cmdId").toString() == targetCmdId)
+        {
+            act->trigger();
+            return;
+        }
+    }
 
     const QString keyword = isDelete ? QStringLiteral("删除") : QStringLiteral("重命名");
     for (QAction* act : menu.actions())

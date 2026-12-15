@@ -1,5 +1,9 @@
 #include "OutputWidget.h"
 
+#include <EventManager.h>
+#include <PublicConstants.h>
+#include <StyleManager.h>
+#include <ThemedIcon.h>
 #include <QAction>
 #include <QColor>
 #include <QComboBox>
@@ -20,25 +24,30 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
     ui->setupUi(this);
     ui->textEdit->setReadOnly(true);
     ui->textEdit->setUndoRedoEnabled(false);
+    ui->textEdit->setFont(StyleManager::monospaceFont());
     ui->textEdit->document()->setMaximumBlockCount(kMaxStoredEntries);
 
     // Compact filter toolbar at the top of the log panel
     auto* bar = new QWidget(this);
+    bar->setObjectName(QStringLiteral("outputFilterBar"));
+    bar->setAttribute(Qt::WA_StyledBackground, true);
     auto* barLayout = new QHBoxLayout(bar);
-    barLayout->setContentsMargins(4, 3, 4, 3);
-    barLayout->setSpacing(6);
+    barLayout->setContentsMargins(8, 5, 8, 5);
+    barLayout->setSpacing(8);
 
     m_levelFilter = new QComboBox(bar);
     m_levelFilter->addItem(QStringLiteral("全部日志"), 0);
     m_levelFilter->addItem(QStringLiteral("警告与错误"), 1);
     m_levelFilter->addItem(QStringLiteral("仅错误"), 2);
-    m_levelFilter->setFixedWidth(98);
+    m_levelFilter->setMinimumWidth(116);
 
     auto* clearBtn = new QPushButton(QStringLiteral("清空"), bar);
     clearBtn->setObjectName(QStringLiteral("floatingClearBtn"));
+    clearBtn->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/actions/act-clear.svg")));
+    clearBtn->setIconSize(QSize(15, 15));
     clearBtn->setCursor(Qt::PointingHandCursor);
     clearBtn->setToolTip(QStringLiteral("清空日志"));
-    clearBtn->setFixedSize(48, 22);
+    clearBtn->setMinimumSize(70, 26);
 
     barLayout->addWidget(m_levelFilter, 0);
     barLayout->addStretch(1);
@@ -48,6 +57,12 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
     connect(clearBtn, &QPushButton::clicked, this, &OutputWidget::onClearClicked);
     connect(m_levelFilter, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &OutputWidget::rebuildFilteredView);
+    EventManager::instance().registerHandler(
+        PublicConstants::kEventUiThemeChanged, this,
+        [this](const QVariantMap&) {
+            if (!m_entries.isEmpty())
+                rebuildFilteredView();
+        });
 
     // Add right-click context menu to clear log
     ui->textEdit->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -56,7 +71,9 @@ OutputWidget::OutputWidget(QWidget* parent) : QWidget(parent), ui(new Ui::Output
             {
                 QMenu* menu = ui->textEdit->createStandardContextMenu();
                 menu->addSeparator();
-                QAction* clearAct = menu->addAction(QStringLiteral("清空日志"));
+                QAction* clearAct = menu->addAction(
+                    ThemedIcon::icon(QStringLiteral(":/resources/actions/act-clear.svg")),
+                    QStringLiteral("清空日志"));
                 connect(clearAct, &QAction::triggered, this, &OutputWidget::onClearClicked);
                 menu->exec(ui->textEdit->mapToGlobal(pos));
                 delete menu;
@@ -94,13 +111,16 @@ void OutputWidget::appendFormattedLine(const LogEntry& entry)
         cursor.insertBlock();
 
     QTextCharFormat fmt;
+    const bool darkTheme = StyleManager::currentThemeName() == QLatin1String("dark");
     if (entry.level == LogLevel::Error)
     {
-        fmt.setForeground(QColor(211, 47, 47));
+        fmt.setForeground(darkTheme ? QColor(QStringLiteral("#f47979"))
+                                    : QColor(QStringLiteral("#c62828")));
     }
     else if (entry.level == LogLevel::Warning)
     {
-        fmt.setForeground(QColor(196, 108, 12));
+        fmt.setForeground(darkTheme ? QColor(QStringLiteral("#f0b356"))
+                                    : QColor(QStringLiteral("#b45d06")));
     }
     cursor.setCharFormat(fmt);
     cursor.insertText(entry.text);

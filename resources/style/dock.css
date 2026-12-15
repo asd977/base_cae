@@ -22,8 +22,8 @@ ads--CDockAreaTitleBar {
     background: #f6f7f8;
     border: none;
     border-bottom: 1px solid #dce1e4;
-    min-height: 31px;
-    max-height: 31px;
+    min-height: 32px;
+    max-height: 32px;
     padding: 0px;
 }
 
@@ -32,8 +32,8 @@ ads--CDockWidgetTab {
     background: transparent;
     border: none;
     border-bottom: 2px solid transparent;
-    min-height: 29px;
-    max-height: 29px;
+    min-height: 31px;
+    max-height: 31px;
     padding: 0px 13px;
     qproperty-iconSize: 14px 14px;
 }
@@ -54,9 +54,9 @@ ads--CDockWidgetTab QLabel,
 ads--CDockWidgetTab QLabel#dockWidgetTabLabel {
     color: #5d676f;
     background: transparent;
-    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "Segoe UI";
-    font-size: 9pt;
-    font-weight: 500;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "微软雅黑", sans-serif;
+    font-size: 10.5pt;
+    font-weight: 400;
 }
 
 ads--CDockWidgetTab:hover QLabel,

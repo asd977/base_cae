@@ -42,7 +42,7 @@ SlopeExcavationSettings::SlopeExcavationSettings(QWidget* parent) : QWidget(pare
                        "3. 如需加固则配置“开挖面加固” → 4. 点击下方“数值法计算”。"),
         m_content);
     hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color: #5b6775;"));
+    hint->setProperty("secondary", true);
     content->addWidget(hint);
 
     auto* form = new QFormLayout();

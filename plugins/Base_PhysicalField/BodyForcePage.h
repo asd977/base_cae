@@ -5,8 +5,16 @@
 #include "BasePage.h"
 #include "LoadPageState.h"
 
+class QCheckBox;
 class QDoubleSpinBox;
 class QSpinBox;
+class QTimer;
+
+namespace PhysicalFieldUi
+{
+class BoundarySelectionBar;
+}
+
 namespace Ui
 {
 class BodyForcePage;
@@ -36,10 +44,17 @@ class BodyForcePage : public BasePage
 
     // Part3 header 的 II（没有控件则默认 1）
     int ii() const;
+    double fbxValue() const;
+    double fbyValue() const;
+    double fbzValue() const;
 
   private:
+    QString previewPropId() const;
     void setupBatchGroupCombo();
     void refreshGroupCombo();
+    void refreshSelectionSummary();
+    void scheduleArrowPreview();
+    void updateArrowPreview();
     void onDimChanged(int index);
     void onGroupChanged(int index);
 
@@ -48,7 +63,9 @@ class BodyForcePage : public BasePage
     QDoubleSpinBox* m_fbx = nullptr;
     QDoubleSpinBox* m_fby = nullptr;
     QDoubleSpinBox* m_fbz = nullptr;
-
-    // UI 里如果你加了 spinII，就会自动拾取；否则为 nullptr，默认 1
     QSpinBox* m_ii = nullptr;
+    PhysicalFieldUi::BoundarySelectionBar* m_selectionBar = nullptr;
+    QCheckBox* m_showPreviewCheckBox = nullptr;
+    QTimer* m_previewTimer = nullptr;
+    bool m_pageActive = false;
 };

@@ -20,13 +20,18 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QDoubleValidator>
 #include <QFile>
 #include <QJsonArray>
+#include <QLabel>
 #include <QLocale>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSet>
+#include <QSignalBlocker>
+#include <QStyle>
 #include <QTextStream>
+#include <StyleManager.h>
 
 #include "ui_GeoStressOuterForcePage.h"
 
@@ -218,6 +223,46 @@ GeoStressOuterForcePage::GeoStressOuterForcePage(QWidget* parent)
     Q_UNUSED(parent);
     ui->setupUi(this);
     SolverUiLayoutHelper::polishPage(this);
+    ui->pickHintLabel->setWordWrap(true);
+    ui->pickHintLabel->setProperty("secondary", true);
+    ui->forceHintLabel->setWordWrap(true);
+    ui->forceHintLabel->setProperty("secondary", true);
+
+    m_selectionSummaryLabel = new QLabel(QStringLiteral("尚未选择边界"), this);
+    m_selectionSummaryLabel->setWordWrap(true);
+    m_selectionSummaryLabel->setProperty("secondary", true);
+    if (ui->selectionLayout)
+        ui->selectionLayout->insertWidget(0, m_selectionSummaryLabel);
+
+    auto attachForceValidator = [](QLineEdit* edit)
+    {
+        if (!edit)
+            return;
+        auto* validator = new QDoubleValidator(edit);
+        validator->setNotation(QDoubleValidator::ScientificNotation);
+        QLocale cLocale = QLocale::c();
+        cLocale.setNumberOptions(QLocale::RejectGroupSeparator);
+        validator->setLocale(cLocale);
+        edit->setValidator(validator);
+        QObject::connect(edit, &QLineEdit::textChanged, edit,
+                         [edit](const QString& text)
+                         {
+                             const QString trimmed = text.trimmed();
+                             bool ok = true;
+                             double v = 0.0;
+                             if (!trimmed.isEmpty())
+                                 v = QLocale::c().toDouble(trimmed, &ok);
+                             const bool valid = ok && std::isfinite(v);
+                             StyleManager::setStatusTone(
+                                 edit, valid ? QString() : QStringLiteral("error"));
+                             edit->setToolTip(
+                                 valid ? QString()
+                                       : QStringLiteral("请输入有效数值（支持科学计数法，如 1e5）。"));
+                         });
+    };
+    attachForceValidator(ui->fxEdit);
+    attachForceValidator(ui->fyEdit);
+    attachForceValidator(ui->fzEdit);
 
     connect(ui->clearButton, &QPushButton::clicked, this, &GeoStressOuterForcePage::onClearClicked);
     connect(ui->batchAddButton, &QPushButton::clicked, this,
@@ -225,7 +270,29 @@ GeoStressOuterForcePage::GeoStressOuterForcePage(QWidget* parent)
     connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
             [this](bool on)
             {
-                PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, on);
+                PickManager& pm = PickManager::instance();
+                if (on)
+                {
+                    pm.updateStructure();
+                    pm.activate(pickDomain(), m_uuid, currentPickMode());
+                }
+                pm.setClickPickEnabled(pickDomain(), m_uuid, on);
+            });
+    connect(&PickManager::instance(), &PickManager::selectionChanged, this,
+            [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
+            {
+                if (domain == pickDomain() && uuid == m_uuid && mode == currentPickMode())
+                    refreshSelectionSummary();
+            });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain == pickDomain() && uuid == m_uuid && ui->pickEnableCheckBox &&
+                    ui->pickEnableCheckBox->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(ui->pickEnableCheckBox);
+                    ui->pickEnableCheckBox->setChecked(enabled);
+                }
             });
     connect(ui->groupCombo, &CustomComboBox::itemHovered, this,
             &GeoStressOuterForcePage::onGroupHovered);
@@ -250,18 +317,51 @@ QString GeoStressOuterForcePage::pickDomain() const
 
 void GeoStressOuterForcePage::beforeLoad()
 {
-    PickManager::instance().activate(pickDomain(), m_uuid, currentPickMode());
+    PickManager& pm = PickManager::instance();
+    pm.updateStructure();
+    pm.activate(pickDomain(), m_uuid, currentPickMode());
     if (ui->pickEnableCheckBox)
         ui->pickEnableCheckBox->setChecked(false);
-    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
+    pm.setClickPickEnabled(pickDomain(), m_uuid, false);
     refreshGroupCombo();
+    refreshSelectionSummary();
 }
 
 void GeoStressOuterForcePage::beforeUnload()
 {
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
-    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, true);
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().deactivate(pickDomain(), m_uuid, currentPickMode());
+}
+
+int GeoStressOuterForcePage::selectionCount() const
+{
+    const PickMode mode = currentPickMode();
+    PickManager& pm = PickManager::instance();
+    return pm.getIdList(pickDomain(), m_uuid, mode, GridKind::Solid).size() +
+           pm.getIdList(pickDomain(), m_uuid, mode, GridKind::Line).size();
+}
+
+void GeoStressOuterForcePage::refreshSelectionSummary()
+{
+    const PickMode mode = currentPickMode();
+    const int count = selectionCount();
+    const QString unit = (mode == PickMode::Face) ? QStringLiteral("个网格面")
+                                                  : QStringLiteral("条网格边");
+    const QString noun = (mode == PickMode::Face) ? QStringLiteral("网格面")
+                                                  : QStringLiteral("网格边");
+    if (m_selectionSummaryLabel)
+    {
+        m_selectionSummaryLabel->setText(
+            count > 0 ? QStringLiteral("已选择 %1 %2").arg(count).arg(unit)
+                      : QStringLiteral("尚未选择%1").arg(noun));
+        m_selectionSummaryLabel->setProperty("secondary", count == 0);
+        m_selectionSummaryLabel->style()->unpolish(m_selectionSummaryLabel);
+        m_selectionSummaryLabel->style()->polish(m_selectionSummaryLabel);
+    }
+    if (ui->clearButton)
+        ui->clearButton->setEnabled(count > 0);
+    emit selectionCountChanged(count);
 }
 
 QJsonObject GeoStressOuterForcePage::saveJson()
@@ -576,12 +676,8 @@ void GeoStressOuterForcePage::refreshGroupCombo()
     const bool selectFaces = currentPickMode() == PickMode::Face;
     ui->selectionGroup->setTitle(selectFaces ? QStringLiteral("网格面选择")
                                               : QStringLiteral("网格边选择"));
-    ui->pickHintLabel->setText(
-        selectFaces
-            ? QStringLiteral("提示：Shift 框选网格面，Ctrl 取消选择。")
-            : QStringLiteral("提示：Shift 框选网格边，Ctrl 取消选择。"));
-    ui->pickEnableCheckBox->setText(selectFaces ? QStringLiteral("开启面点选")
-                                                 : QStringLiteral("开启边点选"));
+    ui->pickHintLabel->setText(QStringLiteral("Shift 拖拽框选，Ctrl 拖拽取消选择"));
+    ui->pickEnableCheckBox->setText(QStringLiteral("开启点选"));
     if (ui->fzEdit)
     {
         ui->fzEdit->setEnabled(selectFaces && ui->fxEdit && ui->fxEdit->isEnabled());
@@ -605,4 +701,11 @@ void GeoStressOuterForcePage::refreshGroupCombo()
         ui->groupCombo->addItem(boundaryDisplayText(meshSvc, set), QVariant::fromValue(set.key));
     }
     ui->groupCombo->blockSignals(false);
+    const bool hasGroups = ui->groupCombo->count() > 0;
+    ui->groupCombo->setEnabled(hasGroups);
+    if (ui->batchAddButton)
+        ui->batchAddButton->setEnabled(hasGroups);
+    ui->groupCombo->setToolTip(
+        hasGroups ? QStringLiteral("选择边界分组后点击“添加分组”")
+                  : QStringLiteral("当前维度没有可用边界分组"));
 }

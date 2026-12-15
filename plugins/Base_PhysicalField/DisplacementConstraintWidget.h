@@ -21,6 +21,7 @@ class vtkIntArray;
 class QDoubleSpinBox;
 class QComboBox;
 class QLabel;
+class QPushButton;
 
 class vtkAssembly;
 class vtkOrientationMarkerWidget;
@@ -90,6 +91,7 @@ class DisplacementConstraintWidget : public BasePage
     QLabel* m_rotationLabel=nullptr;
     QComboBox* m_rotation=nullptr;
     QDoubleSpinBox* m_rotationValue=nullptr;
+    QPushButton* m_clearSelectionBtn = nullptr;
     bool m_coordinateRangeLoaded = false;
     bool m_constraintPageActive = false;
     VisualWidgetService* m_visual = nullptr;

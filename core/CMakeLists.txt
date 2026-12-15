@@ -39,6 +39,7 @@ target_link_libraries(core
         Qt6::Core
         Qt6::Gui
         Qt6::Widgets
+        Qt6::Svg
         CAE::VTK
 )
 

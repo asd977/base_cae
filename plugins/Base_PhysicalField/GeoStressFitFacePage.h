@@ -8,6 +8,8 @@
 
 class QCheckBox;
 class QLabel;
+class QPushButton;
+class QTimer;
 
 namespace Ui
 {
@@ -27,6 +29,7 @@ class GeoStressFitFacePage : public BasePage
 
     // -------- Part2 参数读取 --------
     QString fname() const;
+    QString fnameForExport() const;
     int idir() const; // 1/2/3
     double height() const;
     double rou() const;
@@ -50,11 +53,17 @@ class GeoStressFitFacePage : public BasePage
     Ui::GeoStressFitFacePage* ui = nullptr;
     PickMode m_activeMode = PickMode::Edge; // 记录 unload 时用哪个 mode deactivate
     QCheckBox* m_wholeFaceCheckBox = nullptr;
+    QCheckBox* m_showPreviewCheckBox = nullptr;
     QLabel* m_selectionStatusLabel = nullptr;
+    QPushButton* m_clearSelectionBtn = nullptr;
+    QTimer* m_previewTimer = nullptr;
+    bool m_pageActive = false;
 
     PickMode decidePickMode() const;
+    QString previewPropId() const;
     void ensureDefaultPickTarget();
-    QString fnameForExport() const;
     void refreshGroupCombo();
     void refreshSelectionSummary();
+    void scheduleArrowPreview();
+    void updateArrowPreview();
 };

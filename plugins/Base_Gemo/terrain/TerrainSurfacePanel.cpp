@@ -10,6 +10,8 @@
 #include <services/PreProcessingService.h>
 #include <services/ProjectManagerService.h>
 #include <ServiceRegistry.h>
+#include <StyleManager.h>
+#include <ThemedIcon.h>
 #include <services/VisualWidgetService.h>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -85,11 +87,14 @@ TerrainSurfacePanel::TerrainSurfacePanel(QWidget* parent)
     auto* layout = new QVBoxLayout(this);
 
     auto* title = new QLabel(tr("等高线生成地形面"), this);
-    title->setStyleSheet("font-weight:600; font-size: 13px;");
+    title->setObjectName(QStringLiteral("pageHeaderLabel"));
+    title->setVisible(false);
     layout->addWidget(title);
 
     auto* import = new QPushButton(tr("导入等高线 DXF"), this);
     import->setObjectName("importContoursButton");
+    import->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/menu/minimal/import.svg")));
+    import->setIconSize(QSize(16, 16));
     layout->addWidget(import);
 
     m_table = new QTableWidget(this);
@@ -209,6 +214,7 @@ TerrainSurfacePanel::TerrainSurfacePanel(QWidget* parent)
     auto* generateButton = new QPushButton(tr("构建三维地质体 / 地形面"), this);
     m_generateButton = generateButton;
     generateButton->setObjectName("buildTerrainButton");
+    generateButton->setProperty("primary", true);
     layout->addWidget(generateButton);
 
     auto* displayRow = new QHBoxLayout;
@@ -342,7 +348,7 @@ void TerrainSurfacePanel::updateGridStats()
     if (spacing <= 0.001 || dx <= 0 || dy <= 0)
     {
         m_gridStatsLabel->setText(tr("方网规格: 范围或间距无效"));
-        m_gridStatsLabel->setStyleSheet("color: #d9534f;");
+        StyleManager::setStatusTone(m_gridStatsLabel, QStringLiteral("warn"));
         return;
     }
 
@@ -356,12 +362,12 @@ void TerrainSurfacePanel::updateGridStats()
     if (total > 2500000)
     {
         m_gridStatsLabel->setText(tr("方网规格: %1 (超出 250 万限制，请增大间距)").arg(dimensions));
-        m_gridStatsLabel->setStyleSheet("color: #d9534f; font-weight: bold;");
+        StyleManager::setStatusTone(m_gridStatsLabel, QStringLiteral("error"));
     }
     else
     {
         m_gridStatsLabel->setText(tr("方网规格: %1").arg(dimensions));
-        m_gridStatsLabel->setStyleSheet("color: #2e7d32;");
+        StyleManager::setStatusTone(m_gridStatsLabel, QStringLiteral("ok"));
     }
 }
 

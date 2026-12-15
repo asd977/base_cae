@@ -1,7 +1,11 @@
-<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-  <rect x="12" y="12" width="40" height="40" rx="6" fill="none" stroke="#2F3A4A" stroke-width="4"/>
-  <path d="M22 10 L12 10 L12 20" fill="none" stroke="#2F3A4A" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M42 10 L52 10 L52 20" fill="none" stroke="#2F3A4A" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M22 54 L12 54 L12 44" fill="none" stroke="#2F3A4A" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M42 54 L52 54 L52 44" fill="none" stroke="#2F3A4A" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M2.6 6.4V3.4C2.6 2.95 2.95 2.6 3.4 2.6H6.4" stroke="#1A3554" stroke-width="1.5"/>
+  <path d="M13.6 2.6H16.6C17.05 2.6 17.4 2.95 17.4 3.4V6.4" stroke="#1A3554" stroke-width="1.5"/>
+  <path d="M17.4 13.6V16.6C17.4 17.05 17.05 17.4 16.6 17.4H13.6" stroke="#1A3554" stroke-width="1.5"/>
+  <path d="M6.4 17.4H3.4C2.95 17.4 2.6 17.05 2.6 16.6V13.6" stroke="#1A3554" stroke-width="1.5"/>
+  <polygon points="10,5.5 14,7.7 10,9.9 6,7.7" fill="#F8FBFF"/>
+  <polygon points="6,7.7 10,9.9 10,14.5 6,12.3" fill="#E8F1FA"/>
+  <polygon points="10,9.9 14,7.7 14,12.3 10,14.5" fill="#3B82D6"/>
+  <polygon points="10,5.5 14,7.7 14,12.3 10,14.5 6,12.3 6,7.7" stroke="#1E64A8" stroke-width="1.25"/>
+  <path d="M6 7.7L10 9.9L14 7.7M10 9.9V14.5" stroke="#1E64A8" stroke-width="1.05"/>
 </svg>

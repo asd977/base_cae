@@ -2,8 +2,10 @@
 #include <ContextMenuHub.h>
 #include <EventManager.h>
 #include <PublicConstants.h>
+#include <ThemedIcon.h>
 #include <QCoreApplication>
 #include <QMenu>
+#include <QTimer>
 #include <QTreeWidget>
 
 DashboardPage::DashboardPage(ProjectNode* node, QWidget* parent)
@@ -35,32 +37,41 @@ DashboardPage::DashboardPage(ProjectNode* node, QWidget* parent)
     m_scrollArea->setWidget(m_scrollContainer);
 
     m_scrollLayout = new QVBoxLayout(m_scrollContainer);
-    m_scrollLayout->setContentsMargins(9, 9, 9, 9);
-    m_scrollLayout->setSpacing(9);
+    m_scrollLayout->setContentsMargins(10, 10, 10, 10);
+    m_scrollLayout->setSpacing(10);
 
     // Group 1: Quick Actions (Standard QGroupBox)
     m_actionsGroup = new QGroupBox("快速操作", m_scrollContainer);
     m_actionsLayout = new QGridLayout(m_actionsGroup);
-    m_actionsLayout->setContentsMargins(9, 9, 9, 9);
-    m_actionsLayout->setSpacing(6);
+    m_actionsLayout->setContentsMargins(0, 2, 0, 2);
+    m_actionsLayout->setSpacing(8);
     m_scrollLayout->addWidget(m_actionsGroup);
 
     // Group 2: Child Items (Standard QGroupBox)
     m_childrenGroup = new QGroupBox("子项列表", m_scrollContainer);
+    m_childrenGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
     m_childrenLayout = new QVBoxLayout(m_childrenGroup);
-    m_childrenLayout->setContentsMargins(9, 9, 9, 9);
-    m_childrenLayout->setSpacing(6);
+    m_childrenLayout->setContentsMargins(0, 2, 0, 0);
+    m_childrenLayout->setSpacing(4);
+    m_childrenLayout->setAlignment(Qt::AlignTop);
 
     m_placeholderLabel = new QLabel("暂无子节点，请使用上方按钮或右键菜单创建。", m_childrenGroup);
+    m_placeholderLabel->setProperty("secondary", true);
     m_childrenLayout->addWidget(m_placeholderLabel);
 
     m_childrenList = new QListWidget(m_childrenGroup);
+    m_childrenList->setObjectName(QStringLiteral("dashboardModuleList"));
+    m_childrenList->setFrameShape(QFrame::NoFrame);
+    m_childrenList->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_childrenList->setIconSize(QSize(18, 18));
+    m_childrenList->setSpacing(2);
     m_childrenLayout->addWidget(m_childrenList);
     m_scrollLayout->addWidget(m_childrenGroup);
 
     m_scrollLayout->addStretch();
 
     connect(m_childrenList, &QListWidget::itemDoubleClicked, this, &DashboardPage::onChildDoubleClicked);
+    ensureTreeModelConnected();
 }
 
 DashboardPage::~DashboardPage()
@@ -70,8 +81,35 @@ DashboardPage::~DashboardPage()
     }
 }
 
+void DashboardPage::ensureTreeModelConnected()
+{
+    if (!m_node || !m_node->treeWidget())
+        return;
+    QAbstractItemModel* model = m_node->treeWidget()->model();
+    if (!model || m_watchedModel == model)
+        return;
+    m_watchedModel = model;
+    connect(model, &QAbstractItemModel::rowsInserted, this, [this]() { scheduleRefresh(); });
+    connect(model, &QAbstractItemModel::rowsRemoved, this, [this]() { scheduleRefresh(); });
+    connect(model, &QAbstractItemModel::dataChanged, this, [this]() { scheduleRefresh(); });
+    connect(model, &QAbstractItemModel::modelReset, this, [this]() { scheduleRefresh(); });
+}
+
+void DashboardPage::scheduleRefresh()
+{
+    if (m_refreshQueued || !m_node)
+        return;
+    m_refreshQueued = true;
+    QTimer::singleShot(0, this, [this]() {
+        m_refreshQueued = false;
+        if (m_node)
+            refreshDashboard();
+    });
+}
+
 void DashboardPage::beforeLoad()
 {
+    ensureTreeModelConnected();
     refreshDashboard();
 }
 
@@ -130,7 +168,9 @@ void DashboardPage::refreshDashboard()
 
         for (const auto& info : manualActions) {
             QPushButton* btn = new QPushButton(info.text, m_scrollContainer);
-            btn->setIcon(QIcon(info.iconPath));
+            btn->setIcon(ThemedIcon::icon(info.iconPath));
+            btn->setIconSize(QSize(18, 18));
+            btn->setMinimumHeight(32);
             btn->setCursor(Qt::PointingHandCursor);
             connect(btn, &QPushButton::clicked, this, [this, info]() {
                 EventManager::instance().sendEvent(info.event);
@@ -169,11 +209,14 @@ void DashboardPage::refreshDashboard()
             QPushButton* btn = new QPushButton(act->text(), m_scrollContainer);
             if (!act->icon().isNull()) {
                 btn->setIcon(act->icon());
+                btn->setIconSize(QSize(18, 18));
             }
+            btn->setMinimumHeight(32);
             btn->setCursor(Qt::PointingHandCursor);
             if (QMenu* subMenu = act->menu()) {
                 subMenu->setParent(btn, subMenu->windowFlags());
                 btn->setMenu(subMenu);
+                btn->setProperty("hasMenu", true);
             } else {
                 connect(btn, &QPushButton::clicked, act, &QAction::trigger);
             }
@@ -194,29 +237,36 @@ void DashboardPage::refreshDashboard()
         }
     }
 
-    // 2. Refresh Child List
+    // 2. Refresh Child List (filtering out hidden conditional items so the overview always matches the tree)
+    m_childrenGroup->setTitle(isProjectRoot ? QStringLiteral("工程模块概览") : QStringLiteral("子项列表"));
     m_childrenList->clear();
+    int visibleCount = 0;
     const int childCount = m_node->childCount();
-    if (childCount == 0) {
+    for (int i = 0; i < childCount; ++i) {
+        auto* childNode = dynamic_cast<ProjectNode*>(m_node->child(i));
+        if (!childNode || childNode->isHidden()) continue;
+
+        QListWidgetItem* listItem = new QListWidgetItem(m_childrenList);
+        listItem->setText(childNode->text(0));
+        listItem->setSizeHint(QSize(0, 30));
+
+        QIcon icon = childNode->icon(0);
+        if (icon.isNull()) {
+            icon = ThemedIcon::icon(":/resources/tree/tree-task.svg");
+        }
+        listItem->setIcon(icon);
+        listItem->setData(Qt::UserRole, QVariant::fromValue(childNode));
+        m_childrenList->addItem(listItem);
+        ++visibleCount;
+    }
+
+    if (visibleCount == 0) {
         m_placeholderLabel->show();
         m_childrenList->hide();
     } else {
         m_placeholderLabel->hide();
         m_childrenList->show();
-        for (int i = 0; i < childCount; ++i) {
-            auto* childNode = dynamic_cast<ProjectNode*>(m_node->child(i));
-            if (!childNode) continue;
-
-            QListWidgetItem* listItem = new QListWidgetItem(m_childrenList);
-            listItem->setText(childNode->text(0));
-            
-            QIcon icon = childNode->icon(0);
-            if (icon.isNull()) {
-                icon = QIcon(":/resources/icon/geom-unused.svg");
-            }
-            listItem->setIcon(icon);
-            listItem->setData(Qt::UserRole, QVariant::fromValue(childNode));
-            m_childrenList->addItem(listItem);
-        }
+        const int fitHeight = qBound(42, visibleCount * 34 + 8, 320);
+        m_childrenList->setFixedHeight(fitHeight);
     }
 }

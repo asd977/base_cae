@@ -16,6 +16,8 @@
 #include <vtkTextProperty.h>
 #include <vtkActor.h>
 #include <vtkArrowSource.h>
+#include <vtkBillboardTextActor3D.h>
+#include <vtkCamera.h>
 #include <vtkCell.h>
 #include <vtkCellData.h>
 #include <vtkDataArray.h>
@@ -24,8 +26,10 @@
 #include <vtkIdList.h>
 #include <vtkMath.h>
 #include <vtkMatrix4x4.h>
+#include <vtkTextActor.h>
 #include <vtkTransform.h>
 #include <vtkTransformPolyDataFilter.h>
+#include <vtkTriangleFilter.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkCellArray.h>
 #include <vtkPoints.h>
@@ -33,10 +37,14 @@
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 
+#include <QCursor>
 #include <QDebug>
 #include <QCheckBox>
+#include <QFileDialog>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
+#include <QMessageBox>
 #include <cmath>
 #include <limits>
 #include <QHash>
@@ -201,7 +209,7 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         root->setContentsMargins(10, 10, 10, 10);
         root->setSpacing(8);
 
-        auto* resultGroup = new QGroupBox(QStringLiteral("结果"), this);
+        auto* resultGroup = new QGroupBox(QStringLiteral("计算结果"), this);
         auto* resultForm = new QFormLayout(resultGroup);
         resultForm->setContentsMargins(10, 8, 10, 8);
         resultForm->setHorizontalSpacing(10);
@@ -213,40 +221,85 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         factorFont.setPointSize(factorFont.pointSize() + 3);
         m_factorLabel->setFont(factorFont);
         m_methodLabel = new QLabel(QStringLiteral("—"), resultGroup);
-        m_circleLabel = new QLabel(QStringLiteral("—"), resultGroup);
-        m_circleLabel->setWordWrap(true);
+        m_centerLabel = new QLabel(QStringLiteral("—"), resultGroup);
+        m_radiusLabel = new QLabel(QStringLiteral("—"), resultGroup);
+        m_endpointsLabel = new QLabel(QStringLiteral("—"), resultGroup);
+        m_endpointsLabel->setWordWrap(true);
+        m_sarmaKcLabel = new QLabel(QStringLiteral("—"), resultGroup);
 
         resultForm->addRow(QStringLiteral("安全系数"), m_factorLabel);
-        resultForm->addRow(QStringLiteral("方法"), m_methodLabel);
-        resultForm->addRow(QStringLiteral("临界滑弧"), m_circleLabel);
+        resultForm->addRow(QStringLiteral("计算方法"), m_methodLabel);
+        resultForm->addRow(QStringLiteral("临界圆心"), m_centerLabel);
+        resultForm->addRow(QStringLiteral("临界半径"), m_radiusLabel);
+        resultForm->addRow(QStringLiteral("滑弧端点"), m_endpointsLabel);
+        resultForm->addRow(QStringLiteral("临界地震系数"), m_sarmaKcLabel);
+        m_resultForm = resultForm;
+        m_resultForm->setRowVisible(m_sarmaKcLabel, false);
         root->addWidget(resultGroup);
 
-        auto* displayGroup = new QGroupBox(QStringLiteral("显示控制"), this);
-        auto* displayLayout = new QHBoxLayout(displayGroup);
-        displayLayout->setContentsMargins(10, 6, 10, 6);
-        displayLayout->setSpacing(12);
+        auto* displayGroup = new QGroupBox(QStringLiteral("图面显示"), this);
+        auto* displayGrid = new QGridLayout(displayGroup);
+        displayGrid->setContentsMargins(10, 8, 10, 8);
+        displayGrid->setHorizontalSpacing(10);
+        displayGrid->setVerticalSpacing(6);
 
         m_showBodyCheck = new QCheckBox(QStringLiteral("滑体区域"), displayGroup);
         m_showOutlineCheck = new QCheckBox(QStringLiteral("边坡断面"), displayGroup);
         m_showArcCheck = new QCheckBox(QStringLiteral("临界滑弧"), displayGroup);
-        for (QCheckBox* check : {m_showBodyCheck, m_showOutlineCheck, m_showArcCheck})
+        m_showCircleCheck = new QCheckBox(QStringLiteral("圆心与半径"), displayGroup);
+        m_showSlicesCheck = new QCheckBox(QStringLiteral("条分示意线"), displayGroup);
+        m_showAnnotationCheck = new QCheckBox(QStringLiteral("图面参数标注"), displayGroup);
+        m_showContextLinesCheck = new QCheckBox(QStringLiteral("土层/水位线"), displayGroup);
+        m_showScaleAxesCheck = new QCheckBox(QStringLiteral("坐标标尺"), displayGroup);
+
+        m_showBodyCheck->setChecked(true);
+        m_showOutlineCheck->setChecked(true);
+        m_showArcCheck->setChecked(true);
+        m_showCircleCheck->setChecked(true);
+        m_showSlicesCheck->setChecked(true);
+        m_showAnnotationCheck->setChecked(true);
+        m_showContextLinesCheck->setChecked(true);
+        m_showScaleAxesCheck->setChecked(false);
+
+        displayGrid->addWidget(m_showBodyCheck, 0, 0);
+        displayGrid->addWidget(m_showOutlineCheck, 0, 1);
+        displayGrid->addWidget(m_showArcCheck, 1, 0);
+        displayGrid->addWidget(m_showCircleCheck, 1, 1);
+        displayGrid->addWidget(m_showSlicesCheck, 2, 0);
+        displayGrid->addWidget(m_showAnnotationCheck, 2, 1);
+        displayGrid->addWidget(m_showContextLinesCheck, 3, 0);
+        displayGrid->addWidget(m_showScaleAxesCheck, 3, 1);
+
+        for (QCheckBox* check : {m_showBodyCheck, m_showOutlineCheck, m_showArcCheck,
+                                 m_showCircleCheck, m_showSlicesCheck, m_showAnnotationCheck,
+                                 m_showContextLinesCheck})
         {
-            check->setChecked(true);
             QObject::connect(check, &QCheckBox::toggled, this,
                              [this](bool) { applyVisibility(); });
-            displayLayout->addWidget(check);
         }
-        displayLayout->addStretch();
+        QObject::connect(m_showScaleAxesCheck, &QCheckBox::toggled, this,
+                         [this](bool checked)
+                         {
+                             if (m_visualService && property("postDisplayActive").toBool())
+                                 m_visualService->set2DScaleAxesVisible(checked, true);
+                         });
         root->addWidget(displayGroup);
 
         auto* tools = new QHBoxLayout();
         tools->setSpacing(6);
+        m_resetViewButton = new QPushButton(QStringLiteral("复位视图"), this);
+        m_exportImageButton = new QPushButton(QStringLiteral("导出图片"), this);
         m_openDirectoryButton = new QPushButton(QStringLiteral("结果目录"), this);
+        tools->addWidget(m_resetViewButton);
+        tools->addWidget(m_exportImageButton);
         tools->addStretch();
         tools->addWidget(m_openDirectoryButton);
         root->addLayout(tools);
         root->addStretch();
 
+        QObject::connect(m_resetViewButton, &QPushButton::clicked, this, [this]() { fitView(); });
+        QObject::connect(m_exportImageButton, &QPushButton::clicked, this,
+                         [this]() { exportImage(this); });
         QObject::connect(m_openDirectoryButton, &QPushButton::clicked, this,
                          [this]() { openResultDirectory(); });
     }
@@ -282,11 +335,28 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
     {
         if (!m_visualService)
             m_visualService = ServiceRegistry::instance().getService<VisualWidgetService>();
-        if (m_visualService && m_visualService->renderer())
+        if (!m_visualService || !m_visualService->renderer())
+            return;
+        vtkRenderer* renderer = m_visualService->renderer();
+        if (vtkCamera* camera = renderer->GetActiveCamera())
         {
-            m_visualService->renderer()->ResetCamera();
-            m_visualService->render();
+            camera->SetPosition(0.0, 0.0, 1.0);
+            camera->SetFocalPoint(0.0, 0.0, 0.0);
+            camera->SetViewUp(0.0, 1.0, 0.0);
+            camera->ParallelProjectionOn();
         }
+        renderer->ResetCamera();
+        if (vtkCamera* camera = renderer->GetActiveCamera())
+            camera->SetParallelScale(camera->GetParallelScale() * 1.16);
+        renderer->ResetCameraClippingRange();
+        m_visualService->render();
+    }
+
+    bool exportImage(QWidget* parent = nullptr)
+    {
+        if (!m_visualService)
+            m_visualService = ServiceRegistry::instance().getService<VisualWidgetService>();
+        return m_visualService && m_visualService->exportHighResViewImage(parent ? parent : this);
     }
 
     void openResultDirectory()
@@ -307,7 +377,15 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
             {QStringLiteral("horizontal_maximum"), m_horizontalMaximum},
             {QStringLiteral("show_body"), m_showBodyCheck ? m_showBodyCheck->isChecked() : true},
             {QStringLiteral("show_outline"), m_showOutlineCheck ? m_showOutlineCheck->isChecked() : true},
-            {QStringLiteral("show_arc"), m_showArcCheck ? m_showArcCheck->isChecked() : true}};
+            {QStringLiteral("show_arc"), m_showArcCheck ? m_showArcCheck->isChecked() : true},
+            {QStringLiteral("show_circle"), m_showCircleCheck ? m_showCircleCheck->isChecked() : true},
+            {QStringLiteral("show_slices"), m_showSlicesCheck ? m_showSlicesCheck->isChecked() : true},
+            {QStringLiteral("show_annotation"),
+             m_showAnnotationCheck ? m_showAnnotationCheck->isChecked() : true},
+            {QStringLiteral("show_context_lines"),
+             m_showContextLinesCheck ? m_showContextLinesCheck->isChecked() : true},
+            {QStringLiteral("show_scale_axes"),
+             m_showScaleAxesCheck ? m_showScaleAxesCheck->isChecked() : false}};
     }
 
     void loadJson(const QJsonObject& object) override
@@ -325,6 +403,19 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
             m_showOutlineCheck->setChecked(object.value(QStringLiteral("show_outline")).toBool(true));
         if (m_showArcCheck)
             m_showArcCheck->setChecked(object.value(QStringLiteral("show_arc")).toBool(true));
+        if (m_showCircleCheck)
+            m_showCircleCheck->setChecked(object.value(QStringLiteral("show_circle")).toBool(true));
+        if (m_showSlicesCheck)
+            m_showSlicesCheck->setChecked(object.value(QStringLiteral("show_slices")).toBool(true));
+        if (m_showAnnotationCheck)
+            m_showAnnotationCheck->setChecked(
+                object.value(QStringLiteral("show_annotation")).toBool(true));
+        if (m_showContextLinesCheck)
+            m_showContextLinesCheck->setChecked(
+                object.value(QStringLiteral("show_context_lines")).toBool(true));
+        if (m_showScaleAxesCheck)
+            m_showScaleAxesCheck->setChecked(
+                object.value(QStringLiteral("show_scale_axes")).toBool(false));
         loadResult();
     }
 
@@ -335,9 +426,16 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         if (!m_visualService)
             m_visualService = ServiceRegistry::instance().getService<VisualWidgetService>();
         if (m_visualService)
+        {
+            save3DCameraState();
             showPostProcessingOnly(m_visualService, false);
+            m_visualService->setParallelProjection(true, false);
+            m_visualService->set2DInteractionLocked(true);
+        }
         loadResult();
         displayPlot(true);
+        if (m_visualService && m_showScaleAxesCheck)
+            m_visualService->set2DScaleAxesVisible(m_showScaleAxesCheck->isChecked(), true);
     }
 
     void beforeUnload() override
@@ -346,9 +444,63 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         setPostViewActive(false);
         clearPostDisplayContext();
         removeActors();
+        if (m_visualService)
+        {
+            m_visualService->set2DScaleAxesVisible(false, false);
+            m_visualService->set2DInteractionLocked(false);
+            restore3DCameraState();
+            m_visualService->render();
+        }
     }
 
   private:
+    struct CaseDatOverlay
+    {
+        QVector<QPair<QPointF, QPointF>> strataSegments;
+        QVector<QPair<QPointF, QPointF>> phreaticSegments;
+        double outsideWaterLevel{9999.0};
+        bool hasOutsideWater{false};
+    };
+
+    static QString yaHeiFontFile()
+    {
+#ifdef Q_OS_WIN
+        const QString fontDir =
+            QDir(qEnvironmentVariable("WINDIR", QStringLiteral("C:/Windows"))).filePath("Fonts");
+        for (const QString& name :
+             {QStringLiteral("msyh.ttc"), QStringLiteral("msyh.ttf"), QStringLiteral("msyhui.ttf")})
+        {
+            const QString path = QDir(fontDir).filePath(name);
+            if (QFileInfo::exists(path))
+                return path;
+        }
+#endif
+        return QString();
+    }
+
+    static void applyAnnotationTextStyle(vtkTextProperty* prop, int fontSize, bool bold,
+                                         double r, double g, double b)
+    {
+        if (!prop)
+            return;
+        prop->SetFontSize(fontSize);
+        prop->SetBold(bold ? 1 : 0);
+        prop->SetItalic(0);
+        prop->SetShadow(0);
+        prop->SetColor(r, g, b);
+        const QString fontPath = yaHeiFontFile();
+        if (!fontPath.isEmpty())
+        {
+            const QByteArray bytes = fontPath.toLocal8Bit();
+            prop->SetFontFamily(VTK_FONT_FILE);
+            prop->SetFontFile(bytes.constData());
+        }
+        else
+        {
+            prop->SetFontFamilyToArial();
+        }
+    }
+
     static QJsonObject readObject(const QString& path)
     {
         QFile file(path);
@@ -366,38 +518,206 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         return method;
     }
 
-    static QPointF plotPoint(const QJsonValue& value, bool horizontalReversed,
-                             double horizontalMinimum, double horizontalMaximum)
+    double mapX(double x) const
     {
-        const QJsonObject p = value.toObject();
-        double x = p.value(QStringLiteral("x")).toDouble();
-        if (horizontalReversed)
-            x = horizontalMinimum + horizontalMaximum - x;
-        return QPointF(x, p.value(QStringLiteral("y")).toDouble());
+        return m_horizontalReversed ? (m_horizontalMinimum + m_horizontalMaximum - x) : x;
     }
 
-    static vtkSmartPointer<vtkActor> polylineActor(const QJsonArray& pointsArray,
-                                                    double r, double g, double b,
-                                                    double lineWidth, bool horizontalReversed,
-                                                    double horizontalMinimum,
-                                                    double horizontalMaximum)
+    QPointF mapPoint(const QJsonValue& value) const
     {
-        if (pointsArray.size() < 2)
+        const QJsonObject p = value.toObject();
+        return QPointF(mapX(p.value(QStringLiteral("x")).toDouble()),
+                       p.value(QStringLiteral("y")).toDouble());
+    }
+
+    QVector<QPointF> mapPoints(const QJsonArray& arr) const
+    {
+        QVector<QPointF> out;
+        out.reserve(arr.size());
+        for (const QJsonValue& v : arr)
+            out.push_back(mapPoint(v));
+        return out;
+    }
+
+    CaseDatOverlay parseCaseDatOverlay(const QString& datPath) const
+    {
+        CaseDatOverlay out;
+        QFile file(datPath);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return out;
+
+        QString text = QString::fromLocal8Bit(file.readAll());
+        text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        const QStringList lines = text.split(QLatin1Char('\n'));
+        int titleLine = 0;
+        while (titleLine < lines.size() && lines.at(titleLine).trimmed().isEmpty())
+            ++titleLine;
+        if (titleLine >= lines.size())
+            return out;
+
+        const QStringList tokens = lines.mid(titleLine + 1)
+                                       .join(QLatin1Char(' '))
+                                       .split(QRegularExpression(QStringLiteral("\\s+")),
+                                              Qt::SkipEmptyParts);
+        int cursor = 0;
+        auto takeInt = [&](int& v) -> bool
+        {
+            if (cursor >= tokens.size())
+                return false;
+            bool ok = false;
+            v = tokens.at(cursor++).toInt(&ok);
+            return ok;
+        };
+        auto takeReal = [&](double& v) -> bool
+        {
+            if (cursor >= tokens.size())
+                return false;
+            QString t = tokens.at(cursor++);
+            t.replace(QLatin1Char('D'), QLatin1Char('E'), Qt::CaseInsensitive);
+            bool ok = false;
+            v = t.toDouble(&ok);
+            return ok && std::isfinite(v);
+        };
+
+        int mode = 0, method = 0, slices = 0;
+        double step = 0, r = 0, cx = 0, cy = 0, gw = 0;
+        if (!takeInt(mode) || !takeReal(step) || !takeInt(method) || !takeReal(r) ||
+            !takeReal(cx) || !takeReal(cy) || !takeReal(gw) || !takeInt(slices))
+            return out;
+
+        int segCount = 0;
+        if (!takeInt(segCount) || segCount < 0 || segCount > 100000)
+            return out;
+        struct RawSeg
+        {
+            int a{0};
+            int b{0};
+            int soil{0};
+        };
+        QVector<RawSeg> segments;
+        segments.reserve(segCount);
+        for (int i = 0; i < segCount; ++i)
+        {
+            RawSeg s;
+            if (!takeInt(s.a) || !takeInt(s.b) || !takeInt(s.soil))
+                return out;
+            segments.push_back(s);
+        }
+
+        double waterLevel = 9999.0;
+        int soilCount = 0;
+        if (!takeReal(waterLevel) || !takeInt(soilCount) || soilCount < 0 || soilCount > 100000)
+            return out;
+        for (int i = 0; i < soilCount; ++i)
+        {
+            int id = 0, pore = 0;
+            double phi = 0, c = 0, g1 = 0, g2 = 0, ru = 0;
+            if (!takeInt(id) || !takeReal(phi) || !takeReal(c) || !takeReal(g1) ||
+                !takeReal(g2) || !takeInt(pore) || !takeReal(ru))
+                return out;
+        }
+
+        int nodeCount = 0;
+        if (!takeInt(nodeCount) || nodeCount < 0 || nodeCount > 100000)
+            return out;
+        QHash<int, QPointF> nodes;
+        for (int i = 0; i < nodeCount; ++i)
+        {
+            int id = 0;
+            double x = 0, y = 0;
+            if (!takeInt(id) || !takeReal(x) || !takeReal(y))
+                return out;
+            nodes.insert(id, QPointF(mapX(x), y));
+        }
+
+        int surfCount = 0;
+        if (!takeInt(surfCount) || surfCount < 0 || surfCount > 100000)
+            return out;
+        QSet<int> surfaceSegIds;
+        for (int i = 0; i < surfCount; ++i)
+        {
+            int segId = 0;
+            double load = 0;
+            if (!takeInt(segId) || !takeReal(load))
+                return out;
+            surfaceSegIds.insert(segId);
+        }
+
+        for (int i = 0; i < segments.size(); ++i)
+        {
+            if (surfaceSegIds.contains(i + 1))
+                continue;
+            const auto& s = segments.at(i);
+            if (nodes.contains(s.a) && nodes.contains(s.b))
+                out.strataSegments.push_back({nodes.value(s.a), nodes.value(s.b)});
+        }
+
+        if (waterLevel < 9000.0 && std::isfinite(waterLevel))
+        {
+            out.outsideWaterLevel = waterLevel;
+            out.hasOutsideWater = true;
+        }
+
+        double slopeH = 0;
+        int eq = 0, eqI = 0, eqM = 0, eqH = 0, eqV = 0, phreaticCount = 0;
+        if (takeReal(slopeH) && takeInt(eq) && takeInt(eqI) && takeInt(eqM) && takeInt(eqH) &&
+            takeInt(eqV) && takeInt(phreaticCount) && phreaticCount > 0 && phreaticCount < 100000)
+        {
+            for (int i = 0; i < phreaticCount; ++i)
+            {
+                int a = 0, b = 0, s = 0;
+                if (!takeInt(a) || !takeInt(b) || !takeInt(s))
+                    break;
+                if (nodes.contains(a) && nodes.contains(b))
+                    out.phreaticSegments.push_back({nodes.value(a), nodes.value(b)});
+            }
+        }
+        return out;
+    }
+
+    static bool interpolateSurfaceY(const QVector<QPointF>& outline, double x, double& outY)
+    {
+        if (outline.size() < 2)
+            return false;
+        double bestY = -std::numeric_limits<double>::infinity();
+        bool found = false;
+        for (int i = 0; i + 1 < outline.size(); ++i)
+        {
+            const QPointF& a = outline.at(i);
+            const QPointF& b = outline.at(i + 1);
+            const double lo = std::min(a.x(), b.x()) - 1.0e-7;
+            const double hi = std::max(a.x(), b.x()) + 1.0e-7;
+            if (x < lo || x > hi)
+                continue;
+            const double dx = b.x() - a.x();
+            const double y = std::abs(dx) < 1.0e-12 ? std::max(a.y(), b.y())
+                                                    : a.y() + (x - a.x()) / dx * (b.y() - a.y());
+            if (!found || y > bestY)
+            {
+                bestY = y;
+                found = true;
+            }
+        }
+        if (found)
+            outY = bestY;
+        return found;
+    }
+
+    static vtkSmartPointer<vtkActor> makeSegmentsActor(
+        const QVector<QPair<QPointF, QPointF>>& segs, double z, double r, double g, double b,
+        double lineWidth, double opacity = 1.0)
+    {
+        if (segs.isEmpty())
             return nullptr;
         auto points = vtkSmartPointer<vtkPoints>::New();
         auto lines = vtkSmartPointer<vtkCellArray>::New();
-        vtkIdType previous = -1;
-        for (const QJsonValue& value : pointsArray)
+        for (const auto& s : segs)
         {
-            const QPointF p = plotPoint(value, horizontalReversed,
-                                        horizontalMinimum, horizontalMaximum);
-            const vtkIdType current = points->InsertNextPoint(p.x(), p.y(), 0.0);
-            if (previous >= 0)
-            {
-                vtkIdType ids[2]{previous, current};
-                lines->InsertNextCell(2, ids);
-            }
-            previous = current;
+            const vtkIdType p0 = points->InsertNextPoint(s.first.x(), s.first.y(), z);
+            const vtkIdType p1 = points->InsertNextPoint(s.second.x(), s.second.y(), z);
+            vtkIdType ids[2]{p0, p1};
+            lines->InsertNextCell(2, ids);
         }
         auto poly = vtkSmartPointer<vtkPolyData>::New();
         poly->SetPoints(points);
@@ -411,28 +731,97 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         actor->GetProperty()->LightingOff();
         actor->GetProperty()->SetColor(r, g, b);
         actor->GetProperty()->SetLineWidth(lineWidth);
+        actor->GetProperty()->SetOpacity(opacity);
         return actor;
     }
 
-    static vtkSmartPointer<vtkActor> slidingBodyActor(const QJsonArray& outlineArray,
-                                                       const QJsonArray& arcArray,
-                                                       bool horizontalReversed,
-                                                       double horizontalMinimum,
-                                                       double horizontalMaximum)
+    static void appendDashedSegment(QVector<QPair<QPointF, QPointF>>& out, const QPointF& a,
+                                    const QPointF& b, double dashLen, double gapLen)
     {
-        if (outlineArray.size() < 2 || arcArray.size() < 3)
+        const double dx = b.x() - a.x();
+        const double dy = b.y() - a.y();
+        const double len = std::hypot(dx, dy);
+        if (len <= 1.0e-9 || dashLen <= 0.0)
+            return;
+        const double ux = dx / len;
+        const double uy = dy / len;
+        const double stride = dashLen + std::max(gapLen, dashLen * 0.25);
+        for (double t = 0.0; t < len; t += stride)
+        {
+            const double t1 = std::min(t + dashLen, len);
+            out.push_back({QPointF(a.x() + ux * t, a.y() + uy * t),
+                           QPointF(a.x() + ux * t1, a.y() + uy * t1)});
+        }
+    }
+
+    static vtkSmartPointer<vtkActor> polylineActor(const QVector<QPointF>& pts, double z,
+                                                   double r, double g, double b,
+                                                   double lineWidth, double opacity = 1.0)
+    {
+        if (pts.size() < 2)
+            return nullptr;
+        QVector<QPair<QPointF, QPointF>> segs;
+        segs.reserve(pts.size() - 1);
+        for (int i = 0; i + 1 < pts.size(); ++i)
+            segs.push_back({pts.at(i), pts.at(i + 1)});
+        return makeSegmentsActor(segs, z, r, g, b, lineWidth, opacity);
+    }
+
+    static vtkSmartPointer<vtkActor> filledPolygonActor(const QVector<QPointF>& polygon, double z,
+                                                        double r, double g, double b,
+                                                        double opacity)
+    {
+        if (polygon.size() < 3)
             return nullptr;
 
-        QVector<QPointF> outline;
-        QVector<QPointF> arc;
-        outline.reserve(outlineArray.size());
-        arc.reserve(arcArray.size());
-        for (const QJsonValue& value : outlineArray)
-            outline.push_back(plotPoint(value, horizontalReversed,
-                                        horizontalMinimum, horizontalMaximum));
-        for (const QJsonValue& value : arcArray)
-            arc.push_back(plotPoint(value, horizontalReversed,
-                                    horizontalMinimum, horizontalMaximum));
+        QVector<QPointF> clean;
+        clean.reserve(polygon.size());
+        for (const QPointF& p : polygon)
+        {
+            if (clean.isEmpty() ||
+                std::hypot(p.x() - clean.last().x(), p.y() - clean.last().y()) > 1.0e-7)
+                clean.push_back(p);
+        }
+        if (clean.size() >= 2 &&
+            std::hypot(clean.first().x() - clean.last().x(),
+                       clean.first().y() - clean.last().y()) <= 1.0e-7)
+            clean.removeLast();
+        if (clean.size() < 3)
+            return nullptr;
+
+        auto points = vtkSmartPointer<vtkPoints>::New();
+        auto polys = vtkSmartPointer<vtkCellArray>::New();
+        polys->InsertNextCell(clean.size());
+        for (int i = 0; i < clean.size(); ++i)
+        {
+            points->InsertNextPoint(clean[i].x(), clean[i].y(), z);
+            polys->InsertCellPoint(i);
+        }
+        auto poly = vtkSmartPointer<vtkPolyData>::New();
+        poly->SetPoints(points);
+        poly->SetPolys(polys);
+
+        auto tri = vtkSmartPointer<vtkTriangleFilter>::New();
+        tri->SetInputData(poly);
+        tri->Update();
+
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputData(tri->GetOutput());
+        mapper->ScalarVisibilityOff();
+        auto actor = vtkSmartPointer<vtkActor>::New();
+        actor->SetMapper(mapper);
+        actor->PickableOff();
+        actor->GetProperty()->LightingOff();
+        actor->GetProperty()->SetColor(r, g, b);
+        actor->GetProperty()->SetOpacity(opacity);
+        return actor;
+    }
+
+    static vtkSmartPointer<vtkActor> slidingBodyActor(const QVector<QPointF>& outline,
+                                                      const QVector<QPointF>& arc)
+    {
+        if (outline.size() < 2 || arc.size() < 3)
+            return nullptr;
 
         const auto nearestIndex = [](const QVector<QPointF>& values, const QPointF& target)
         {
@@ -458,27 +847,62 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         if (endIndex >= startIndex)
         {
             for (int i = endIndex; i >= startIndex; --i)
-                polygon.push_back(outline[i]);
+            {
+                const double x = outline[i].x();
+                const double lo = std::min(arc.first().x(), arc.last().x());
+                const double hi = std::max(arc.first().x(), arc.last().x());
+                if (x > lo + 1e-6 && x < hi - 1e-6)
+                    polygon.push_back(outline[i]);
+            }
         }
         else
         {
             for (int i = endIndex; i <= startIndex; ++i)
-                polygon.push_back(outline[i]);
+            {
+                const double x = outline[i].x();
+                const double lo = std::min(arc.first().x(), arc.last().x());
+                const double hi = std::max(arc.first().x(), arc.last().x());
+                if (x > lo + 1e-6 && x < hi - 1e-6)
+                    polygon.push_back(outline[i]);
+            }
         }
-        if (polygon.size() < 3)
-            return nullptr;
+        return filledPolygonActor(polygon, -0.02, 0.94, 0.67, 0.24, 0.28);
+    }
 
-        auto points = vtkSmartPointer<vtkPoints>::New();
-        auto polys = vtkSmartPointer<vtkCellArray>::New();
-        polys->InsertNextCell(polygon.size());
-        for (int i = 0; i < polygon.size(); ++i)
+    static vtkSmartPointer<vtkActor> sliceLinesActor(const QVector<QPointF>& outline,
+                                                     const QVector<QPointF>& arc)
+    {
+        if (outline.size() < 2 || arc.size() < 4)
+            return nullptr;
+        const int innerCount = arc.size() - 2;
+        const int stride = std::max(1, innerCount / 18);
+        QVector<QPair<QPointF, QPointF>> segs;
+        for (int i = stride; i < arc.size() - 1; i += stride)
         {
-            points->InsertNextPoint(polygon[i].x(), polygon[i].y(), -0.01);
-            polys->InsertCellPoint(i);
+            const QPointF& p = arc.at(i);
+            double topY = 0.0;
+            if (interpolateSurfaceY(outline, p.x(), topY) && topY > p.y() + 1.0e-5)
+                segs.push_back({p, QPointF(p.x(), topY)});
+        }
+        return makeSegmentsActor(segs, -0.005, 0.56, 0.45, 0.30, 1.0, 0.52);
+    }
+
+    static vtkSmartPointer<vtkActor> pointMarkersActor(const QVector<QPointF>& pts, double z,
+                                                       double r, double g, double b,
+                                                       double pointSize)
+    {
+        if (pts.isEmpty())
+            return nullptr;
+        auto points = vtkSmartPointer<vtkPoints>::New();
+        auto verts = vtkSmartPointer<vtkCellArray>::New();
+        for (const QPointF& p : pts)
+        {
+            const vtkIdType id = points->InsertNextPoint(p.x(), p.y(), z);
+            verts->InsertNextCell(1, &id);
         }
         auto poly = vtkSmartPointer<vtkPolyData>::New();
         poly->SetPoints(points);
-        poly->SetPolys(polys);
+        poly->SetVerts(verts);
         auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
         mapper->SetInputData(poly);
         mapper->ScalarVisibilityOff();
@@ -486,9 +910,62 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         actor->SetMapper(mapper);
         actor->PickableOff();
         actor->GetProperty()->LightingOff();
-        actor->GetProperty()->SetColor(0.95, 0.64, 0.18);
-        actor->GetProperty()->SetOpacity(0.22);
+        actor->GetProperty()->SetColor(r, g, b);
+        actor->GetProperty()->SetPointSize(pointSize);
+        actor->GetProperty()->RenderPointsAsSpheresOn();
         return actor;
+    }
+
+    static vtkSmartPointer<vtkBillboardTextActor3D> makeBillboardLabel(
+        const QString& text, double x, double y, double z, int fontSize, bool bold,
+        double r, double g, double b)
+    {
+        auto actor = vtkSmartPointer<vtkBillboardTextActor3D>::New();
+        const QByteArray utf8 = text.toUtf8();
+        actor->SetInput(utf8.constData());
+        actor->SetPosition(x, y, z);
+        actor->SetDisplayOffset(0, 8);
+        actor->PickableOff();
+        vtkTextProperty* prop = actor->GetTextProperty();
+        applyAnnotationTextStyle(prop, fontSize, bold, r, g, b);
+        prop->SetJustificationToCentered();
+        prop->SetVerticalJustificationToBottom();
+        prop->SetBackgroundOpacity(0.0);
+        prop->SetFrame(0);
+        return actor;
+    }
+
+    void save3DCameraState()
+    {
+        if (m_cameraSaved || !m_visualService || !m_visualService->renderer())
+            return;
+        vtkCamera* camera = m_visualService->renderer()->GetActiveCamera();
+        if (!camera)
+            return;
+        camera->GetPosition(m_savedCamPos);
+        camera->GetFocalPoint(m_savedCamFocal);
+        camera->GetViewUp(m_savedCamUp);
+        m_savedCamScale = camera->GetParallelScale();
+        m_savedCamAngle = camera->GetViewAngle();
+        m_savedCamParallel = m_visualService->isParallelProjection();
+        m_cameraSaved = true;
+    }
+
+    void restore3DCameraState()
+    {
+        if (!m_cameraSaved || !m_visualService || !m_visualService->renderer())
+            return;
+        if (vtkCamera* camera = m_visualService->renderer()->GetActiveCamera())
+        {
+            camera->SetPosition(m_savedCamPos);
+            camera->SetFocalPoint(m_savedCamFocal);
+            camera->SetViewUp(m_savedCamUp);
+            camera->SetParallelScale(m_savedCamScale);
+            camera->SetViewAngle(m_savedCamAngle);
+            m_visualService->renderer()->ResetCameraClippingRange();
+        }
+        m_visualService->setParallelProjection(m_savedCamParallel, false);
+        m_cameraSaved = false;
     }
 
     void loadResult()
@@ -503,31 +980,99 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         const QString method = m_status.value(QStringLiteral("method")).toString();
         m_methodLabel->setText(method.isEmpty() ? QStringLiteral("—") : methodName(method));
 
-        const QJsonObject circle = result.value(QStringLiteral("critical_circle")).toObject();
+        QJsonObject circle = result.value(QStringLiteral("critical_circle")).toObject();
         if (circle.isEmpty())
-            m_circleLabel->setText(QStringLiteral("—"));
+            circle = m_plot.value(QStringLiteral("critical_circle")).toObject();
+
+        if (circle.isEmpty())
+        {
+            m_centerLabel->setText(QStringLiteral("—"));
+            m_radiusLabel->setText(QStringLiteral("—"));
+        }
         else
-            m_circleLabel->setText(
-                QStringLiteral("圆心 (%1, %2)，R = %3")
-                    .arg(QString::number(circle.value(QStringLiteral("cx")).toDouble(), 'g', 7),
-                         QString::number(circle.value(QStringLiteral("cy")).toDouble(), 'g', 7),
-                         QString::number(circle.value(QStringLiteral("radius")).toDouble(), 'g', 7)));
+        {
+            const double cx = mapX(circle.value(QStringLiteral("cx")).toDouble());
+            const double cy = circle.value(QStringLiteral("cy")).toDouble();
+            const double radius = circle.value(QStringLiteral("radius")).toDouble();
+            m_centerLabel->setText(QStringLiteral("(%1, %2) m")
+                                       .arg(QString::number(cx, 'f', 2),
+                                            QString::number(cy, 'f', 2)));
+            m_radiusLabel->setText(QStringLiteral("R = %1 m").arg(QString::number(radius, 'f', 2)));
+        }
+
+        const QVector<QPointF> arc = mapPoints(m_plot.value(QStringLiteral("slip_arc")).toArray());
+        if (arc.size() >= 2)
+        {
+            const QPointF& p1 = arc.first();
+            const QPointF& p2 = arc.last();
+            m_endpointsLabel->setText(
+                QStringLiteral("(%1, %2) → (%3, %4)")
+                    .arg(QString::number(p1.x(), 'f', 2), QString::number(p1.y(), 'f', 2),
+                         QString::number(p2.x(), 'f', 2), QString::number(p2.y(), 'f', 2)));
+        }
+        else
+        {
+            m_endpointsLabel->setText(QStringLiteral("—"));
+        }
+
+        const QJsonValue sarmaKcVal = result.value(QStringLiteral("sarma_kc"));
+        const bool hasSarmaKc = !sarmaKcVal.isNull() && !sarmaKcVal.isUndefined();
+        if (m_resultForm)
+            m_resultForm->setRowVisible(m_sarmaKcLabel, hasSarmaKc);
+        if (hasSarmaKc)
+        {
+            double kc = sarmaKcVal.toDouble();
+            if (std::abs(kc) < 0.5e-4)
+                kc = 0.0;
+            m_sarmaKcLabel->setText(QString::number(kc, 'f', 4));
+        }
+
         m_openDirectoryButton->setEnabled(QDir(m_resultRoot).exists());
+        m_exportImageButton->setEnabled(!m_plot.isEmpty());
     }
 
     void applyVisibility()
     {
         if (!m_visualService || !property("postDisplayActive").toBool())
             return;
-        m_visualService->setVisible(
-            postActorId(getUuid(), QStringLiteral("slope-body")),
-            m_showBodyCheck ? m_showBodyCheck->isChecked() : true, false);
-        m_visualService->setVisible(
-            postActorId(getUuid(), QStringLiteral("slope-outline")),
-            m_showOutlineCheck ? m_showOutlineCheck->isChecked() : true, false);
-        m_visualService->setVisible(
-            postActorId(getUuid(), QStringLiteral("slope-arc")),
-            m_showArcCheck ? m_showArcCheck->isChecked() : true, false);
+        const bool showBody = !m_showBodyCheck || m_showBodyCheck->isChecked();
+        const bool showOutline = !m_showOutlineCheck || m_showOutlineCheck->isChecked();
+        const bool showArc = !m_showArcCheck || m_showArcCheck->isChecked();
+        const bool showCircle = !m_showCircleCheck || m_showCircleCheck->isChecked();
+        const bool showSlices = !m_showSlicesCheck || m_showSlicesCheck->isChecked();
+        const bool showAnnot = !m_showAnnotationCheck || m_showAnnotationCheck->isChecked();
+        const bool showCtx = !m_showContextLinesCheck || m_showContextLinesCheck->isChecked();
+
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-base-fill")),
+                                    showOutline, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-base-outline")),
+                                    showOutline, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-outline")),
+                                    showOutline, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-body")),
+                                    showBody, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-slices")),
+                                    showSlices && showBody, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-arc")),
+                                    showArc, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-arc-ends")),
+                                    showArc, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-circle-radii")),
+                                    showCircle, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-circle-center")),
+                                    showCircle, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-center-dot")),
+                                    showCircle, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-center-label")),
+                                    showCircle && showAnnot, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-radius-label")),
+                                    showCircle && showAnnot, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-summary-card")),
+                                    showAnnot, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-strata")),
+                                    showCtx, false);
+        m_visualService->setVisible(postActorId(getUuid(), QStringLiteral("slope-water")),
+                                    showCtx, false);
         m_visualService->render();
     }
 
@@ -535,15 +1080,44 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
     {
         if (!m_visualService)
             return;
-        removeActorByService(m_visualService,
-                             postActorId(getUuid(), QStringLiteral("slope-body")), false);
-        removeActorByService(m_visualService,
-                             postActorId(getUuid(), QStringLiteral("slope-outline")), false);
-        removeActorByService(m_visualService,
-                             postActorId(getUuid(), QStringLiteral("slope-arc")), false);
+        const QStringList roles = {
+            QStringLiteral("slope-base-fill"),   QStringLiteral("slope-base-outline"),
+            QStringLiteral("slope-body"),        QStringLiteral("slope-slices"),
+            QStringLiteral("slope-outline"),     QStringLiteral("slope-arc"),
+            QStringLiteral("slope-arc-ends"),    QStringLiteral("slope-circle-radii"),
+            QStringLiteral("slope-circle-center"), QStringLiteral("slope-center-dot"),
+            QStringLiteral("slope-strata"),      QStringLiteral("slope-water")};
+        for (const QString& role : roles)
+            removeActorByService(m_visualService, postActorId(getUuid(), role), false);
+
+        if (m_centerLabelActor)
+            removePostPropByService(m_visualService,
+                                    postActorId(getUuid(), QStringLiteral("slope-center-label")),
+                                    m_centerLabelActor, false);
+        if (m_radiusLabelActor)
+            removePostPropByService(m_visualService,
+                                    postActorId(getUuid(), QStringLiteral("slope-radius-label")),
+                                    m_radiusLabelActor, false);
+        if (m_summaryCardActor)
+            removePostPropByService(m_visualService,
+                                    postActorId(getUuid(), QStringLiteral("slope-summary-card")),
+                                    m_summaryCardActor, false);
+
+        m_baseFillActor = nullptr;
+        m_baseOutlineActor = nullptr;
         m_bodyActor = nullptr;
+        m_slicesActor = nullptr;
         m_outlineActor = nullptr;
         m_arcActor = nullptr;
+        m_arcEndsActor = nullptr;
+        m_circleRadiiActor = nullptr;
+        m_circleCenterActor = nullptr;
+        m_centerDotActor = nullptr;
+        m_strataActor = nullptr;
+        m_waterActor = nullptr;
+        m_centerLabelActor = nullptr;
+        m_radiusLabelActor = nullptr;
+        m_summaryCardActor = nullptr;
         m_visualService->render();
     }
 
@@ -552,33 +1126,280 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
         if (!m_visualService || m_plot.isEmpty())
             return;
         removeActors();
-        const QJsonArray outline = m_plot.value(QStringLiteral("outline")).toArray();
-        const QJsonArray arc = m_plot.value(QStringLiteral("slip_arc")).toArray();
-        m_bodyActor = slidingBodyActor(outline, arc,
-                                       m_horizontalReversed, m_horizontalMinimum,
-                                       m_horizontalMaximum);
-        m_outlineActor = polylineActor(outline, 0.12, 0.12, 0.12, 2.4,
-                                       m_horizontalReversed, m_horizontalMinimum,
-                                       m_horizontalMaximum);
-        m_arcActor = polylineActor(arc, 0.86, 0.18, 0.16, 3.5,
-                                   m_horizontalReversed, m_horizontalMinimum,
-                                   m_horizontalMaximum);
+
+        const QVector<QPointF> outline = mapPoints(m_plot.value(QStringLiteral("outline")).toArray());
+        const QVector<QPointF> extended =
+            mapPoints(m_plot.value(QStringLiteral("extended_outline")).toArray());
+        const QVector<QPointF> arc = mapPoints(m_plot.value(QStringLiteral("slip_arc")).toArray());
+
+        double minX = std::numeric_limits<double>::infinity();
+        double maxX = -std::numeric_limits<double>::infinity();
+        double minY = std::numeric_limits<double>::infinity();
+        double maxY = -std::numeric_limits<double>::infinity();
+        auto expandBounds = [&](const QPointF& p)
+        {
+            minX = std::min(minX, p.x());
+            maxX = std::max(maxX, p.x());
+            minY = std::min(minY, p.y());
+            maxY = std::max(maxY, p.y());
+        };
+        for (const QPointF& p : outline) expandBounds(p);
+        for (const QPointF& p : extended) expandBounds(p);
+        for (const QPointF& p : arc) expandBounds(p);
+
+        const double extent =
+            (std::isfinite(minX) && std::isfinite(maxX) && std::isfinite(minY) &&
+             std::isfinite(maxY))
+                ? std::max({maxX - minX, maxY - minY, 1.0})
+                : 20.0;
+
+        // 1. Extended slope body background + closed section frame
+        if (extended.size() >= 3)
+        {
+            m_baseFillActor = filledPolygonActor(extended, -0.04, 0.90, 0.93, 0.95, 0.58);
+            m_baseOutlineActor = polylineActor(extended, -0.03, 0.54, 0.60, 0.67, 1.3, 0.85);
+            if (m_baseFillActor)
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-base-fill")),
+                                  m_baseFillActor, QStringLiteral("坡体基体"), false);
+            if (m_baseOutlineActor)
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-base-outline")),
+                                  m_baseOutlineActor, QStringLiteral("断面轮廓"), false);
+        }
+
+        // 2. Sliding body & vertical slice lines
+        m_bodyActor = slidingBodyActor(outline, arc);
+        m_slicesActor = sliceLinesActor(outline, arc);
         if (m_bodyActor)
-            addActorByService(m_visualService,
-                              postActorId(getUuid(), QStringLiteral("slope-body")),
+            addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("slope-body")),
                               m_bodyActor, QStringLiteral("滑体区域"), false);
+        if (m_slicesActor)
+            addActorByService(m_visualService,
+                              postActorId(getUuid(), QStringLiteral("slope-slices")), m_slicesActor,
+                              QStringLiteral("条分示意线"), false);
+
+        // 3. Optional strata & phreatic/outside water lines from case.dat
+        const CaseDatOverlay overlay =
+            parseCaseDatOverlay(QDir(m_resultRoot).filePath(QStringLiteral("case.dat")));
+        bool hasContextOverlay = false;
+        if (!overlay.strataSegments.isEmpty())
+        {
+            QVector<QPair<QPointF, QPointF>> dashedStrata;
+            const double dash = extent * 0.018;
+            for (const auto& s : overlay.strataSegments)
+                appendDashedSegment(dashedStrata, s.first, s.second, dash, dash * 0.6);
+            m_strataActor = makeSegmentsActor(dashedStrata, 0.005, 0.45, 0.39, 0.32, 1.5, 0.85);
+            if (m_strataActor)
+            {
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-strata")),
+                                  m_strataActor, QStringLiteral("土层分界线"), false);
+                hasContextOverlay = true;
+            }
+        }
+
+        QVector<QPair<QPointF, QPointF>> waterDashed;
+        const double wDash = extent * 0.022;
+        for (const auto& s : overlay.phreaticSegments)
+            appendDashedSegment(waterDashed, s.first, s.second, wDash, wDash * 0.55);
+        if (overlay.hasOutsideWater && outline.size() >= 2 && std::isfinite(minX) &&
+            std::isfinite(maxX))
+        {
+            const double wl = overlay.outsideWaterLevel;
+            if (wl > minY - 1e-3 && wl < maxY + extent * 0.1)
+            {
+                // Draw horizontal water surface segment on the submerged low side of the slope
+                const bool leftLower = outline.first().y() <= outline.last().y();
+                double crossX = leftLower ? maxX : minX;
+                for (int i = 0; i + 1 < outline.size(); ++i)
+                {
+                    const QPointF& a = outline.at(i);
+                    const QPointF& b = outline.at(i + 1);
+                    if ((a.y() - wl) * (b.y() - wl) <= 0.0 && std::abs(b.y() - a.y()) > 1e-9)
+                    {
+                        crossX = a.x() + (wl - a.y()) / (b.y() - a.y()) * (b.x() - a.x());
+                        break;
+                    }
+                }
+                const double edgeX = leftLower ? minX : maxX;
+                if (std::abs(crossX - edgeX) > extent * 0.01)
+                    appendDashedSegment(waterDashed, QPointF(edgeX, wl), QPointF(crossX, wl), wDash,
+                                        wDash * 0.55);
+            }
+        }
+        if (!waterDashed.isEmpty())
+        {
+            m_waterActor = makeSegmentsActor(waterDashed, 0.015, 0.10, 0.48, 0.84, 2.0, 0.92);
+            if (m_waterActor)
+            {
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-water")),
+                                  m_waterActor, QStringLiteral("水位/浸润线"), false);
+                hasContextOverlay = true;
+            }
+        }
+        if (m_showContextLinesCheck)
+            m_showContextLinesCheck->setVisible(hasContextOverlay);
+
+        // 4. Main slope surface outline & critical slip arc + endpoint markers
+        m_outlineActor = polylineActor(outline, 0.01, 0.14, 0.18, 0.24, 2.4);
+        m_arcActor = polylineActor(arc, 0.03, 0.85, 0.16, 0.15, 3.5);
         if (m_outlineActor)
             addActorByService(m_visualService,
                               postActorId(getUuid(), QStringLiteral("slope-outline")),
                               m_outlineActor, QStringLiteral("边坡断面"), false);
         if (m_arcActor)
-            addActorByService(m_visualService,
-                              postActorId(getUuid(), QStringLiteral("slope-arc")),
+            addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("slope-arc")),
                               m_arcActor, QStringLiteral("临界滑弧"), false);
+        if (arc.size() >= 2)
+        {
+            m_arcEndsActor =
+                pointMarkersActor({arc.first(), arc.last()}, 0.04, 0.85, 0.16, 0.15, 7.5);
+            if (m_arcEndsActor)
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-arc-ends")),
+                                  m_arcEndsActor, QStringLiteral("滑弧端点"), false);
+        }
+
+        // 5. Critical circle center crosshair, radial dashed lines & direct canvas annotations
+        const QJsonObject result = m_status.value(QStringLiteral("result")).toObject();
+        QJsonObject circle = result.value(QStringLiteral("critical_circle")).toObject();
+        if (circle.isEmpty())
+            circle = m_plot.value(QStringLiteral("critical_circle")).toObject();
+
+        const double factor = result.value(QStringLiteral("factor")).toDouble();
+        const bool validFactor = m_status.value(QStringLiteral("success")).toBool() && factor > 0.0;
+        const QString method = methodName(m_status.value(QStringLiteral("method")).toString());
+
+        double cx = 0.0, cy = 0.0, radius = 0.0;
+        const bool hasCircle = !circle.isEmpty() &&
+                               circle.value(QStringLiteral("radius")).toDouble() > 0.0;
+        if (hasCircle)
+        {
+            cx = mapX(circle.value(QStringLiteral("cx")).toDouble());
+            cy = circle.value(QStringLiteral("cy")).toDouble();
+            radius = circle.value(QStringLiteral("radius")).toDouble();
+            const QPointF center(cx, cy);
+
+            // Crosshair at circle center O
+            const double arm = std::max(extent * 0.022, radius * 0.030);
+            QVector<QPair<QPointF, QPointF>> crossSegs = {
+                {QPointF(cx - arm, cy), QPointF(cx + arm, cy)},
+                {QPointF(cx, cy - arm), QPointF(cx, cy + arm)}};
+            m_circleCenterActor = makeSegmentsActor(crossSegs, 0.04, 0.08, 0.36, 0.68, 2.2, 0.95);
+            m_centerDotActor = pointMarkersActor({center}, 0.045, 0.08, 0.36, 0.68, 8.0);
+            if (m_circleCenterActor)
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-circle-center")),
+                                  m_circleCenterActor, QStringLiteral("滑弧圆心"), false);
+            if (m_centerDotActor)
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-center-dot")),
+                                  m_centerDotActor, QStringLiteral("圆心点"), false);
+
+            // Dashed radial lines from center O to slip arc endpoints + midpoint guide
+            QVector<QPair<QPointF, QPointF>> radialSegs;
+            const double rDash = std::max(extent * 0.018, radius * 0.028);
+            if (arc.size() >= 2)
+            {
+                appendDashedSegment(radialSegs, center, arc.first(), rDash, rDash * 0.65);
+                appendDashedSegment(radialSegs, center, arc.last(), rDash, rDash * 0.65);
+            }
+            QPointF radiusAnchor = arc.isEmpty() ? QPointF(cx, cy - radius * 0.5)
+                                                 : arc.at(arc.size() / 2);
+            if (arc.size() >= 3)
+                appendDashedSegment(radialSegs, center, radiusAnchor, rDash * 0.8, rDash * 0.7);
+
+            m_circleRadiiActor = makeSegmentsActor(radialSegs, 0.025, 0.16, 0.45, 0.76, 1.5, 0.78);
+            if (m_circleRadiiActor)
+                addActorByService(m_visualService,
+                                  postActorId(getUuid(), QStringLiteral("slope-circle-radii")),
+                                  m_circleRadiiActor, QStringLiteral("滑弧半径线"), false);
+
+            // Direct world-anchored label for Center O
+            const QString centerText = QStringLiteral(" O (%1, %2) ")
+                                           .arg(QString::number(cx, 'f', 2),
+                                                QString::number(cy, 'f', 2));
+            m_centerLabelActor =
+                makeBillboardLabel(centerText, cx, cy + arm * 0.4, 0.05, 13, true, 0.08, 0.30, 0.58);
+            addPostPropByService(m_visualService,
+                                 postActorId(getUuid(), QStringLiteral("slope-center-label")),
+                                 m_centerLabelActor, QStringLiteral("圆心标注"), false);
+
+            // Direct world-anchored label for Radius R along midpoint radial
+            const QPointF rLabelPos(cx + (radiusAnchor.x() - cx) * 0.46,
+                                    cy + (radiusAnchor.y() - cy) * 0.46);
+            const QString radiusText =
+                QStringLiteral(" R = %1 m ").arg(QString::number(radius, 'f', 2));
+            m_radiusLabelActor = makeBillboardLabel(radiusText, rLabelPos.x(), rLabelPos.y(), 0.05,
+                                                    13, true, 0.14, 0.36, 0.64);
+            addPostPropByService(m_visualService,
+                                 postActorId(getUuid(), QStringLiteral("slope-radius-label")),
+                                 m_radiusLabelActor, QStringLiteral("半径标注"), false);
+        }
+
+        // 6. Compact top-left engineering parameter callout (captured automatically in 2x screenshots!)
+        QStringList cardLines;
+        if (validFactor)
+        {
+            QString firstLine = QStringLiteral(" Fs = %1").arg(QString::number(factor, 'f', 3));
+            if (!method.isEmpty())
+                firstLine += QStringLiteral("  （%1）").arg(method);
+            cardLines << firstLine + QStringLiteral(" ");
+        }
+        if (hasCircle)
+        {
+            cardLines << QStringLiteral(" 圆心 O (%1, %2)   半径 R = %3 m ")
+                             .arg(QString::number(cx, 'f', 2), QString::number(cy, 'f', 2),
+                                  QString::number(radius, 'f', 2));
+        }
+        if (arc.size() >= 2)
+        {
+            cardLines << QStringLiteral(" 滑弧：(%1, %2) → (%3, %4) ")
+                             .arg(QString::number(arc.first().x(), 'f', 2),
+                                  QString::number(arc.first().y(), 'f', 2),
+                                  QString::number(arc.last().x(), 'f', 2),
+                                  QString::number(arc.last().y(), 'f', 2));
+        }
+        const QJsonValue sarmaKcVal = result.value(QStringLiteral("sarma_kc"));
+        if (!sarmaKcVal.isNull() && !sarmaKcVal.isUndefined())
+        {
+            double kc = sarmaKcVal.toDouble();
+            if (std::abs(kc) < 0.5e-4)
+                kc = 0.0;
+            cardLines << QStringLiteral(" 临界地震系数 Kc = %1 ")
+                             .arg(QString::number(kc, 'f', 4));
+        }
+
+        if (!cardLines.isEmpty())
+        {
+            m_summaryCardActor = vtkSmartPointer<vtkTextActor>::New();
+            const QByteArray cardUtf8 = cardLines.join(QLatin1Char('\n')).toUtf8();
+            m_summaryCardActor->SetInput(cardUtf8.constData());
+            m_summaryCardActor->GetPositionCoordinate()->SetCoordinateSystemToNormalizedViewport();
+            m_summaryCardActor->SetPosition(0.025, 0.965);
+            m_summaryCardActor->PickableOff();
+            vtkTextProperty* prop = m_summaryCardActor->GetTextProperty();
+            applyAnnotationTextStyle(prop, 14, false, 0.11, 0.17, 0.24);
+            prop->SetVerticalJustificationToTop();
+            prop->SetJustificationToLeft();
+            prop->SetLineSpacing(1.25);
+            prop->SetBackgroundColor(0.985, 0.992, 1.0);
+            prop->SetBackgroundOpacity(0.90);
+            prop->SetFrame(1);
+            prop->SetFrameWidth(1);
+            prop->SetFrameColor(0.75, 0.81, 0.88);
+            addPostPropByService(m_visualService,
+                                 postActorId(getUuid(), QStringLiteral("slope-summary-card")),
+                                 m_summaryCardActor, QStringLiteral("参数标注"), false);
+        }
+
         applyVisibility();
-        if (resetCamera && m_visualService->renderer())
-            m_visualService->renderer()->ResetCamera();
-        m_visualService->render();
+        if (resetCamera)
+            fitView();
+        else
+            m_visualService->render();
     }
 
     VisualWidgetService* m_visualService{nullptr};
@@ -589,18 +1410,50 @@ class SlopeLimitEquilibriumResultPage final : public BasePage
     bool m_horizontalReversed{false};
     double m_horizontalMinimum{0.0};
     double m_horizontalMaximum{0.0};
+    QFormLayout* m_resultForm{nullptr};
     QLabel* m_factorLabel{nullptr};
     QLabel* m_methodLabel{nullptr};
-    QLabel* m_circleLabel{nullptr};
+    QLabel* m_centerLabel{nullptr};
+    QLabel* m_radiusLabel{nullptr};
+    QLabel* m_endpointsLabel{nullptr};
+    QLabel* m_sarmaKcLabel{nullptr};
     QCheckBox* m_showBodyCheck{nullptr};
     QCheckBox* m_showOutlineCheck{nullptr};
     QCheckBox* m_showArcCheck{nullptr};
+    QCheckBox* m_showCircleCheck{nullptr};
+    QCheckBox* m_showSlicesCheck{nullptr};
+    QCheckBox* m_showAnnotationCheck{nullptr};
+    QCheckBox* m_showContextLinesCheck{nullptr};
+    QCheckBox* m_showScaleAxesCheck{nullptr};
+    QPushButton* m_resetViewButton{nullptr};
+    QPushButton* m_exportImageButton{nullptr};
     QPushButton* m_openDirectoryButton{nullptr};
     QJsonObject m_status;
     QJsonObject m_plot;
+
+    bool m_cameraSaved{false};
+    bool m_savedCamParallel{false};
+    double m_savedCamPos[3]{0.0, 0.0, 1.0};
+    double m_savedCamFocal[3]{0.0, 0.0, 0.0};
+    double m_savedCamUp[3]{0.0, 1.0, 0.0};
+    double m_savedCamScale{1.0};
+    double m_savedCamAngle{30.0};
+
+    vtkSmartPointer<vtkActor> m_baseFillActor;
+    vtkSmartPointer<vtkActor> m_baseOutlineActor;
     vtkSmartPointer<vtkActor> m_bodyActor;
+    vtkSmartPointer<vtkActor> m_slicesActor;
     vtkSmartPointer<vtkActor> m_outlineActor;
     vtkSmartPointer<vtkActor> m_arcActor;
+    vtkSmartPointer<vtkActor> m_arcEndsActor;
+    vtkSmartPointer<vtkActor> m_circleRadiiActor;
+    vtkSmartPointer<vtkActor> m_circleCenterActor;
+    vtkSmartPointer<vtkActor> m_centerDotActor;
+    vtkSmartPointer<vtkActor> m_strataActor;
+    vtkSmartPointer<vtkActor> m_waterActor;
+    vtkSmartPointer<vtkBillboardTextActor3D> m_centerLabelActor;
+    vtkSmartPointer<vtkBillboardTextActor3D> m_radiusLabelActor;
+    vtkSmartPointer<vtkTextActor> m_summaryCardActor;
 };
 
 
@@ -1535,6 +2388,133 @@ void PostProcessing::configureNode(ProjectNode* node, const QString& type)
     node->setData(0, ProjectNode::RoleKind, type);
 }
 
+QString PostProcessing::uniquePostTitle(const QString& baseTitle) const
+{
+    if (!m_root || baseTitle.trimmed().isEmpty())
+        return baseTitle;
+
+    QSet<QString> existing;
+    for (int i = 0; i < m_root->childCount(); ++i)
+    {
+        if (QTreeWidgetItem* child = m_root->child(i))
+            existing.insert(child->text(0).trimmed());
+    }
+
+    const QString trimmed = baseTitle.trimmed();
+    if (!existing.contains(trimmed))
+        return trimmed;
+
+    for (int idx = 2; idx < 10000; ++idx)
+    {
+        const QString candidate = QStringLiteral("%1 %2").arg(trimmed).arg(idx);
+        if (!existing.contains(candidate))
+            return candidate;
+    }
+    return trimmed;
+}
+
+ProjectNode* PostProcessing::activePostNode() const
+{
+    if (!m_root)
+        return nullptr;
+    for (int i = 0; i < m_root->childCount(); ++i)
+    {
+        auto* node = static_cast<ProjectNode*>(m_root->child(i));
+        if (node && node->getPage() && node->getPage()->property("postDisplayActive").toBool())
+            return node;
+    }
+    return nullptr;
+}
+
+void PostProcessing::syncDisplayControlVisibility()
+{
+    auto* uiFrame = ServiceRegistry::instance().getService<UiFrameService>();
+    if (!uiFrame || !m_displayControlWidget)
+        return;
+
+    const bool has3DFieldContext = postDisplayFieldContext().valid && isPostViewActive();
+    const bool entering3DField = has3DFieldContext && !m_was3DFieldContext;
+    m_was3DFieldContext = has3DFieldContext;
+
+    if (has3DFieldContext)
+    {
+        if (m_autoHiddenDisplayControl)
+        {
+            m_displayControlWidget->syncFromState();
+            uiFrame->setWidgetVisible(m_displayControlWidget, true);
+            m_autoHiddenDisplayControl = false;
+        }
+        else if (entering3DField && uiFrame->isWidgetVisible(m_displayControlWidget))
+        {
+            // 若右侧已有其他标签页（如网格“显示控制”）处于前台，切入三维结果时将“结果显示”切到最前。
+            m_displayControlWidget->syncFromState();
+            uiFrame->setWidgetVisible(m_displayControlWidget, true);
+        }
+        return;
+    }
+
+    if (uiFrame->isWidgetVisible(m_displayControlWidget))
+    {
+        uiFrame->setWidgetVisible(m_displayControlWidget, false);
+        m_autoHiddenDisplayControl = true;
+    }
+}
+
+void PostProcessing::triggerContextExport()
+{
+    ProjectNode* current = activePostNode();
+    BasePage* page = current ? current->getPage() : nullptr;
+
+    auto* curvePage = dynamic_cast<CurveSettingsWidget*>(page);
+    auto* slopePage = dynamic_cast<SlopeLimitEquilibriumResultPage*>(page);
+    const bool hasProbe = m_probeWidget && m_probeWidget->hasProbeData();
+
+    QMenu menu;
+    if (curvePage)
+    {
+        menu.addAction(QStringLiteral("导出曲线数据 (CSV)..."), this,
+                       [this, curvePage]() { curvePage->exportCurveCsv(); });
+        menu.addAction(QStringLiteral("导出曲线图片 (PNG)..."), this,
+                       [this]()
+                       {
+                           if (auto* v = visualService())
+                               v->exportCurrentCurveImage();
+                       });
+    }
+    else if (slopePage)
+    {
+        menu.addAction(QStringLiteral("导出边坡成果图 (PNG)..."), this,
+                       [slopePage]() { slopePage->exportImage(); });
+    }
+    else
+    {
+        menu.addAction(QStringLiteral("导出高清视图截图 (PNG)..."), this,
+                       [this]()
+                       {
+                           if (auto* v = visualService())
+                               v->exportHighResViewImage();
+                       });
+    }
+
+    if (hasProbe)
+    {
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("导出点探针数据 (CSV)..."), this,
+                       [this]()
+                       {
+                           if (m_probeWidget)
+                               m_probeWidget->exportCsv();
+                       });
+    }
+
+    if (menu.actions().size() == 1)
+    {
+        menu.actions().first()->trigger();
+        return;
+    }
+    menu.exec(QCursor::pos());
+}
+
 ProjectNode* PostProcessing::createPostNode(const QString& type, const QString& title,
                                             const QString& uuid, bool select)
 {
@@ -1549,7 +2529,8 @@ ProjectNode* PostProcessing::createPostNode(const QString& type, const QString& 
     }
 
     const QString id = uuid.isEmpty() ? QUuid::createUuid().toString() : uuid;
-    ProjectNode* node = new ProjectNode(title, id, page);
+    const QString finalTitle = uuid.isEmpty() ? uniquePostTitle(title) : title;
+    ProjectNode* node = new ProjectNode(finalTitle, id, page);
     configureNode(node, type);
     m_root->addChild(node);
 
@@ -1607,9 +2588,9 @@ PostProcessing::PostProcessing()
     ServiceRegistry::instance().registerService<PostProcessingService>(this);
     UiFrameService* uiFrameService = ServiceRegistry::instance().getService<UiFrameService>();
 
-    ProbeSettingsWidget* tmp = new ProbeSettingsWidget(visualService());
+    m_probeWidget = new ProbeSettingsWidget(visualService());
     if (uiFrameService)
-        uiFrameService->addWidget(tmp, "物理量");
+        uiFrameService->addWidget(m_probeWidget, "物理量");
 
     m_displayControlWidget = new PostDisplayControlWidget(visualService());
     if (uiFrameService)
@@ -1697,6 +2678,9 @@ void PostProcessing::newProject()
         m_visualService->showScalarBar(false, false);
     if (m_displayControlWidget)
         m_displayControlWidget->syncFromState();
+    m_autoHiddenDisplayControl = true;
+    m_was3DFieldContext = false;
+    syncDisplayControlVisibility();
 
     m_root = new ProjectNode("后处理");
     m_root->setData(0, ProjectNode::RoleUuid, m_root->getUuid());
@@ -1802,10 +2786,24 @@ void PostProcessing::initAction()
             if (auto* uiFrame = ServiceRegistry::instance().getService<UiFrameService>())
                 if (m_displayControlWidget)
                 {
-                    m_displayControlWidget->syncFromState();
-                    uiFrame->setWidgetVisible(m_displayControlWidget, true);
+                    m_autoHiddenDisplayControl = false;
+                    if (m_displayControlWidget->isVisible())
+                    {
+                        uiFrame->setWidgetVisible(m_displayControlWidget, false);
+                    }
+                    else
+                    {
+                        m_displayControlWidget->syncFromState();
+                        uiFrame->setWidgetVisible(m_displayControlWidget, true);
+                    }
                 }
         });
+    EventManager::instance().registerHandler(
+        postDisplayContextChangedEvent(), this,
+        [this](const QVariantMap&) { syncDisplayControlVisibility(); });
+    EventManager::instance().registerHandler(
+        postViewActiveChangedEvent(), this,
+        [this](const QVariantMap&) { syncDisplayControlVisibility(); });
     EventManager::instance().registerHandler(PublicConstants::kActionPostProcessNephogram, this,
                                              [this](const QVariantMap&)
                                              {
@@ -1856,7 +2854,19 @@ void PostProcessing::initAction()
     EventManager::instance().registerHandler(PublicConstants::kActionPostProcessPickPhysical, this,
                                              [this](const QVariantMap&)
                                              {
-                                                 //        this->ne();
+                                                 if (!m_probeWidget)
+                                                     return;
+                                                 auto* uiFrame =
+                                                     ServiceRegistry::instance()
+                                                         .getService<UiFrameService>();
+                                                 const bool wasVisible = m_probeWidget->isVisible();
+                                                 if (uiFrame)
+                                                     uiFrame->setWidgetVisible(m_probeWidget, true);
+                                                 if (!wasVisible)
+                                                     m_probeWidget->setProbeEnabled(true);
+                                                 else
+                                                     m_probeWidget->setProbeEnabled(
+                                                         !m_probeWidget->isProbeEnabled());
                                              });
     EventManager::instance().registerHandler(PublicConstants::kActionPostProcessDerivative, this,
                                              [this](const QVariantMap&)
@@ -1866,7 +2876,7 @@ void PostProcessing::initAction()
     EventManager::instance().registerHandler(PublicConstants::kActionPostProcessDataExport, this,
                                              [this](const QVariantMap&)
                                              {
-                                                 //        this->newNephogramSettingWidget();
+                                                 this->triggerContextExport();
                                              });
     EventManager::instance().registerHandler(
         PublicConstants::kActionPostProcessContourReader, this,
@@ -2111,12 +3121,14 @@ void PostProcessing::initTreeMenu()
                                       [this, uuid]
                                       {
                                           renameNode(uuid);
-                                      });
+                                      },
+                                      QStringLiteral("rename"));
             ContextMenuHub::addAction(menu, this, QStringLiteral("删除"),
                                       [this, uuid]
                                       {
                                           deleteNode(uuid);
-                                      });
+                                      },
+                                      QStringLiteral("delete"));
         },
         80,
         [](const QVariantMap& ctx) -> bool
@@ -2254,6 +3266,9 @@ bool PostProcessing::loadProject()
         m_visualService->showScalarBar(false, false);
     if (m_displayControlWidget)
         m_displayControlWidget->syncFromState();
+    m_autoHiddenDisplayControl = true;
+    m_was3DFieldContext = false;
+    syncDisplayControlVisibility();
 
     m_root = new ProjectNode("后处理");
     m_root->setData(0, ProjectNode::RoleUuid, m_root->getUuid());
@@ -2327,6 +3342,9 @@ bool PostProcessing::loadProject()
     postDisplaySettingsAuthoritative() = true;
     if (m_displayControlWidget)
         m_displayControlWidget->syncFromState();
+    m_autoHiddenDisplayControl = true;
+    m_was3DFieldContext = false;
+    syncDisplayControlVisibility();
 
     return true;
 }
@@ -2348,6 +3366,9 @@ void PostProcessing::closeProject()
     }
     if (m_displayControlWidget)
         m_displayControlWidget->syncFromState();
+    m_autoHiddenDisplayControl = true;
+    m_was3DFieldContext = false;
+    syncDisplayControlVisibility();
 
     while (m_root->childCount() > 0)
     {

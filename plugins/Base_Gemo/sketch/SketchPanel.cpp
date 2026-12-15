@@ -7,6 +7,7 @@
 #include "../workbench/GeometryWorkbench.h"
 
 #include <EventManager.h>
+#include <StyleManager.h>
 #include <GeometryCleanup.h>
 #include <GeometryDisplayManager.h>
 #include <GeometryFeatureRegistry.h>
@@ -17,6 +18,7 @@
 #include <ProjectNode.h>
 #include <PublicConstants.h>
 #include <ServiceRegistry.h>
+#include <ThemedIcon.h>
 #include <services/ProjectManagerService.h>
 #include <services/PreProcessingService.h>
 #include <services/VisualWidgetService.h>
@@ -1517,18 +1519,6 @@ void Sketch2DDialog::initUi()
 {
     ui->setupUi(this);
     ui->pointsTable->setItemDelegate(new CompactNumberDelegate(ui->pointsTable));
-    setStyleSheet(QStringLiteral(R"(
-        QWidget#Sketch2DDialog,
-        QWidget#Sketch2DDialog QLabel,
-        QWidget#Sketch2DDialog QGroupBox,
-        QWidget#Sketch2DDialog QCheckBox,
-        QWidget#Sketch2DDialog QPushButton,
-        QWidget#Sketch2DDialog QComboBox,
-        QWidget#Sketch2DDialog QDoubleSpinBox,
-        QWidget#Sketch2DDialog QTableWidget {
-            color:#000000;
-        }
-    )"));
 
     ui->planeGroup->setTitle(tr("基本属性"));
     ui->toolGroupBox->setTitle(tr("绘制工具"));
@@ -1686,50 +1676,26 @@ void Sketch2DDialog::initUi()
         table->setShowGrid(true);
         table->setGridStyle(Qt::SolidLine);
         // Qt 在表格失去焦点（例如点击右侧“删除”）时可能改用 Inactive 调色板。
-        // 明确给两个状态设相同的高对比度，确保多选不会变成几乎看不见的灰蓝色。
+        // 明确给两个状态设相同的高对比度，确保多选不会变成几乎看不见的灰蓝色，
+        // 同时让表格底色、表头与边框跟随全局主题（浅灰 / 深蓝 / 暗色）。
         QPalette palette = table->palette();
         for (QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive})
         {
-            palette.setColor(group, QPalette::Highlight, QColor(QStringLiteral("#1769aa")));
+            palette.setColor(group, QPalette::Highlight, QColor(QStringLiteral("#1f6eb3")));
             palette.setColor(group, QPalette::HighlightedText, Qt::white);
         }
         table->setPalette(palette);
         table->setStyleSheet(QStringLiteral(R"(
-            QTableWidget {
-                background:#ffffff;
-                alternate-background-color:#f8fafc;
-                border:1px solid #cbd5e1;
-                border-radius:4px;
-                gridline-color:#d6dee8;
-                selection-background-color:#1769aa;
-                selection-color:#ffffff;
-                outline:0;
-            }
             QTableWidget::item {
-                padding:3px 6px;
-                border:0;
+                padding: 3px 6px;
+                border: 0;
             }
             QTableWidget::item:selected,
             QTableWidget::item:selected:active,
             QTableWidget::item:selected:!active {
-                background:#1769aa;
-                color:#ffffff;
-                font-weight:600;
-            }
-            QHeaderView::section {
-                background:#f1f5f9;
-                color:#000000;
-                border:0;
-                border-right:1px solid #cbd5e1;
-                border-bottom:1px solid #cbd5e1;
-                padding:4px 6px;
-                font-weight:600;
-            }
-            QTableCornerButton::section {
-                background:#f1f5f9;
-                border:0;
-                border-right:1px solid #cbd5e1;
-                border-bottom:1px solid #cbd5e1;
+                background: #1f6eb3;
+                color: #ffffff;
+                font-weight: 600;
             }
         )"));
     };
@@ -1747,14 +1713,18 @@ void Sketch2DDialog::initUi()
     if (ui->pointsTitleLabel)
     {
         ui->pointsTitleLabel->setWordWrap(false);
-        ui->pointsTitleLabel->setStyleSheet("color:#000000; font-weight:600; margin-top:2px;");
+        ui->pointsTitleLabel->setStyleSheet(QStringLiteral("font-weight: 600; margin-top: 2px;"));
     }
     if (ui->objectsTitleLabel)
     {
         ui->objectsTitleLabel->setWordWrap(false);
-        ui->objectsTitleLabel->setStyleSheet("color:#334155; font-weight:600; margin-top:2px;");
+        ui->objectsTitleLabel->setStyleSheet(QStringLiteral("font-weight: 600; margin-top: 2px;"));
         ui->objectsTitleLabel->setToolTip(tr("单击选择；Ctrl/Shift 多选；左往右完全框选，右往左穿越框选。"));
     }
+    if (ui->cursorInfoLabel)
+        ui->cursorInfoLabel->setProperty("secondary", true);
+    if (ui->operationHintLabel)
+        ui->operationHintLabel->setProperty("secondary", true);
 
     ui->objectsTable->setColumnCount(4);
     ui->objectsTable->setHorizontalHeaderLabels({tr("#"), tr("类型"), tr("状态"), tr("几何信息")});
@@ -1776,18 +1746,26 @@ void Sketch2DDialog::initUi()
     {
         // 将低频几何编辑命令统一收进一个菜单，保留常用的删除按钮。
         ui->editObjectButton->setText(tr("编辑"));
+        ui->editObjectButton->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/actions/act-edit.svg")));
+        ui->editObjectButton->setIconSize(QSize(15, 15));
         ui->editObjectButton->setToolTip(tr("修改选中对象：编辑控制点、分解、打断于点或延伸到边界。"));
         auto* editMenu = new QMenu(ui->editObjectButton);
-        m_editControlPointsAction = editMenu->addAction(tr("编辑控制点"));
+        m_editControlPointsAction = editMenu->addAction(
+            ThemedIcon::icon(QStringLiteral(":/resources/actions/act-edit.svg")), tr("编辑控制点"));
         editMenu->addSeparator();
-        m_decomposeAction = editMenu->addAction(tr("分解"));
-        auto* splitNodes = editMenu->addAction(tr("按节点一键断开"));
+        m_decomposeAction = editMenu->addAction(
+            ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-polyline.svg")), tr("分解"));
+        auto* splitNodes = editMenu->addAction(
+            ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-split-nodes.svg")), tr("按节点一键断开"));
         splitNodes->setObjectName(QStringLiteral("sketchSplitAtNodes"));
         splitNodes->setToolTip(tr("自动识别所选线条的端点、独立点和真实交点并分割；未选择时处理全部草图线条。支持撤销。"));
         connect(splitNodes, &QAction::triggered, this, &Sketch2DDialog::splitObjectsAtNodes);
-        m_breakAtPointAction = editMenu->addAction(tr("打断于点"));
-        m_extendToBoundaryAction = editMenu->addAction(tr("延伸到边界"));
+        m_breakAtPointAction = editMenu->addAction(
+            ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-split-nodes.svg")), tr("打断于点"));
+        m_extendToBoundaryAction = editMenu->addAction(
+            ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-close.svg")), tr("延伸到边界"));
         ui->editObjectButton->setMenu(editMenu);
+        ui->editObjectButton->setProperty("hasMenu", true);
         // 只在用户展开菜单时计算复杂 DXF 原生曲线的 OCC 边数，
         // 避免每次鼠标移动/框选刷新按钮状态都重建大量几何。
         connect(editMenu, &QMenu::aboutToShow, this, [this]()
@@ -1811,14 +1789,46 @@ void Sketch2DDialog::initUi()
         connect(m_extendToBoundaryAction, &QAction::triggered, this, &Sketch2DDialog::startExtendSelectedObject);
     }
     connect(ui->splitAtNodesButton, &QPushButton::clicked, this, &Sketch2DDialog::splitObjectsAtNodes);
+    if (ui->splitAtNodesButton)
+    {
+        ui->splitAtNodesButton->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-split-nodes.svg")));
+        ui->splitAtNodesButton->setIconSize(QSize(15, 15));
+    }
     if (ui->deleteObjectButton)
     {
         ui->deleteObjectButton->setText(tr("删除选中"));
+        ui->deleteObjectButton->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/actions/act-delete.svg")));
+        ui->deleteObjectButton->setIconSize(QSize(15, 15));
         ui->deleteObjectButton->setToolTip(tr("删除选中的草图对象。"));
     }
     ui->planarRegionButton->setText(tr("生成二维面"));
+    ui->planarRegionButton->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-planar-face.svg")));
+    ui->planarRegionButton->setIconSize(QSize(15, 15));
     ui->planarRegionButton->setToolTip(tr("先框选土体边界和真实地层分界线，再生成可供二维网格剖分的几何面。\n"
                                             "未选中的勘探线和辅助线保留为草图，不会自动形成材料区域；不自动封堵缺口。"));
+
+    auto setBtnIcon = [](QPushButton* btn, const QString& path)
+    {
+        if (!btn)
+            return;
+        btn->setIcon(ThemedIcon::icon(path));
+        btn->setIconSize(QSize(16, 16));
+    };
+    setBtnIcon(ui->selectButton, QStringLiteral(":/resources/actions/sketch-select.svg"));
+    setBtnIcon(ui->lineButton, QStringLiteral(":/resources/actions/sketch-polyline.svg"));
+    setBtnIcon(ui->rectButton, QStringLiteral(":/resources/actions/sketch-rect.svg"));
+    setBtnIcon(ui->circleButton, QStringLiteral(":/resources/actions/sketch-circle.svg"));
+    setBtnIcon(ui->arcButton, QStringLiteral(":/resources/actions/sketch-arc.svg"));
+    setBtnIcon(ui->curveButton, QStringLiteral(":/resources/actions/sketch-spline.svg"));
+    setBtnIcon(ui->pointButton, QStringLiteral(":/resources/actions/sketch-point.svg"));
+    setBtnIcon(ui->importDxfButton, QStringLiteral(":/resources/menu/minimal/import.svg"));
+    setBtnIcon(ui->finishButton, QStringLiteral(":/resources/actions/act-check.svg"));
+    setBtnIcon(ui->closeButton, QStringLiteral(":/resources/actions/sketch-close.svg"));
+    setBtnIcon(ui->clearButton, QStringLiteral(":/resources/actions/act-clear.svg"));
+    setBtnIcon(ui->undoButton, QStringLiteral(":/resources/actions/sketch-undo.svg"));
+    setBtnIcon(ui->redoButton, QStringLiteral(":/resources/actions/sketch-redo.svg"));
+    setBtnIcon(ui->deleteButton, QStringLiteral(":/resources/actions/act-delete.svg"));
+    setBtnIcon(ui->reverseButton, QStringLiteral(":/resources/actions/sketch-reverse.svg"));
 
     m_toolGroup = new QButtonGroup(this);
     m_toolGroup->setExclusive(true);
@@ -2179,9 +2189,8 @@ void Sketch2DDialog::updateInfoPanel()
         ui->operationHintLabel->setText(!m_statusOk && !status.isEmpty()
                                           ? status
                                           : operationHintText());
-        ui->operationHintLabel->setStyleSheet(!m_statusOk
-                                                ? QStringLiteral("color:#b42318;")
-                                                : QStringLiteral("color:#475569;"));
+        StyleManager::setStatusTone(ui->operationHintLabel,
+                                    !m_statusOk ? QStringLiteral("error") : QString());
     }
 }
 
@@ -3564,11 +3573,8 @@ void Sketch2DDialog::updateActionButtons()
         ui->objectsTitleLabel->setText(selectedCount > 0
             ? tr("已选择 %1 个 / 共 %2 个对象").arg(selectedCount).arg(totalCount)
             : tr("草图对象：%1 个（Ctrl/Shift 多选）").arg(totalCount));
-        const QString summaryStyle = selectedCount > 0
-            ? QStringLiteral("color:#1769aa; font-weight:700; margin-top:2px;")
-            : QStringLiteral("color:#334155; font-weight:600; margin-top:2px;");
-        if (ui->objectsTitleLabel->styleSheet() != summaryStyle)
-            ui->objectsTitleLabel->setStyleSheet(summaryStyle);
+        StyleManager::setStatusTone(ui->objectsTitleLabel,
+                                    selectedCount > 0 ? QStringLiteral("accent") : QString());
     }
     const int selectedObjectRow = selectedObjectRows.size() == 1 ? selectedObjectRows.front() : -1;
     const bool hasSingleObjectSelection = selectedObjectRow >= 0;
@@ -4225,15 +4231,24 @@ void Sketch2DDialog::showSketchContextMenu()
         return;
     }
 
-    QAction* selectAction = menu.addAction(tr("选择 / 框选"));
-    QAction* profileAction = menu.addAction(tr("折线轮廓"));
-    QAction* rectAction = menu.addAction(tr("矩形"));
-    QAction* circleAction = menu.addAction(tr("圆"));
-    QMenu* arcMenu = menu.addMenu(tr("圆弧"));
-    QAction* arcThreeAction = arcMenu->addAction(tr("三点圆弧"));
-    QAction* arcCenterAction = arcMenu->addAction(tr("中心角圆弧"));
-    QAction* curveAction = menu.addAction(tr("平滑样条"));
-    QAction* pointAction = menu.addAction(tr("辅助点"));
+    QAction* selectAction = menu.addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-select.svg")), tr("选择 / 框选"));
+    QAction* profileAction = menu.addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-polyline.svg")), tr("折线轮廓"));
+    QAction* rectAction = menu.addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-rect.svg")), tr("矩形"));
+    QAction* circleAction = menu.addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-circle.svg")), tr("圆"));
+    QMenu* arcMenu = menu.addMenu(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-arc.svg")), tr("圆弧"));
+    QAction* arcThreeAction = arcMenu->addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-arc.svg")), tr("三点圆弧"));
+    QAction* arcCenterAction = arcMenu->addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-arc.svg")), tr("中心角圆弧"));
+    QAction* curveAction = menu.addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-spline.svg")), tr("平滑样条"));
+    QAction* pointAction = menu.addAction(
+        ThemedIcon::icon(QStringLiteral(":/resources/actions/sketch-point.svg")), tr("辅助点"));
 
     // 当前工具由操作文字显示，菜单命令不绘制选中勾或图标底色。
     QAction* picked = menu.exec(QCursor::pos());

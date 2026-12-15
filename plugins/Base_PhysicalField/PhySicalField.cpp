@@ -15,11 +15,13 @@
 #include <services/ProjectManagerService.h>
 #include <services/VisualWidgetService.h>
 
+#include <QApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QInputDialog>
+#include <QMainWindow>
 #include <QMap>
 #include <QMessageBox>
 #include <QJsonArray>
@@ -71,6 +73,19 @@ namespace {
     constexpr int NCOM_2D      = 3;
     constexpr int NCOM_3D      = 6;
     constexpr double HASH_LOAD_FACTOR = 1.3;
+
+    bool isInteractiveGuiSession()
+    {
+        if (!qApp)
+            return false;
+        const auto widgets = QApplication::topLevelWidgets();
+        for (QWidget* w : widgets)
+        {
+            if (w && w->isVisible() && qobject_cast<QMainWindow*>(w))
+                return true;
+        }
+        return false;
+    }
 }  // namespace
 
 static int CountKind(ProjectNode* root, const QString& kind)
@@ -278,9 +293,11 @@ void PhysicalField::intitTreeMenu()
 
             // 子节点只保留真正有效的通用操作。旧版“重建/隐藏显示”没有实现，移除。
             ContextMenuHub::addAction(menu, this, "重命名",
-                                      [this, uuid]() { renameNodeByUuid(uuid); });
+                                      [this, uuid]() { renameNodeByUuid(uuid); },
+                                      QStringLiteral("rename"));
             ContextMenuHub::addAction(menu, this, "删除",
-                                      [this, uuid]() { removeNodeByUuid(uuid); });
+                                      [this, uuid]() { removeNodeByUuid(uuid); },
+                                      QStringLiteral("delete"));
         },
         100,
         [](const QVariantMap& ctx) -> bool
@@ -1319,6 +1336,33 @@ bool PhysicalField::generateIIIDFile()
         flags[rowOfNodeId[it.key().first]][it.key().second]=-(MADOF+index+1);
     }
 
+    int constrainedNodeCount = 0;
+    for (int r = 0; r < NUMNP; ++r)
+    {
+        const bool xConstrained = (flags[r][0] != 1);
+        const bool yConstrained = (flags[r][1] != 1);
+        const bool zConstrained = is3D ? (flags[r][2] != 1)
+                                       : (planarBeam && beamNodes.contains(allNodeIds[r]) && flags[r][2] != 1);
+        if (xConstrained || yConstrained || zConstrained)
+            ++constrainedNodeCount;
+    }
+    if (NUMNP > 0 && constrainedNodeCount == 0)
+    {
+        qWarning().noquote()
+            << QStringLiteral("generateIIIDFile: 当前模型没有任何位移约束节点（全自由度未约束）。");
+        if (isInteractiveGuiSession())
+        {
+            const auto ans = QMessageBox::question(
+                nullptr, QStringLiteral("未检测到位移约束"),
+                QStringLiteral("当前模型所有节点均处于自由状态（已约束节点数 = 0）。\n"
+                               "静力计算通常需要施加位移约束以消除刚体位移，否则可能求解发散或矩阵奇异。\n\n"
+                               "是否仍继续导出并计算？"),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (ans != QMessageBox::Yes)
+                return false;
+        }
+    }
+
     // 5.5) 孤立点（未被任何 cell 使用）强制输出全 0 约束
     if (gAll && idAll)
     {
@@ -2011,6 +2055,185 @@ QString PhysicalField::pageTitleByUuid(const QString& uuid) const
     return n ? n->text(0) : QString();
 }
 
+bool PhysicalField::checkLoadsBeforeExport(QString* errorMessage) const
+{
+    if (errorMessage)
+        errorMessage->clear();
+    if (!m_node)
+        return true;
+
+    const int ndim = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
+    const bool is3D = (ndim != DIMENSION_2D);
+    PickManager& pm = PickManager::instance();
+    auto countMode = [&](const QString& domain, const QString& uuid, PickMode mode) -> int
+    {
+        return pm.getIdList(domain, uuid, mode, GridKind::Solid).size() +
+               pm.getIdList(domain, uuid, mode, GridKind::Line).size();
+    };
+
+    QStringList hardErrors;
+    QStringList warnings;
+
+    const auto failHard = [&](const QString& title, const QString& detail)
+    {
+        hardErrors.push_back(QStringLiteral("· “%1”：%2").arg(title, detail));
+    };
+    const auto addWarning = [&](const QString& title, const QString& detail)
+    {
+        warnings.push_back(QStringLiteral("· “%1”：%2").arg(title, detail));
+    };
+
+    const bool hasPlanarBeam =
+        ndim == DIMENSION_2D &&
+        (!planarBeamNodes(pm.lineGrid()).isEmpty() || !planarBeamNodes(pm.solidGrid()).isEmpty());
+    const int maxLdType = hasPlanarBeam ? 9 : ((ndim == DIMENSION_2D) ? 3 : 4);
+
+    for (ProjectNode* n : m_node->getChildren())
+    {
+        if (!n || !n->getPage())
+            continue;
+        const QString title = n->text(0);
+        const QString uuid = n->getUuid();
+
+        if (auto* page = dynamic_cast<FaceLoadPage*>(n->getPage()))
+        {
+            QString badField;
+            if (!page->hasValidInputs(&badField))
+            {
+                failHard(title, QStringLiteral("%1 数值格式无效。").arg(badField));
+                continue;
+            }
+            const int cnt = countMode(QStringLiteral("FaceLoadPage"), uuid, PickMode::Face) +
+                            countMode(QStringLiteral("FaceLoadPage"), uuid, PickMode::Edge);
+            if (cnt == 0)
+            {
+                addWarning(title, QStringLiteral("尚未选择加载面/边，导出时将被忽略。"));
+            }
+            else if (std::abs(page->fxValue()) + std::abs(page->fyValue()) +
+                         (is3D ? std::abs(page->fzValue()) : 0.0) <=
+                     1.0e-15)
+            {
+                addWarning(title, QStringLiteral("所有面力分量均为 0。"));
+            }
+        }
+        else if (auto* page = dynamic_cast<LinearForcePage*>(n->getPage()))
+        {
+            QString badField;
+            if (!page->hasValidInputs(&badField))
+            {
+                failHard(title, QStringLiteral("%1 数值格式无效。").arg(badField));
+                continue;
+            }
+            const int cnt = countMode(QStringLiteral("LinearForcePage"), uuid, PickMode::Edge);
+            if (cnt == 0)
+            {
+                addWarning(title, QStringLiteral("尚未选择网格边，导出时将被忽略。"));
+            }
+            else if (std::abs(page->fxValue()) + std::abs(page->fyValue()) +
+                         (is3D ? std::abs(page->fzValue()) : 0.0) <=
+                     1.0e-15)
+            {
+                addWarning(title, QStringLiteral("所有线力分量均为 0。"));
+            }
+        }
+        else if (auto* page = dynamic_cast<PointForcePage*>(n->getPage()))
+        {
+            const int cnt = countMode(QStringLiteral("PointForcePage"), uuid, PickMode::Node);
+            const double sum = std::abs(page->fxValue()) + std::abs(page->fyValue()) +
+                               std::abs(page->fzValue()) + std::abs(page->mxValue()) +
+                               std::abs(page->myValue()) + std::abs(page->mzValue());
+            if (cnt == 0)
+                addWarning(title, QStringLiteral("尚未选择受力节点，导出时将被忽略。"));
+            else if (sum <= 1.0e-15)
+                addWarning(title, QStringLiteral("所有集中力与力矩分量均为 0。"));
+        }
+        else if (auto* page = dynamic_cast<BodyForcePage*>(n->getPage()))
+        {
+            const double sum = std::abs(page->fbxValue()) + std::abs(page->fbyValue()) +
+                               (is3D ? std::abs(page->fbzValue()) : 0.0);
+            if (sum <= 1.0e-15)
+                addWarning(title, QStringLiteral("体积力加速度各分量均为 0。"));
+        }
+        else if (auto* page = dynamic_cast<TemperatureLoadPage*>(n->getPage()))
+        {
+            QString badField;
+            if (!page->hasValidInputs(&badField))
+            {
+                failHard(title, QStringLiteral("%1 数值格式无效。").arg(badField));
+                continue;
+            }
+            const int cnt = countMode(QStringLiteral("TemperatureLoadPage"), uuid, PickMode::Node);
+            if (cnt == 0)
+                addWarning(title, QStringLiteral("尚未选择变温节点，导出时将被忽略。"));
+            else if (std::abs(page->alfaValue()) <= 1.0e-18 || std::abs(page->dtValue()) <= 1.0e-15)
+                addWarning(title, QStringLiteral("线膨胀系数 α 或温差 ΔT 为 0，不会产生温度荷载。"));
+        }
+        else if (auto* page = dynamic_cast<GeoStressFitFacePage*>(n->getPage()))
+        {
+            const int cnt = countMode(QStringLiteral("GeoStressFitFacePage"), uuid, PickMode::Face) +
+                            countMode(QStringLiteral("GeoStressFitFacePage"), uuid, PickMode::Edge);
+            if (cnt == 0)
+                addWarning(title, QStringLiteral("尚未选择边界边/面，导出文件将为空。"));
+        }
+        else if (auto* page = dynamic_cast<GeoStressPointPage*>(n->getPage()))
+        {
+            const int cnt = countMode(QStringLiteral("GeoStressPointPage"), uuid, PickMode::Node);
+            if (cnt == 0)
+                addWarning(title, QStringLiteral("尚未选择测点节点，导出时将被忽略。"));
+        }
+        else if (auto* page = dynamic_cast<BeamLoadPage*>(n->getPage()))
+        {
+            const int cnt = countMode(QStringLiteral("BeamLoadPage"), uuid, PickMode::Node) +
+                            countMode(QStringLiteral("BeamLoadPage"), uuid, PickMode::Edge);
+            const int ldType = page->ldTypeValue();
+            if (cnt == 0)
+                addWarning(title, QStringLiteral("尚未选择梁节点/单元，导出时将被忽略。"));
+            else if (ldType < 1 || ldType > maxLdType)
+                addWarning(title,
+                           QStringLiteral("荷载类型 LDTYPE=%1 超出当前模型支持范围（1..%2），导出时将被跳过。")
+                               .arg(ldType)
+                               .arg(maxLdType));
+        }
+    }
+
+    if (!hardErrors.isEmpty())
+    {
+        const QString msg = QStringLiteral("荷载参数存在无效数值，无法导出计算：\n%1")
+                                .arg(hardErrors.join(QLatin1Char('\n')));
+        if (errorMessage)
+            *errorMessage = msg;
+        if (isInteractiveGuiSession())
+            QMessageBox::warning(nullptr, QStringLiteral("荷载参数无效"), msg);
+        return false;
+    }
+
+    if (!warnings.isEmpty())
+    {
+        qWarning().noquote() << QStringLiteral("荷载导出前检查发现 %1 项提醒：\n%2")
+                                    .arg(warnings.size())
+                                    .arg(warnings.join(QLatin1Char('\n')));
+        if (isInteractiveGuiSession())
+        {
+            QStringList shown = warnings.mid(0, 8);
+            if (warnings.size() > 8)
+                shown.push_back(QStringLiteral("… 另有 %1 项提醒。").arg(warnings.size() - 8));
+            const auto ans = QMessageBox::question(
+                nullptr, QStringLiteral("荷载设置提醒"),
+                QStringLiteral("检测到以下荷载配置可能不完整：\n%1\n\n是否仍继续导出并计算？")
+                    .arg(shown.join(QLatin1Char('\n'))),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (ans != QMessageBox::Yes)
+            {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("用户取消了导出。");
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 // -------------------- helpers --------------------
 static QString fmtE(double v)
 {
@@ -2199,7 +2422,7 @@ void PhysicalField::writeIIWL_Part2_GeoStressFitFace(QTextStream& os)
 
         page->exportLeftDatFile();
 
-        const QString fname = quoteIfNeeded(page->fname());
+        const QString fname = quoteIfNeeded(page->fnameForExport());
         const int idir = page->idir();
         const double height = page->height();
         const double rou = page->rou();
@@ -3158,6 +3381,13 @@ void PhysicalField::generateWaveFiles()
 bool PhysicalField::generateIIWLFile()
 {
     if(!m_constraintsValid)return false;
+    QString precheckError;
+    if (!checkLoadsBeforeExport(&precheckError))
+    {
+        if (!precheckError.isEmpty())
+            qWarning().noquote() << "generateIIWLFile:" << precheckError;
+        return false;
+    }
     auto* meshSvc=ServiceRegistry::instance().getService<MeshModuleControllerService>();
     const auto beamNodes=planarBeamNodes(meshSvc?meshSvc->getVtkUnstructuredGrid():nullptr);
     const int ndim=PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();

@@ -51,6 +51,7 @@ class DamAnalysisWidget : public BasePage
     int modalExtractionOrder() const;
     void setModalExtractionOrder(int order);
     void setUpliftReductionRequired(bool required);
+    void setIceRegionSelectionCount(int count);
     QPair<int, int> constructionLayerRange() const;
 
     QJsonObject saveJson() override;
@@ -60,6 +61,7 @@ class DamAnalysisWidget : public BasePage
     void computeRequested();
     void stopRequested();
     void requirementsChanged();
+    void navigateToNodeRequested(const QString& pageType);
     void constructionLayersChanged(int firstLayer, int lastLayer);
 
 
@@ -110,8 +112,13 @@ class DamAnalysisWidget : public BasePage
     QPointer<QCheckBox> m_quietBoundaryCheck = nullptr;
     QPointer<QuietBoundarySelector> m_quietBoundarySelection = nullptr;
     QPointer<QLabel> m_quietBoundaryStatus = nullptr;
+    QPushButton* m_btnQuietBoundary = nullptr;
+    QPushButton* m_btnDynamicAnalysis = nullptr;
     QGroupBox* m_groupFreezeThaw = nullptr;
     QLineEdit* m_editIceExpansion = nullptr;
+    QLabel* m_iceSummaryLabel = nullptr;
+    QPushButton* m_btnIceRegion = nullptr;
+    QWidget* m_iceNavRow = nullptr;
     QGroupBox* m_groupConstructionLayers = nullptr;
     QLabel* m_labelConstructionLayerStatus = nullptr;
     QTableWidget* m_constructionRegionTable = nullptr;

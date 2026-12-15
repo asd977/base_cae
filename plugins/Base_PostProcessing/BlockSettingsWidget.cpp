@@ -10,7 +10,9 @@
 #include <vtkLookupTable.h>
 #include <vtkCellDataToPointData.h>
 #include <vtkMultiBlockDataSet.h>
+#include <vtkPlaneSource.h>
 #include <vtkPointData.h>
+#include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkRenderWindow.h>
 #include <vtkScalarBarActor.h>
@@ -94,15 +96,19 @@ BlockSettingsWidget::BlockSettingsWidget(VisualWidgetService* postProcessingWidg
     ui->blockSlider->setRange(0, 1000);
     ui->blockSlider->setTracking(false);
     ui->blockSlider->setValue(500);
+    connect(ui->blockSlider, &QSlider::sliderMoved, this, &BlockSettingsWidget::previewClipPlane);
+    connect(ui->blockSlider, &QSlider::sliderReleased, this,
+            &BlockSettingsWidget::clearPreviewPlane);
     ui->blockPositionSpin->setKeyboardTracking(false);
     ui->flipCheckBox->setChecked(false);
     ui->flipCheckBox->setToolTip(QStringLiteral("勾选后保留切平面的另一侧"));
 
     EventManager::instance().registerHandler(
         postDisplaySettingsChangedEvent(), this,
-        [this](const QVariantMap&)
+        [this](const QVariantMap& data)
         {
-            if (!property("postDisplayActive").toBool())
+            if (!property("postDisplayActive").toBool() ||
+                data.value(QStringLiteral("reason")).toString() == QStringLiteral("hover-readout"))
                 return;
             {
                 const QSignalBlocker scalarBarBlocker(ui->showScalarBarCheckBox);
@@ -371,6 +377,7 @@ void BlockSettingsWidget::beforeUnload()
     setPostViewActive(false);
     setProperty("postDisplayActive", false);
     clearPostDisplayContext();
+    clearPreviewPlane();
     // 只移除，不销毁；保持状态与对象以便回来恢复
     if (m_actor && m_isAttached)
     {
@@ -379,6 +386,10 @@ void BlockSettingsWidget::beforeUnload()
     }
     if (m_contourActor)
         removeActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("contour")), false);
+    if (m_contourLabelActor)
+        removePostPropByService(m_visualService,
+                                postActorId(getUuid(), QStringLiteral("contour-labels")),
+                                m_contourLabelActor, false);
     if (m_visualService)
         m_visualService->showScalarBar(false, false);
 }
@@ -486,7 +497,7 @@ void BlockSettingsWidget::buildClipPipelineIfNeeded()
     if (m_clipper)
         return;
 
-    // 1) Clip
+    // 1) Clip -> 多线程抽取外表面（避免单线程 vtkDataSetMapper 逐单元抽面与体网格悬停遍历）
     vtkSmartPointer<vtkUnstructuredGrid> displayGrid = postFilteredResultGrid(m_grid, true);
     m_clipper = vtkSmartPointer<vtkTableBasedClipDataSet>::New();
     m_clipper->SetInputData(displayGrid);
@@ -494,9 +505,12 @@ void BlockSettingsWidget::buildClipPipelineIfNeeded()
     m_clipper->InsideOutOff();             // 默认保留法向一侧
     m_clipper->GenerateClippedOutputOff(); // 不输出反面
 
+    m_surfaceFilter = vtkSmartPointer<vtkGeometryFilter>::New();
+    m_surfaceFilter->SetInputConnection(m_clipper->GetOutputPort());
+
     // 2) Mapper
-    m_mapper = vtkSmartPointer<vtkDataSetMapper>::New();
-    m_mapper->SetInputConnection(m_clipper->GetOutputPort());
+    m_mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    m_mapper->SetInputConnection(m_surfaceFilter->GetOutputPort());
 
     // 3) Actor
     m_actor = vtkSmartPointer<vtkActor>::New();
@@ -539,7 +553,18 @@ void BlockSettingsWidget::updatePlaneFromUI()
         m_clipper->InsideOutOn();
     else
         m_clipper->InsideOutOff();
-    m_clipper->Update();
+    if (m_surfaceFilter)
+        m_surfaceFilter->Update();
+    else
+        m_clipper->Update();
+    if (postContourStyle().enabled && postContourStyle().labels)
+        updateContourOverlay();
+    if (postSceneStyle().showExtrema && m_visualService && m_clipper)
+    {
+        const PostFieldUtils::Field field = PostFieldUtils::selectedField(ui->scalarComboBox);
+        updatePostExtremaMarkers(m_visualService, m_clipper->GetOutput(), field.name,
+                                 field.association == vtkDataObject::FIELD_ASSOCIATION_POINTS);
+    }
 }
 
 void BlockSettingsWidget::updateColoringFromUI()
@@ -558,7 +583,10 @@ void BlockSettingsWidget::updateColoringFromUI()
         return;
     }
     if(m_clipper->GetInputDataObject(0,0)!=displayGrid)m_clipper->SetInputData(displayGrid);
-    m_clipper->Update();
+    if (m_surfaceFilter)
+        m_surfaceFilter->Update();
+    else
+        m_clipper->Update();
     if (m_actor)
         m_actor->SetVisibility(postSceneStyle().visible);
 
@@ -578,7 +606,7 @@ void BlockSettingsWidget::updateColoringFromUI()
     double dataRange[2];
     arr->GetRange(dataRange);
     if (property("postDisplayActive").toBool())
-        publishPostDisplayContext(field.name, dataRange[0], dataRange[1], true, false);
+        publishPostDisplayContext(field.name, dataRange[0], dataRange[1], true, true);
     double range[2]{dataRange[0], dataRange[1]};
     resolvePostDisplayRange(field.name, dataRange[0], dataRange[1], range[0], range[1]);
 
@@ -598,12 +626,23 @@ void BlockSettingsWidget::updateColoringFromUI()
 
     m_mapper->SetLookupTable(lut);
     if (field.association == vtkDataObject::FIELD_ASSOCIATION_CELLS)
+    {
         m_mapper->SetScalarModeToUseCellFieldData();
+        m_mapper->InterpolateScalarsBeforeMappingOff();
+    }
     else
+    {
         m_mapper->SetScalarModeToUsePointFieldData();
+        m_mapper->SetInterpolateScalarsBeforeMapping(postSceneStyle().interpolateScalarsBeforeMapping);
+    }
     m_mapper->SelectColorArray(encodedName.constData());
     m_mapper->SetScalarRange(range);
     m_mapper->ScalarVisibilityOn();
+    if (m_actor)
+    {
+        applyPostMonochromeSurfaceStyle(m_actor, postContourIsMonochrome());
+        applyPostActorRepresentation(m_actor);
+    }
 
     if (m_visualService)
     {
@@ -612,6 +651,8 @@ void BlockSettingsWidget::updateColoringFromUI()
         m_visualService->showScalarBar(postScalarBarShouldBeVisible(), false);
     }
     updateContourOverlay();
+    updatePostExtremaMarkers(m_visualService, m_clipper->GetOutput(), field.name,
+                             field.association == vtkDataObject::FIELD_ASSOCIATION_POINTS);
 }
 
 void BlockSettingsWidget::updateContourOverlay()
@@ -620,6 +661,13 @@ void BlockSettingsWidget::updateContourOverlay()
     {
         removeActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("contour")), false);
         m_contourActor = nullptr;
+    }
+    if (m_contourLabelActor)
+    {
+        removePostPropByService(m_visualService,
+                                postActorId(getUuid(), QStringLiteral("contour-labels")),
+                                m_contourLabelActor, false);
+        m_contourLabelActor = nullptr;
     }
     if (!m_visualService || !m_grid || !m_clipper || !postContourStyle().enabled)
         return;
@@ -636,24 +684,39 @@ void BlockSettingsWidget::updateContourOverlay()
     double range[2]{dataRange[0], dataRange[1]};
     resolvePostDisplayRange(field.name, dataRange[0], dataRange[1], range[0], range[1]);
 
-    // createPostContourActor() 统一负责“提当前可见表面 -> Contour”。
-    // 这里仅在 CellData 场时做一次 CellData -> PointData，避免各页面重复维护 Surface 管线。
+    // 复用 m_surfaceFilter 已抽取的外表面，不再重复跑一遍体网格抽面；
+    // CellData 场时仅转换当前选中标量，避免转换全部单元数组。
+    vtkAlgorithmOutput* contourPort =
+        m_surfaceFilter ? m_surfaceFilter->GetOutputPort() : m_clipper->GetOutputPort();
     if (field.association == vtkDataObject::FIELD_ASSOCIATION_CELLS)
     {
         auto cellToPoint = vtkSmartPointer<vtkCellDataToPointData>::New();
-        cellToPoint->SetInputConnection(m_clipper->GetOutputPort());
+        cellToPoint->SetInputConnection(contourPort);
+        cellToPoint->ProcessAllArraysOff();
+        cellToPoint->AddCellDataArray(field.name.toUtf8().constData());
         cellToPoint->PassCellDataOn();
         m_contourActor = createPostContourActor(cellToPoint->GetOutputPort(), field.name,
                                                 range[0], range[1]);
     }
     else
     {
-        m_contourActor = createPostContourActor(m_clipper->GetOutputPort(), field.name,
+        m_contourActor = createPostContourActor(contourPort, field.name,
                                                 range[0], range[1]);
     }
     if (m_contourActor)
+    {
         addActorByService(m_visualService, postActorId(getUuid(), QStringLiteral("contour")),
                           m_contourActor, QStringLiteral("等值线"), false);
+        m_contourLabelActor = createPostContourLabelActor(
+            m_contourActor.GetPointer(), field.name, range[0], range[1],
+            m_visualService->renderer(), true);
+        if (m_contourLabelActor)
+        {
+            addPostPropByService(m_visualService,
+                                 postActorId(getUuid(), QStringLiteral("contour-labels")),
+                                 m_contourLabelActor, QStringLiteral("等值线数值"), false);
+        }
+    }
 }
 
 void BlockSettingsWidget::renderNow()
@@ -686,8 +749,86 @@ void BlockSettingsWidget::on_planeComboBox_currentIndexChanged(int)
     renderNow();
 }
 
+void BlockSettingsWidget::clearPreviewPlane()
+{
+    if (!m_previewPlaneActor)
+        return;
+    if (m_visualService)
+        removeActorByService(m_visualService,
+                             postActorId(getUuid(), QStringLiteral("block-preview-plane")), false);
+    m_previewPlaneActor = nullptr;
+}
+
+void BlockSettingsWidget::previewClipPlane(int sliderValue)
+{
+    if (!m_grid || !m_visualService)
+        return;
+
+    const int maxVal = ui->blockSlider ? ui->blockSlider->maximum() : 1000;
+    const double ratio =
+        maxVal > 0 ? std::clamp(sliderValue / double(maxVal), 0.0, 1.0) : 0.5;
+    const int axis = ui->planeComboBox->currentIndex();
+    const double minimum = axis == 0 ? m_XRange[0] : (axis == 1 ? m_YRange[0] : m_ZRange[0]);
+    const double maximum = axis == 0 ? m_XRange[1] : (axis == 1 ? m_YRange[1] : m_ZRange[1]);
+    const double coordinate = minimum + ratio * (maximum - minimum);
+
+    {
+        const QSignalBlocker blocker(ui->blockPositionSpin);
+        ui->blockPositionSpin->setValue(coordinate);
+    }
+
+    const double cx = 0.5 * (m_XRange[0] + m_XRange[1]);
+    const double cy = 0.5 * (m_YRange[0] + m_YRange[1]);
+    const double cz = 0.5 * (m_ZRange[0] + m_ZRange[1]);
+    const double dx = std::max(m_XRange[1] - m_XRange[0], 1.0e-6) * 1.06;
+    const double dy = std::max(m_YRange[1] - m_YRange[0], 1.0e-6) * 1.06;
+    const double dz = std::max(m_ZRange[1] - m_ZRange[0], 1.0e-6) * 1.06;
+
+    auto planeSource = vtkSmartPointer<vtkPlaneSource>::New();
+    if (axis == 0)
+    {
+        planeSource->SetOrigin(coordinate, cy - 0.5 * dy, cz - 0.5 * dz);
+        planeSource->SetPoint1(coordinate, cy + 0.5 * dy, cz - 0.5 * dz);
+        planeSource->SetPoint2(coordinate, cy - 0.5 * dy, cz + 0.5 * dz);
+    }
+    else if (axis == 1)
+    {
+        planeSource->SetOrigin(cx - 0.5 * dx, coordinate, cz - 0.5 * dz);
+        planeSource->SetPoint1(cx + 0.5 * dx, coordinate, cz - 0.5 * dz);
+        planeSource->SetPoint2(cx - 0.5 * dx, coordinate, cz + 0.5 * dz);
+    }
+    else
+    {
+        planeSource->SetOrigin(cx - 0.5 * dx, cy - 0.5 * dy, coordinate);
+        planeSource->SetPoint1(cx + 0.5 * dx, cy - 0.5 * dy, coordinate);
+        planeSource->SetPoint2(cx - 0.5 * dx, cy + 0.5 * dy, coordinate);
+    }
+    planeSource->Update();
+
+    auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    mapper->SetInputConnection(planeSource->GetOutputPort());
+    mapper->ScalarVisibilityOff();
+
+    clearPreviewPlane();
+    m_previewPlaneActor = vtkSmartPointer<vtkActor>::New();
+    m_previewPlaneActor->SetMapper(mapper);
+    m_previewPlaneActor->PickableOff();
+    m_previewPlaneActor->GetProperty()->SetColor(0.95, 0.48, 0.10);
+    m_previewPlaneActor->GetProperty()->SetOpacity(0.16);
+    m_previewPlaneActor->GetProperty()->EdgeVisibilityOn();
+    m_previewPlaneActor->GetProperty()->SetEdgeColor(0.95, 0.45, 0.08);
+    m_previewPlaneActor->GetProperty()->SetLineWidth(1.8);
+    m_previewPlaneActor->GetProperty()->LightingOff();
+
+    addActorByService(m_visualService,
+                      postActorId(getUuid(), QStringLiteral("block-preview-plane")),
+                      m_previewPlaneActor, QStringLiteral("切块预览"), false);
+    renderNow();
+}
+
 void BlockSettingsWidget::on_blockSlider_valueChanged(int)
 {
+    clearPreviewPlane();
     const double ratio = currentNormalizedPosition();
     const int axis = ui->planeComboBox->currentIndex();
     const double minimum = axis == 0 ? m_XRange[0] : (axis == 1 ? m_YRange[0] : m_ZRange[0]);

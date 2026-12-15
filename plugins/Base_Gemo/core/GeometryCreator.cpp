@@ -217,3 +217,14 @@ bool GeometryCreator::recreateSplitPart(const QString& uuid, const QString& name
 {
     return ModifyBuilder::recreateSplitPart(uuid, name, splitUuid, partIndex);
 }
+
+bool GeometryCreator::recreateSew(const QString& uuid, const QString& name,
+                                  const QStringList& sourceUuids,
+                                  bool createSolid,
+                                  bool autoTolerance,
+                                  double tolerance,
+                                  QString* summary)
+{
+    return ModifyBuilder::recreateSew(uuid, name, sourceUuids, createSolid, autoTolerance,
+                                      tolerance, nullptr, summary);
+}

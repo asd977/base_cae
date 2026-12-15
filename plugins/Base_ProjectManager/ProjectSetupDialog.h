@@ -11,6 +11,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QVBoxLayout>
+#include <ThemedIcon.h>
 
 class ProjectSetupDialog : public QDialog
 {
@@ -153,13 +154,21 @@ class ProjectSetupDialog : public QDialog
         m_pathEdit->setPlaceholderText("请选择项目路径");
 
         m_browseButton = new QPushButton("浏览...");
+        m_browseButton->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/actions/act-folder.svg")));
+        m_browseButton->setIconSize(QSize(16, 16));
         m_openProjectButton = new QPushButton("打开工程...");
+        m_openProjectButton->setIcon(ThemedIcon::icon(QStringLiteral(":/resources/menu/minimal/app-open.svg")));
+        m_openProjectButton->setIconSize(QSize(16, 16));
         m_okButton = new QPushButton("确定");
+        m_okButton->setProperty("primary", true);
+        m_okButton->setDefault(true);
         m_cancelButton = new QPushButton("取消");
         m_defaultWorkDirCheck = new QCheckBox("设为默认工作路径");
 
         // 创建布局
         QVBoxLayout* mainLayout = new QVBoxLayout;
+        mainLayout->setContentsMargins(16, 16, 16, 14);
+        mainLayout->setSpacing(10);
 
         // 项目名称布局
         QHBoxLayout* nameLayout = new QHBoxLayout;

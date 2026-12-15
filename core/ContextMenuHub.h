@@ -8,6 +8,7 @@
 #include <QVector>
 #include <functional>
 
+class QAction;
 class QMenu;
 
 class CORE_EXPORT ContextMenuHub
@@ -32,8 +33,8 @@ class CORE_EXPORT ContextMenuHub
 
     void buildMenu(const QString& scope, QMenu* menu, const QVariantMap& ctx);
 
-    static void addAction(QMenu* menu, QObject* owner, const QString& text,
-                          std::function<void()> fn);
+    static QAction* addAction(QMenu* menu, QObject* owner, const QString& text,
+                              std::function<void()> fn, const QString& commandId = QString());
 
     static void addSeparator(QMenu* menu);
 

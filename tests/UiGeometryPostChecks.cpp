@@ -21,8 +21,11 @@
 #include "../plugins/Base_PostProcessing/PostDisplayControlWidget.h"
 #include "../plugins/Base_PostProcessing/PostScientificText.h"
 #include "../plugins/Base_PostProcessing/ResultDisplayNames.h"
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepGProp.hxx>
+#include <BRepTools.hxx>
 #include <GProp_GProps.hxx>
+#include <gp_Pln.hxx>
 #include <vtkPoints.h>
 #include <vtkTetra.h>
 #include <vtkRenderWindow.h>
@@ -635,8 +638,9 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
     check(pages.size()==classes.size(),qPrintable("Missing layout pages: "+classes.join(',')));
     QJsonArray report;int totalOverlaps=0,totalWideLabels=0;
     for(const auto& cls:classes) {
-        // Optional dam boundary pages are disabled in the default homogeneous
+        // Optional dam boundary pages are hidden/disabled in the default homogeneous
         // dam case. Inspect their real controls in this disposable fixture too.
+        pages[cls]->setHidden(false);
         pages[cls]->setDisabled(false);
         auto* page=pages[cls]->getPage();tree->setCurrentItem(pages[cls]);app.processEvents();
         check(stack->currentWidget()==page->getWidget(),qPrintable("Inactive layout page: "+cls+" current="+stack->currentWidget()->metaObject()->className()+" disabled="+QString::number(pages[cls]->isDisabled())+" hidden="+QString::number(pages[cls]->isHidden())));
@@ -1567,6 +1571,84 @@ static void meshPreviewChecks(QApplication& app, QWidget* frame, VisualWidgetSer
           "clicking create scheme recreates SmeshPartition and domain nodes on demand");
     check(autoGlobal->getPage()->saveJson().value(QStringLiteral("auto_decompose_strategies")).toInt(0) == 63,
           "recreating SmeshPartition restores default auto decompose strategies");
+
+    // 2D geometry auto-detects dimension=2 + default quad-dominant (elemType=2), and switches back to 3D on solids.
+    {
+        mesh->newProject();
+        geometry->newProject();
+        EventManager::instance().sendEvent(PublicConstants::kActionGeomCreatePlanarRect);
+        auto* rectNode = dynamic_cast<ProjectNode*>(tree->currentItem());
+        check(rectNode && rectNode->getPage(), "rectangle page for 2d check");
+        rectNode->getPage()->loadJson({{"length", 10}, {"width", 10}, {"x", 0}, {"y", 0}, {"z", 0}});
+        rectNode->getPage()->findChild<QPushButton*>(QStringLiteral("generateButton"))->click();
+        app.processEvents();
+        check(geometry->listEntityIds(3).isEmpty() && geometry->listEntityIds(2).size() == 1,
+              "pure 2d geometry loaded (0 solids, 1 face)");
+
+        EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshGlobal);
+        auto* global2d = dynamic_cast<ProjectNode*>(tree->currentItem());
+        check(global2d && global2d->getPage() &&
+                  global2d->data(0, ProjectNode::RoleKind) == QStringLiteral("GlobalMeshing"),
+              "open GlobalMeshing on 2d geometry");
+        auto* cmbDim = global2d->getPage()->findChild<QComboBox*>(QStringLiteral("cmbDim"));
+        auto* cmbElem = global2d->getPage()->findChild<QComboBox*>(QStringLiteral("cmbElemType"));
+        auto* genBtn2d = global2d->getPage()->findChild<QPushButton*>(QStringLiteral("generateButton"));
+        check(cmbDim && cmbElem && genBtn2d, "2d GlobalMeshing controls present");
+        check(cmbDim->currentData().toInt() == 2, "pure 2d geometry auto-selects 2D surface meshing");
+        check(cmbElem->currentData().toInt() == 2, "2D surface meshing defaults to quad-dominant");
+        check(genBtn2d->isEnabled(), "2D generateButton is enabled immediately after auto-detection");
+
+        EventManager::instance().sendEvent(PublicConstants::kActionPreprocessBox);
+        auto* box3d = dynamic_cast<ProjectNode*>(tree->currentItem());
+        check(box3d && box3d->getPage(), "box page for 3d re-detection");
+        box3d->getPage()->loadJson({{"length", 6}, {"width", 6}, {"height", 6}, {"x", 20}, {"y", 0}, {"z", 0}});
+        box3d->getPage()->findChild<QPushButton*>(QStringLiteral("generateButton"))->click();
+        app.processEvents();
+        check(!geometry->listEntityIds(3).isEmpty(), "3d solid added");
+
+        EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshGlobal);
+        app.processEvents();
+        check(cmbDim->currentData().toInt() == 3, "adding 3d solid auto-switches back to 3D volume meshing");
+        check(cmbElem->currentData().toInt() == 3, "auto-switched 3D resets to 4-node tetrahedra");
+
+        const int idx2d = cmbDim->findData(2);
+        cmbDim->setCurrentIndex(idx2d);
+        emit cmbDim->activated(idx2d);
+        app.processEvents();
+        check(cmbDim->currentData().toInt() == 2 && cmbElem->currentData().toInt() == 2,
+              "manual switch to 2D defaults to quad-dominant");
+        tree->setCurrentItem(box3d);
+        app.processEvents();
+        tree->setCurrentItem(global2d);
+        app.processEvents();
+        check(cmbDim->currentData().toInt() == 2 && cmbElem->currentData().toInt() == 2,
+              "explicit user 2D choice on 3D solid is preserved across page reloads");
+
+        // Explicit Sew feature UI check: open SewDialog on a surface node, apply, and verify persistence & consumption.
+        tree->setCurrentItem(rectNode);
+        app.processEvents();
+        EventManager::instance().sendEvent(PublicConstants::kActionGeomAddSew);
+        auto* sewNode = dynamic_cast<ProjectNode*>(tree->currentItem());
+        check(sewNode && sewNode->getPage() &&
+                  sewNode->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("Sew"),
+              "kActionGeomAddSew creates Sew node and page");
+        auto* sewList = sewNode->getPage()->findChild<QListWidget*>(QStringLiteral("sewSourceList"));
+        auto* sewApply = sewNode->getPage()->findChild<QPushButton*>(QStringLiteral("applyButton"));
+        auto* sewStatus = sewNode->getPage()->findChild<QLabel*>(QStringLiteral("sewStatusLabel"));
+        check(sewList && sewList->count() == 1 && sewApply && sewApply->isEnabled(),
+              "SewDialog pre-populates selected surface node");
+        sewApply->click();
+        app.processEvents();
+        check(sewStatus && sewStatus->text().contains(QStringLiteral("输入 1 个")),
+              "SewDialog apply displays topology result summary");
+        const QJsonObject savedSew = sewNode->getPage()->saveJson();
+        check(savedSew.value(QStringLiteral("sourceUuids")).toArray().size() == 1 &&
+                  savedSew.value(QStringLiteral("createSolid")).toBool() &&
+                  savedSew.value(QStringLiteral("autoTolerance")).toBool(),
+              "SewDialog saveJson persists parameters");
+        check(rectNode->data(0, ProjectNode::RoleDimmed).toBool(),
+              "SewDialog consumes input surface node on apply");
+    }
 
     registry.registerService<ProjectManagerService>(previousTree);
     std::cout << "Mesh preview and incremental replacement checks passed\n";

@@ -6,10 +6,14 @@
 #include <PublicVariables.h>
 #include <PublicConstants.h>
 #include <ServiceRegistry.h>
+#include <StyleManager.h>
 #include <vtkActor.h>
+#include <vtkActor2D.h>
 #include <vtkAlgorithmOutput.h>
 #include <vtkContourFilter.h>
+#include <vtkCoordinate.h>
 #include <vtkDataObject.h>
+#include <vtkDataSet.h>
 #include <vtkDataSetSurfaceFilter.h>
 #include <vtkCellData.h>
 #include <vtkCellArray.h>
@@ -19,13 +23,18 @@
 #include <vtkFeatureEdges.h>
 #include <vtkGeometryFilter.h>
 #include <vtkIdList.h>
+#include <vtkLabelPlacementMapper.h>
+#include <vtkPointSetToLabelHierarchy.h>
+#include <vtkSelectVisiblePoints.h>
 #include <vtkStaticCleanUnstructuredGrid.h>
+#include <vtkStringArray.h>
 #include <vtkLookupTable.h>
 #include <vtkLight.h>
 #include <vtkLightCollection.h>
 #include <vtkLightKit.h>
 #include <vtkMapper.h>
 #include <vtkUnstructuredGrid.h>
+#include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
@@ -36,6 +45,7 @@
 #include <vtkSmartPointer.h>
 #include <vtkCell.h>
 #include <vtkCellType.h>
+#include <vtkTextActor.h>
 #include <vtkTextProperty.h>
 #include <vtkWeakPointer.h>
 
@@ -43,9 +53,11 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QDir>
 #include <QDebug>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QFileInfo>
 #include "CompactDoubleSpinBox.h"
 #include <QFormLayout>
 #include <QGroupBox>
@@ -70,6 +82,8 @@ struct PostScalarBarStyle
 {
     bool visible{true};
     bool reverseColors{false};
+    // 0=经典彩虹, 1=蓝白红(发散), 2=蓝绿暖黄, 3=灰度
+    int colorMapPreset{0};
     QString customTitle;
     int titleFont{14};
     int labelFont{11};
@@ -88,11 +102,14 @@ struct PostScalarBarStyle
 struct PostContourStyle
 {
     bool enabled{false};
-    // 黑白等值线模式下隐藏云图着色，只保留浅色表面、黑色等值线和数值。
+    // 0=连续云图 + 等值线, 1=离散色带 + 等值线, 2=黑白等值线
+    int displayMode{0};
+    // 与 displayMode == 2 保持同步，兼容既有调用与旧工程文件。
     bool monochrome{false};
     int levels{10};
     bool labels{false};
     int labelFont{10};
+    double lineWidth{1.5};
 };
 
 struct PostFieldDisplayStyle
@@ -121,6 +138,8 @@ struct PostSceneStyle
     static constexpr bool showSurfaceOutline=false; // Temporarily unavailable, including saved projects.
     bool showContextOutline{true};
     bool showContextLines{false};
+    bool showExtrema{false};
+    bool hoverReadout{true};
     int surfaceInterpolation{1}; // 0=Flat, 1=Gouraud (ParaView default).
     bool interpolateScalarsBeforeMapping{true};
     bool computePointNormals{false}; // ParaView Surface Normals defaults.
@@ -163,6 +182,25 @@ inline PostContourStyle& postContourStyle()
 {
     static PostContourStyle style;
     return style;
+}
+
+inline void setPostContourDisplayMode(int mode)
+{
+    PostContourStyle& contour = postContourStyle();
+    contour.displayMode = qBound(0, mode, 2);
+    contour.monochrome = (contour.displayMode == 2);
+}
+
+inline bool postContourIsMonochrome()
+{
+    const PostContourStyle& contour = postContourStyle();
+    return contour.enabled && (contour.displayMode == 2 || contour.monochrome);
+}
+
+inline bool postContourIsBanded()
+{
+    const PostContourStyle& contour = postContourStyle();
+    return contour.enabled && contour.displayMode == 1 && !contour.monochrome;
 }
 
 inline QString postNormalizedFieldKey(const QString& fieldName)
@@ -231,7 +269,7 @@ inline bool postScalarBarShouldBeVisible()
     const PostDisplayFieldContext& context = postDisplayFieldContext();
     return postSceneStyle().visible && postScalarBarStyle().visible &&
            context.valid && context.supportsScalarBar &&
-           !(postContourStyle().enabled && postContourStyle().monochrome);
+           !postContourIsMonochrome();
 }
 
 inline bool& postDisplaySettingsAuthoritative()
@@ -398,6 +436,551 @@ inline void applyPostSurfaceLighting(vtkActor* actor)
     property->SetSpecular(0.0);property->SetSpecularPower(100.0);
 }
 
+inline QString postContourYaHeiFontPath()
+{
+#ifdef Q_OS_WIN
+    const QString fontDir =
+        QDir(qEnvironmentVariable("WINDIR", QStringLiteral("C:/Windows"))).filePath("Fonts");
+    for (const QString& name :
+         {QStringLiteral("msyh.ttc"), QStringLiteral("msyh.ttf"), QStringLiteral("msyhui.ttf")})
+    {
+        const QString path = QDir(fontDir).filePath(name);
+        if (QFileInfo::exists(path))
+            return path;
+    }
+#endif
+    return QString();
+}
+
+inline void applyPostMonochromeSurfaceStyle(vtkActor* actor, bool monochrome)
+{
+    if (!actor || !actor->GetProperty())
+        return;
+    auto* mapper = actor->GetMapper();
+    auto* prop = actor->GetProperty();
+    if (monochrome)
+    {
+        if (mapper)
+            mapper->ScalarVisibilityOff();
+        const bool dark = StyleManager::currentThemeName() == QStringLiteral("dark");
+        // 黑白等值线模式下抬高环境光并压低暖光阴影反差，避免浅底三维模型在定向光下发灰发暗。
+        prop->SetColor(dark ? 0.24 : 0.965, dark ? 0.27 : 0.975, dark ? 0.31 : 0.99);
+        prop->LightingOn();
+        prop->SetInterpolation(postSceneStyle().surfaceInterpolation == 0 ? VTK_FLAT : VTK_GOURAUD);
+        prop->SetAmbient(dark ? 0.48 : 0.52);
+        prop->SetDiffuse(dark ? 0.55 : 0.52);
+        prop->SetSpecular(0.0);
+        prop->SetSpecularPower(100.0);
+    }
+    else
+    {
+        if (mapper)
+            mapper->ScalarVisibilityOn();
+        prop->SetColor(1.0, 1.0, 1.0);
+        applyPostSurfaceLighting(actor);
+    }
+}
+
+inline void applyPostContourLineStyle(vtkActor* actor)
+{
+    if (!actor || !actor->GetProperty())
+        return;
+    const bool dark = StyleManager::currentThemeName() == QStringLiteral("dark");
+    const bool lightLine = dark && postContourStyle().monochrome;
+    auto* prop = actor->GetProperty();
+    prop->LightingOff();
+    prop->SetColor(lightLine ? 0.91 : 0.10, lightLine ? 0.94 : 0.11, lightLine ? 0.97 : 0.14);
+    prop->SetOpacity(1.0);
+    prop->SetLineWidth(static_cast<float>(qBound(0.5, postContourStyle().lineWidth, 4.0)));
+}
+
+inline QString formatPostContourValue(double value, double stepHint, int precision)
+{
+    if (!std::isfinite(value))
+        return QStringLiteral("—");
+    const double zeroTol = std::max(std::abs(stepHint) * 1.0e-7, 1.0e-15);
+    if (std::abs(value) <= zeroTol)
+        return QStringLiteral("0");
+
+    const double absV = std::abs(value);
+    const int sig = qBound(2, precision, 7);
+    if (absV >= 1.0e-4 && absV < 1.0e6)
+    {
+        int decimals = 0;
+        if (stepHint > 0.0 && std::isfinite(stepHint))
+        {
+            const int stepDec =
+                std::max(0, static_cast<int>(std::ceil(-std::log10(stepHint) - 1.0e-9)) + 1);
+            const int magDigits =
+                std::max(1, static_cast<int>(std::floor(std::log10(absV))) + 1);
+            decimals = qBound(0, std::max(sig - magDigits, stepDec), 8);
+        }
+        else
+        {
+            const int magDigits =
+                std::max(1, static_cast<int>(std::floor(std::log10(absV))) + 1);
+            decimals = qBound(0, sig - magDigits, 8);
+        }
+        QString text = QString::number(value, 'f', decimals);
+        if (text.contains(QLatin1Char('.')))
+        {
+            while (text.endsWith(QLatin1Char('0')))
+                text.chop(1);
+            if (text.endsWith(QLatin1Char('.')))
+                text.chop(1);
+        }
+        if (text == QStringLiteral("-0"))
+            return QStringLiteral("0");
+        return text;
+    }
+
+    QString sci = QString::number(value, 'e', qBound(1, sig - 1, 5));
+    const int ePos = sci.indexOf(QLatin1Char('e'));
+    if (ePos > 0)
+    {
+        QString mantissa = sci.left(ePos);
+        QString expPart = sci.mid(ePos + 1);
+        if (mantissa.contains(QLatin1Char('.')))
+        {
+            while (mantissa.endsWith(QLatin1Char('0')))
+                mantissa.chop(1);
+            if (mantissa.endsWith(QLatin1Char('.')))
+                mantissa.chop(1);
+        }
+        bool ok = false;
+        const int expVal = expPart.toInt(&ok);
+        if (ok)
+            return QStringLiteral("%1e%2").arg(mantissa).arg(expVal);
+    }
+    return sci;
+}
+
+inline QVector<double> computePostContourLevels(double minV, double maxV, int requestedLevels)
+{
+    QVector<double> out;
+    if (!std::isfinite(minV) || !std::isfinite(maxV) || !(maxV > minV))
+        return out;
+
+    const double span = maxV - minV;
+    const double margin = span * 1.0e-5;
+    const PostScalarBarStyle& bar = postScalarBarStyle();
+
+    // 1) 固定步长模式：等值线严格复用色标刻度步长
+    if (bar.tickMode == 2 && bar.tickStep > 0.0 && std::isfinite(bar.tickStep))
+    {
+        const double rawCount = span / bar.tickStep;
+        const double stride = std::max(1.0, std::ceil(rawCount / 58.0));
+        const double step = bar.tickStep * stride;
+        const double first = std::ceil((minV + margin) / step) * step;
+        for (int i = 0; i < 60; ++i)
+        {
+            const double v = first + step * i;
+            if (!std::isfinite(v) || v >= maxV - margin)
+                break;
+            if (v > minV + margin)
+                out.push_back(std::abs(v) < step * 1.0e-9 ? 0.0 : v);
+        }
+        if (!out.isEmpty())
+            return out;
+    }
+
+    // 2) 自动/常规模式：优先选取整洁工程步长（1 / 2 / 2.5 / 5 × 10^k），告别零碎小数
+    const int target = qBound(1, requestedLevels, 30);
+    if (target == 1)
+    {
+        const double mid = 0.5 * (minV + maxV);
+        out.push_back(std::abs(mid) < span * 1.0e-9 ? 0.0 : mid);
+        return out;
+    }
+
+    const double rawStep = span / double(target + 1);
+    if (rawStep > 0.0 && std::isfinite(rawStep))
+    {
+        const double maxAbs = std::max(std::abs(minV), std::abs(maxV));
+        if (rawStep > maxAbs * 1.0e-11)
+        {
+            const double decade = std::pow(10.0, std::floor(std::log10(rawStep)));
+            struct StepSpec
+            {
+                double mantissa;
+                bool primary;
+            };
+            static constexpr StepSpec kSpecs[] = {
+                {1.0, true},  {1.5, false}, {2.0, true}, {2.5, true},
+                {3.0, false}, {4.0, false}, {5.0, true}, {7.5, false}};
+
+            double bestStep = 0.0;
+            long long bestKMin = 0;
+            long long bestKMax = -1;
+            double bestScore = std::numeric_limits<double>::infinity();
+
+            for (double mult : {0.1, 1.0, 10.0})
+            {
+                const double base = decade * mult;
+                for (const StepSpec& spec : kSpecs)
+                {
+                    const double step = base * spec.mantissa;
+                    if (!(step > 0.0) || !std::isfinite(step))
+                        continue;
+                    const double kMinD = std::ceil((minV + margin) / step);
+                    const double kMaxD = std::floor((maxV - margin) / step);
+                    if (!std::isfinite(kMinD) || !std::isfinite(kMaxD) ||
+                        std::abs(kMinD) > 1.0e14 || std::abs(kMaxD) > 1.0e14)
+                        continue;
+                    const long long kMin = static_cast<long long>(kMinD);
+                    const long long kMax = static_cast<long long>(kMaxD);
+                    const long long count = kMax - kMin + 1;
+                    if (count < 2 || count > 45)
+                        continue;
+                    const double score =
+                        std::abs(double(count - target)) +
+                        (spec.primary ? 0.0 : 0.35) +
+                        0.15 * std::abs(std::log10(step / rawStep));
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestStep = step;
+                        bestKMin = kMin;
+                        bestKMax = kMax;
+                    }
+                }
+            }
+
+            if (bestStep > 0.0 && bestKMax >= bestKMin)
+            {
+                out.reserve(static_cast<int>(bestKMax - bestKMin + 1));
+                for (long long k = bestKMin; k <= bestKMax; ++k)
+                {
+                    const double v = double(k) * bestStep;
+                    if (v > minV + margin && v < maxV - margin)
+                        out.push_back(std::abs(v) < bestStep * 1.0e-9 ? 0.0 : v);
+                }
+                if (out.size() >= 2)
+                    return out;
+                out.clear();
+            }
+        }
+    }
+
+    // 兜底：极端窄偏移量域退回均匀内分
+    out.reserve(target);
+    for (int i = 0; i < target; ++i)
+    {
+        const double t = double(i + 1) / double(target + 1);
+        const double v = minV + span * t;
+        out.push_back(std::abs(v) < span * 1.0e-9 ? 0.0 : v);
+    }
+    return out;
+}
+
+inline QString postMonochromeTitlePropId()
+{
+    return QStringLiteral("post.contour.monochrome.title");
+}
+
+inline void clearPostMonochromeTitleBadge(VisualWidgetService* service)
+{
+    if (!service)
+        return;
+    service->removeProp(postMonochromeTitlePropId(), false);
+}
+
+inline void updatePostMonochromeTitleBadge(VisualWidgetService* service,
+                                           const QString& displayTitle,
+                                           double minV, double maxV)
+{
+    if (!service)
+        return;
+    const bool show = postSceneStyle().visible &&
+                      postContourStyle().enabled &&
+                      postContourStyle().monochrome &&
+                      postDisplayFieldContext().valid &&
+                      !displayTitle.trimmed().isEmpty() &&
+                      std::isfinite(minV) && std::isfinite(maxV) && maxV >= minV;
+    if (!show)
+    {
+        clearPostMonochromeTitleBadge(service);
+        return;
+    }
+
+    const double stepHint = (maxV > minV) ? (maxV - minV) / double(std::max(2, postContourStyle().levels + 1)) : 0.0;
+    const int prec = postScalarBarStyle().precision;
+    QString cleanTitle = displayTitle.trimmed();
+    static const QRegularExpression sciSubRe(
+        QStringLiteral("((?:[εγ]p|[uUvVσεγτ]))_([A-Za-z0-9]+)"));
+    cleanTitle.replace(sciSubRe, QStringLiteral("\\1\\2"));
+    const QString text = QStringLiteral(" %1（黑白等值线）  范围 [%2, %3] ")
+                             .arg(cleanTitle,
+                                  formatPostContourValue(minV, stepHint, prec),
+                                  formatPostContourValue(maxV, stepHint, prec));
+
+    auto actor = vtkSmartPointer<vtkTextActor>::New();
+    const QByteArray utf8 = text.toUtf8();
+    actor->SetInput(utf8.constData());
+    actor->GetPositionCoordinate()->SetCoordinateSystemToNormalizedViewport();
+    actor->SetPosition(0.014, 0.962);
+    actor->PickableOff();
+
+    const bool dark = StyleManager::currentThemeName() == QStringLiteral("dark");
+    vtkTextProperty* tp = actor->GetTextProperty();
+    tp->SetFontSize(13);
+    tp->SetBold(1);
+    tp->SetShadow(0);
+    tp->SetJustificationToLeft();
+    tp->SetVerticalJustificationToTop();
+    tp->SetColor(dark ? 0.92 : 0.10, dark ? 0.94 : 0.16, dark ? 0.97 : 0.24);
+    tp->SetBackgroundColor(dark ? 0.16 : 1.0, dark ? 0.19 : 1.0, dark ? 0.23 : 1.0);
+    tp->SetBackgroundOpacity(dark ? 0.84 : 0.88);
+    tp->SetFrame(1);
+    tp->SetFrameColor(dark ? 0.34 : 0.72, dark ? 0.39 : 0.79, dark ? 0.45 : 0.87);
+    tp->SetFrameWidth(1);
+    const QString fontPath = postContourYaHeiFontPath();
+    if (!fontPath.isEmpty())
+    {
+        const QByteArray fontBytes = fontPath.toLocal8Bit();
+        tp->SetFontFamily(VTK_FONT_FILE);
+        tp->SetFontFile(fontBytes.constData());
+    }
+
+    service->removeProp(postMonochromeTitlePropId(), false);
+    service->addProp(postMonochromeTitlePropId(), actor, QStringLiteral("post"),
+                     QStringLiteral("黑白等值线图题"), false, false);
+}
+
+inline void clearPostExtremaMarkers(VisualWidgetService* service)
+{
+    if (!service)
+        return;
+    service->removeProp(QStringLiteral("post.extrema.max.pin"), false);
+    service->removeProp(QStringLiteral("post.extrema.max.label"), false);
+    service->removeProp(QStringLiteral("post.extrema.min.pin"), false);
+    service->removeProp(QStringLiteral("post.extrema.min.label"), false);
+}
+
+inline void updatePostExtremaMarkers(VisualWidgetService* service,
+                                     const QVector<vtkDataSet*>& datasets,
+                                     const QString& fieldName,
+                                     bool usePointData)
+{
+    if (!service)
+        return;
+    clearPostExtremaMarkers(service);
+    if (!postSceneStyle().visible || !postSceneStyle().showExtrema || fieldName.isEmpty() ||
+        datasets.isEmpty())
+        return;
+
+    const QByteArray nameUtf8 = fieldName.toUtf8();
+    bool found = false;
+    double minVal = std::numeric_limits<double>::infinity();
+    double maxVal = -std::numeric_limits<double>::infinity();
+    double minPos[3]{0.0, 0.0, 0.0};
+    double maxPos[3]{0.0, 0.0, 0.0};
+
+    auto evalTuple = [](vtkDataArray* arr, vtkIdType idx, double& outVal) -> bool {
+        const int comps = arr->GetNumberOfComponents();
+        if (comps <= 0)
+            return false;
+        if (comps == 1)
+        {
+            outVal = arr->GetComponent(idx, 0);
+        }
+        else
+        {
+            double sq = 0.0;
+            for (int c = 0; c < comps; ++c)
+            {
+                const double v = arr->GetComponent(idx, c);
+                sq += v * v;
+            }
+            outVal = std::sqrt(sq);
+        }
+        return std::isfinite(outVal);
+    };
+
+    for (vtkDataSet* ds : datasets)
+    {
+        if (!ds)
+            continue;
+        vtkDataArray* arr = nullptr;
+        bool samplePoints = usePointData;
+        if (usePointData && ds->GetPointData())
+            arr = ds->GetPointData()->GetArray(nameUtf8.constData());
+        if (!arr && !usePointData && ds->GetCellData())
+            arr = ds->GetCellData()->GetArray(nameUtf8.constData());
+        if (!arr && ds->GetPointData())
+        {
+            arr = ds->GetPointData()->GetArray(nameUtf8.constData());
+            samplePoints = true;
+        }
+        if (!arr && ds->GetCellData())
+        {
+            arr = ds->GetCellData()->GetArray(nameUtf8.constData());
+            samplePoints = false;
+        }
+        if (!arr)
+            continue;
+
+        if (samplePoints)
+        {
+            const vtkIdType n = std::min(ds->GetNumberOfPoints(), arr->GetNumberOfTuples());
+            for (vtkIdType i = 0; i < n; ++i)
+            {
+                double v = 0.0;
+                if (!evalTuple(arr, i, v))
+                    continue;
+                if (!found || v < minVal)
+                {
+                    minVal = v;
+                    ds->GetPoint(i, minPos);
+                }
+                if (!found || v > maxVal)
+                {
+                    maxVal = v;
+                    ds->GetPoint(i, maxPos);
+                }
+                found = true;
+            }
+        }
+        else
+        {
+            const vtkIdType n = std::min(ds->GetNumberOfCells(), arr->GetNumberOfTuples());
+            vtkIdType minCell = -1;
+            vtkIdType maxCell = -1;
+            for (vtkIdType i = 0; i < n; ++i)
+            {
+                double v = 0.0;
+                if (!evalTuple(arr, i, v))
+                    continue;
+                if (!found || v < minVal)
+                {
+                    minVal = v;
+                    minCell = i;
+                }
+                if (!found || v > maxVal)
+                {
+                    maxVal = v;
+                    maxCell = i;
+                }
+                found = true;
+            }
+            auto cellCenter = [ds](vtkIdType cid, double out[3]) {
+                vtkCell* cell = ds->GetCell(cid);
+                vtkIdList* ids = cell ? cell->GetPointIds() : nullptr;
+                if (!ids || ids->GetNumberOfIds() <= 0)
+                    return;
+                out[0] = out[1] = out[2] = 0.0;
+                for (vtkIdType k = 0; k < ids->GetNumberOfIds(); ++k)
+                {
+                    double p[3]{0.0, 0.0, 0.0};
+                    ds->GetPoint(ids->GetId(k), p);
+                    out[0] += p[0];
+                    out[1] += p[1];
+                    out[2] += p[2];
+                }
+                const double inv = 1.0 / double(ids->GetNumberOfIds());
+                out[0] *= inv;
+                out[1] *= inv;
+                out[2] *= inv;
+            };
+            if (minCell >= 0)
+                cellCenter(minCell, minPos);
+            if (maxCell >= 0)
+                cellCenter(maxCell, maxPos);
+        }
+    }
+
+    if (!found)
+        return;
+
+    const double span = std::max(std::abs(maxVal - minVal), 1.0e-12);
+    const double stepHint = span / 10.0;
+    const int prec = postScalarBarStyle().precision;
+    const bool dark = StyleManager::currentThemeName() == QStringLiteral("dark");
+    const QString fontPath = postContourYaHeiFontPath();
+
+    auto addMarker = [&](const QString& pinId, const QString& labelId,
+                         const QString& caption, const double pos[3],
+                         double r, double g, double b, bool placeAbove)
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        const vtkIdType pid = pts->InsertNextPoint(pos[0], pos[1], pos[2]);
+        auto verts = vtkSmartPointer<vtkCellArray>::New();
+        verts->InsertNextCell(1, &pid);
+        auto poly = vtkSmartPointer<vtkPolyData>::New();
+        poly->SetPoints(pts);
+        poly->SetVerts(verts);
+
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputData(poly);
+        mapper->ScalarVisibilityOff();
+
+        auto pin = vtkSmartPointer<vtkActor>::New();
+        pin->SetMapper(mapper);
+        pin->PickableOff();
+        pin->GetProperty()->LightingOff();
+        pin->GetProperty()->SetColor(r, g, b);
+        pin->GetProperty()->SetPointSize(11.5);
+        pin->GetProperty()->RenderPointsAsSpheresOn();
+
+        auto label = vtkSmartPointer<vtkTextActor>::New();
+        const QByteArray utf8 = caption.toUtf8();
+        label->SetInput(utf8.constData());
+        auto worldCoord = vtkSmartPointer<vtkCoordinate>::New();
+        worldCoord->SetCoordinateSystemToWorld();
+        worldCoord->SetValue(pos[0], pos[1], pos[2]);
+        label->GetPositionCoordinate()->SetCoordinateSystemToDisplay();
+        label->GetPositionCoordinate()->SetReferenceCoordinate(worldCoord);
+        label->GetPositionCoordinate()->SetValue(0.0, placeAbove ? 11.0 : -11.0, 0.0);
+        label->PickableOff();
+
+        vtkTextProperty* tp = label->GetTextProperty();
+        tp->SetFontSize(12);
+        tp->SetBold(1);
+        tp->SetShadow(0);
+        tp->SetJustificationToCentered();
+        if (placeAbove)
+            tp->SetVerticalJustificationToBottom();
+        else
+            tp->SetVerticalJustificationToTop();
+        tp->SetColor(dark ? std::min(1.0, r + 0.25) : r * 0.85,
+                     dark ? std::min(1.0, g + 0.25) : g * 0.85,
+                     dark ? std::min(1.0, b + 0.25) : b * 0.85);
+        tp->SetBackgroundColor(dark ? 0.15 : 1.0, dark ? 0.18 : 1.0, dark ? 0.22 : 1.0);
+        tp->SetBackgroundOpacity(dark ? 0.86 : 0.90);
+        tp->SetFrame(1);
+        tp->SetFrameColor(r, g, b);
+        tp->SetFrameWidth(1);
+        if (!fontPath.isEmpty())
+        {
+            const QByteArray fontBytes = fontPath.toLocal8Bit();
+            tp->SetFontFamily(VTK_FONT_FILE);
+            tp->SetFontFile(fontBytes.constData());
+        }
+
+        service->addProp(pinId, pin, QStringLiteral("post"), QStringLiteral("极值点"), false, false);
+        service->addProp(labelId, label, QStringLiteral("post"), QStringLiteral("极值标注"), false, false);
+    };
+
+    const QString maxText = QStringLiteral(" Max: %1 ").arg(formatPostContourValue(maxVal, stepHint, prec));
+    const QString minText = QStringLiteral(" Min: %1 ").arg(formatPostContourValue(minVal, stepHint, prec));
+    addMarker(QStringLiteral("post.extrema.max.pin"), QStringLiteral("post.extrema.max.label"),
+              maxText, maxPos, 0.84, 0.16, 0.16, true);
+    if (std::abs(maxVal - minVal) > 1.0e-14)
+    {
+        addMarker(QStringLiteral("post.extrema.min.pin"), QStringLiteral("post.extrema.min.label"),
+                  minText, minPos, 0.10, 0.38, 0.82, false);
+    }
+}
+
+inline void updatePostExtremaMarkers(VisualWidgetService* service, vtkDataSet* dataset,
+                                     const QString& fieldName, bool usePointData)
+{
+    QVector<vtkDataSet*> list;
+    if (dataset)
+        list.push_back(dataset);
+    updatePostExtremaMarkers(service, list, fieldName, usePointData);
+}
+
 struct PostSceneVisibilitySnapshot
 {
     bool captured{false};
@@ -486,7 +1069,12 @@ inline void setPostViewActive(bool active)
     }
 
     if (!active)
+    {
+        auto* service = ServiceRegistry::instance().getService<VisualWidgetService>();
+        clearPostMonochromeTitleBadge(service);
+        clearPostExtremaMarkers(service);
         restoreSceneAfterPostProcessing();
+    }
 }
 
 inline void publishPostDisplayContext(const QString& fieldName, double dataMin, double dataMax,
@@ -512,6 +1100,9 @@ inline void publishPostDisplayContext(const QString& fieldName, double dataMin, 
 inline void clearPostDisplayContext()
 {
     postDisplayFieldContext() = PostDisplayFieldContext{};
+    auto* service = ServiceRegistry::instance().getService<VisualWidgetService>();
+    clearPostMonochromeTitleBadge(service);
+    clearPostExtremaMarkers(service);
     EventManager::instance().sendEvent(postDisplayContextChangedEvent());
 }
 
@@ -572,6 +1163,8 @@ inline QJsonObject savePostDisplaySettings()
     obj[QStringLiteral("showSurfaceOutline")] = scene.showSurfaceOutline;
     obj[QStringLiteral("showContextOutline")] = scene.showContextOutline;
     obj[QStringLiteral("showContextLines")] = scene.showContextLines;
+    obj[QStringLiteral("postShowExtrema")] = scene.showExtrema;
+    obj[QStringLiteral("postHoverReadout")] = scene.hoverReadout;
     obj[QStringLiteral("surfaceInterpolation")] = PostSceneStyle{}.surfaceInterpolation;
     obj[QStringLiteral("interpolateScalarsBeforeMapping")] = PostSceneStyle{}.interpolateScalarsBeforeMapping;
     obj[QStringLiteral("computePointNormals")] = PostSceneStyle{}.computePointNormals;
@@ -579,6 +1172,7 @@ inline QJsonObject savePostDisplaySettings()
     obj[QStringLiteral("normalsFeatureAngle")] = PostSceneStyle{}.normalsFeatureAngle;
     obj[QStringLiteral("scalarBarVisible")] = bar.visible;
     obj[QStringLiteral("scalarBarReverseColors")] = bar.reverseColors;
+    obj[QStringLiteral("scalarBarColorMapPreset")] = bar.colorMapPreset;
     obj[QStringLiteral("scalarBarCustomTitle")] = bar.customTitle;
     obj[QStringLiteral("scalarBarTitleFont")] = bar.titleFont;
     obj[QStringLiteral("scalarBarLabelFont")] = bar.labelFont;
@@ -592,10 +1186,12 @@ inline QJsonObject savePostDisplaySettings()
     obj[QStringLiteral("scalarBarPositionX")] = bar.positionX;
     obj[QStringLiteral("scalarBarPositionY")] = bar.positionY;
     obj[QStringLiteral("contourEnabled")] = contour.enabled;
-    obj[QStringLiteral("contourMonochrome")] = contour.monochrome;
+    obj[QStringLiteral("contourDisplayMode")] = contour.displayMode;
+    obj[QStringLiteral("contourMonochrome")] = (contour.displayMode == 2 || contour.monochrome);
     obj[QStringLiteral("contourLevels")] = contour.levels;
     obj[QStringLiteral("contourLabels")] = contour.labels;
     obj[QStringLiteral("contourLabelFont")] = contour.labelFont;
+    obj[QStringLiteral("contourLineWidth")] = contour.lineWidth;
     QJsonObject fieldDisplay;
     const auto& displayStyles = postFieldDisplayStyles();
     for (auto it = displayStyles.constBegin(); it != displayStyles.constEnd(); ++it)
@@ -633,6 +1229,8 @@ inline void loadPostDisplaySettings(const QJsonObject& obj)
     scene.followMeshFilter = obj.value(QStringLiteral("followMeshFilter")).toBool(scene.followMeshFilter);
     scene.showContextOutline = obj.value(QStringLiteral("showContextOutline")).toBool(scene.showContextOutline);
     scene.showContextLines = obj.value(QStringLiteral("showContextLines")).toBool(false);
+    scene.showExtrema = obj.value(QStringLiteral("postShowExtrema")).toBool(false);
+    scene.hoverReadout = obj.value(QStringLiteral("postHoverReadout")).toBool(true);
     scene.representationMode = qBound(0, obj.value(QStringLiteral("representationMode")).toInt(scene.representationMode), 2);
     // These are application defaults, not project/user settings. Ignore older
     // projects that persisted the advanced controls while they were available.
@@ -648,6 +1246,7 @@ inline void loadPostDisplaySettings(const QJsonObject& obj)
     scene.meshEdgeOpacity=std::isfinite(edgeOpacity)?qBound(0.0,edgeOpacity,1.0):1.0;
     bar.visible = obj.value(QStringLiteral("scalarBarVisible")).toBool(bar.visible);
     bar.reverseColors = obj.value(QStringLiteral("scalarBarReverseColors")).toBool(bar.reverseColors);
+    bar.colorMapPreset = qBound(0, obj.value(QStringLiteral("scalarBarColorMapPreset")).toInt(0), 3);
     bar.customTitle = obj.value(QStringLiteral("scalarBarCustomTitle")).toString(bar.customTitle);
     bar.titleFont = qBound(8, obj.value(QStringLiteral("scalarBarTitleFont")).toInt(bar.titleFont), 36);
     bar.labelFont = qBound(8, obj.value(QStringLiteral("scalarBarLabelFont")).toInt(bar.labelFont), 32);
@@ -662,10 +1261,16 @@ inline void loadPostDisplaySettings(const QJsonObject& obj)
     bar.positionX = obj.value(QStringLiteral("scalarBarPositionX")).toDouble(bar.positionX);
     bar.positionY = obj.value(QStringLiteral("scalarBarPositionY")).toDouble(bar.positionY);
     contour.enabled = obj.value(QStringLiteral("contourEnabled")).toBool(contour.enabled);
-    contour.monochrome = obj.value(QStringLiteral("contourMonochrome")).toBool(contour.monochrome);
+    const bool legacyMono = obj.value(QStringLiteral("contourMonochrome")).toBool(contour.monochrome);
+    const int savedMode = obj.contains(QStringLiteral("contourDisplayMode"))
+                              ? obj.value(QStringLiteral("contourDisplayMode")).toInt(legacyMono ? 2 : 0)
+                              : (legacyMono ? 2 : 0);
+    setPostContourDisplayMode(savedMode);
     contour.levels = qBound(2, obj.value(QStringLiteral("contourLevels")).toInt(contour.levels), 30);
     contour.labels = obj.value(QStringLiteral("contourLabels")).toBool(contour.labels);
     contour.labelFont = qBound(8, obj.value(QStringLiteral("contourLabelFont")).toInt(contour.labelFont), 28);
+    const double savedContourWidth = obj.value(QStringLiteral("contourLineWidth")).toDouble(1.5);
+    contour.lineWidth = std::isfinite(savedContourWidth) ? qBound(0.5, savedContourWidth, 4.0) : 1.5;
     postFieldDisplayStyles().clear();
     const QJsonObject fieldDisplay = obj.value(QStringLiteral("fieldDisplay")).toObject();
     for (auto it = fieldDisplay.constBegin(); it != fieldDisplay.constEnd(); ++it)
@@ -1192,13 +1797,14 @@ inline vtkSmartPointer<vtkUnstructuredGrid> postApplyZeroHideFilter(
         }
         else if (pointArray)
         {
-            vtkCell* cell = source->GetCell(cellId);
-            vtkIdList* pointIds = cell ? cell->GetPointIds() : nullptr;
-            if (pointIds)
+            vtkIdType npts = 0;
+            const vtkIdType* pointIds = nullptr;
+            source->GetCellPoints(cellId, npts, pointIds);
+            if (pointIds && npts > 0)
             {
-                for (vtkIdType i = 0; i < pointIds->GetNumberOfIds(); ++i)
+                for (vtkIdType i = 0; i < npts; ++i)
                 {
-                    const vtkIdType pointId = pointIds->GetId(i);
+                    const vtkIdType pointId = pointIds[i];
                     if (pointId >= 0 && pointId < pointArray->GetNumberOfTuples() &&
                         std::abs(pointArray->GetTuple1(pointId)) > tolerance)
                     {
@@ -1249,7 +1855,7 @@ inline void applyStandardPostLookupTable(vtkLookupTable* lut, double minV, doubl
         double g;
         double b;
     };
-    static constexpr ColorStop kStops[] = {
+    static constexpr ColorStop kRainbowStops[] = {
         {0.00, 0.10, 0.20, 0.72},
         {0.16, 0.05, 0.43, 0.92},
         {0.32, 0.00, 0.72, 0.88},
@@ -1259,27 +1865,77 @@ inline void applyStandardPostLookupTable(vtkLookupTable* lut, double minV, doubl
         {0.92, 0.94, 0.28, 0.10},
         {1.00, 0.72, 0.04, 0.08},
     };
+    static constexpr ColorStop kCoolWarmStops[] = {
+        {0.00, 0.23, 0.30, 0.75},
+        {0.25, 0.48, 0.62, 0.94},
+        {0.50, 0.92, 0.93, 0.94},
+        {0.75, 0.93, 0.52, 0.40},
+        {1.00, 0.71, 0.02, 0.15},
+    };
+    static constexpr ColorStop kViridisStops[] = {
+        {0.00, 0.27, 0.01, 0.33},
+        {0.25, 0.23, 0.32, 0.55},
+        {0.50, 0.13, 0.57, 0.55},
+        {0.75, 0.37, 0.79, 0.38},
+        {1.00, 0.99, 0.91, 0.15},
+    };
+    static constexpr ColorStop kGrayscaleStops[] = {
+        {0.00, 0.12, 0.13, 0.15},
+        {0.50, 0.54, 0.56, 0.58},
+        {1.00, 0.95, 0.96, 0.97},
+    };
+
+    const ColorStop* stops = kRainbowStops;
+    int stopCount = int(sizeof(kRainbowStops) / sizeof(kRainbowStops[0]));
+    switch (qBound(0, postScalarBarStyle().colorMapPreset, 3))
+    {
+    case 1:
+        stops = kCoolWarmStops;
+        stopCount = int(sizeof(kCoolWarmStops) / sizeof(kCoolWarmStops[0]));
+        break;
+    case 2:
+        stops = kViridisStops;
+        stopCount = int(sizeof(kViridisStops) / sizeof(kViridisStops[0]));
+        break;
+    case 3:
+        stops = kGrayscaleStops;
+        stopCount = int(sizeof(kGrayscaleStops) / sizeof(kGrayscaleStops[0]));
+        break;
+    default:
+        break;
+    }
 
     constexpr int tableSize = 512;
-    constexpr int stopCount = int(sizeof(kStops) / sizeof(kStops[0]));
     lut->SetNumberOfTableValues(tableSize);
     lut->SetTableRange(minV, maxV);
+    const bool banded = postContourIsBanded();
+    const QVector<double> bandEdges =
+        banded ? computePostContourLevels(minV, maxV, postContourStyle().levels) : QVector<double>{};
+    const int bandCount = bandEdges.size() + 1;
     for (int i = 0; i < tableSize; ++i)
     {
-        const double tableT = double(i) / double(tableSize - 1);
+        double tableT = double(i) / double(tableSize - 1);
+        if (banded && !bandEdges.isEmpty())
+        {
+            const double val = minV + (maxV - minV) * (double(i) + 0.5) / double(tableSize);
+            int band = 0;
+            while (band < bandEdges.size() && val >= bandEdges.at(band))
+                ++band;
+            tableT = bandCount > 1 ? double(band) / double(bandCount - 1) : 0.5;
+        }
         const double t = postScalarBarStyle().reverseColors ? 1.0 - tableT : tableT;
         int hi = 1;
-        while (hi < stopCount && t > kStops[hi].t)
+        while (hi < stopCount && t > stops[hi].t)
             ++hi;
         hi = std::min(hi, stopCount - 1);
         const int lo = std::max(0, hi - 1);
-        const double span = std::max(kStops[hi].t - kStops[lo].t, 1.0e-12);
-        const double u = std::clamp((t - kStops[lo].t) / span, 0.0, 1.0);
+        const double span = std::max(stops[hi].t - stops[lo].t, 1.0e-12);
+        const double u = std::clamp((t - stops[lo].t) / span, 0.0, 1.0);
         lut->SetTableValue(
             i,
-            kStops[lo].r + (kStops[hi].r - kStops[lo].r) * u,
-            kStops[lo].g + (kStops[hi].g - kStops[lo].g) * u,
-            kStops[lo].b + (kStops[hi].b - kStops[lo].b) * u,
+            stops[lo].r + (stops[hi].r - stops[lo].r) * u,
+            stops[lo].g + (stops[hi].g - stops[lo].g) * u,
+            stops[lo].b + (stops[hi].b - stops[lo].b) * u,
             1.0);
     }
     lut->SetNanColor(0.55, 0.55, 0.55, 1.0);
@@ -1360,6 +2016,7 @@ inline bool postActorSupportsRepresentationControl(const QString& id)
            !lower.contains(QStringLiteral("vector")) &&
            !lower.contains(QStringLiteral("glyph")) &&
            !lower.contains(QStringLiteral("probe")) &&
+           !lower.contains(QStringLiteral("extrema")) &&
            !lower.contains(QStringLiteral("mesh-edges")) &&
            !lower.contains(QStringLiteral("context-model")) &&
            !lower.contains(QStringLiteral("outline"));
@@ -1452,6 +2109,7 @@ inline void applyStandardPostScalarBar(vtkScalarBarActor* scalarBar)
     scalarBar->SetMaximumHeightInPixels(2000);
     scalarBar->UseCustomLabelsOff();
     scalarBar->SetCustomLabels(nullptr);
+    scalarBar->SetMaximumNumberOfColors(postContourIsBanded() ? 512 : 256);
     const bool failureType = postDisplayFieldContext().valid &&
                              postIsFailureTypeField(postDisplayFieldContext().fieldName);
     scalarBar->SetNumberOfLabels(failureType ? 3 : style.tickCount);
@@ -1464,6 +2122,33 @@ inline void applyStandardPostScalarBar(vtkScalarBarActor* scalarBar)
             labels->InsertNextValue(static_cast<double>(i));
         scalarBar->SetCustomLabels(labels);
         scalarBar->UseCustomLabelsOn();
+    }
+    else if (postContourIsBanded() && style.tickMode == 0 && scalarBar->GetLookupTable())
+    {
+        // 离散色带模式下，自动刻度直接对齐每一条等值线分界值，实现“看色带即可精准读值”。
+        const double* range = scalarBar->GetLookupTable()->GetRange();
+        const double lo = range[0];
+        const double hi = range[1];
+        if (std::isfinite(lo) && std::isfinite(hi) && hi > lo)
+        {
+            const QVector<double> bandEdges =
+                computePostContourLevels(lo, hi, postContourStyle().levels);
+            if (!bandEdges.isEmpty() && bandEdges.size() <= 18)
+            {
+                const double step = bandEdges.size() >= 2
+                                        ? std::abs(bandEdges[1] - bandEdges[0])
+                                        : (hi - lo) * 0.5;
+                auto labels = vtkSmartPointer<vtkDoubleArray>::New();
+                if ((bandEdges.first() - lo) > step * 0.45)
+                    labels->InsertNextValue(lo);
+                for (double v : bandEdges)
+                    labels->InsertNextValue(v);
+                if ((hi - bandEdges.last()) > step * 0.45)
+                    labels->InsertNextValue(hi);
+                scalarBar->SetCustomLabels(labels);
+                scalarBar->UseCustomLabelsOn();
+            }
+        }
     }
     else if (style.tickMode != 0 && scalarBar->GetLookupTable())
     {
@@ -1575,6 +2260,11 @@ inline void applyStandardPostScalarBar(VisualWidgetService* service, const QStri
     applyStandardPostScalarBar(scalarBar);
     const QString resolvedTitle = resolvedPostScalarBarTitle(title);
     service->setScalarBarTitle(resolvedTitle, false);
+    if (auto* lut = scalarBar->GetLookupTable())
+    {
+        const double* r = lut->GetRange();
+        updatePostMonochromeTitleBadge(service, resolvedTitle, r[0], r[1]);
+    }
     scalarBar->Modified();
 }
 
@@ -1681,6 +2371,7 @@ inline bool editPostDisplaySettings(QWidget* parent, VisualWidgetService* servic
 
     QCheckBox* contourEnabled = nullptr;
     QSpinBox* contourLevels = nullptr;
+    QDoubleSpinBox* contourLineWidth = nullptr;
     QCheckBox* contourLabels = nullptr;
     QSpinBox* contourLabelFont = nullptr;
     if (supportsContours)
@@ -1691,14 +2382,23 @@ inline bool editPostDisplaySettings(QWidget* parent, VisualWidgetService* servic
         contourEnabled = new QCheckBox(QStringLiteral("显示等值线"), contourGroup);
         contourEnabled->setChecked(contour.enabled);
         auto* contourMode = new QComboBox(contourGroup);
-        contourMode->addItem(QStringLiteral("叠加云图"), 0);
-        contourMode->addItem(QStringLiteral("黑白等值线"), 1);
-        contourMode->setCurrentIndex(contourMode->findData(contour.monochrome ? 1 : 0));
+        contourMode->addItem(QStringLiteral("连续云图 + 等值线"), 0);
+        contourMode->addItem(QStringLiteral("离散色带 + 等值线"), 1);
+        contourMode->addItem(QStringLiteral("黑白等值线"), 2);
+        contourMode->setCurrentIndex(
+            contourMode->findData(qBound(0, contour.displayMode, 2)));
         contourMode->setObjectName(QStringLiteral("postContourModeCombo"));
         contourLevels = makeSpin(2, 30, contour.levels);
+        contourLineWidth = new CompactDoubleSpinBox(contourGroup);
+        contourLineWidth->setRange(0.5, 4.0);
+        contourLineWidth->setDecimals(1);
+        contourLineWidth->setSingleStep(0.5);
+        contourLineWidth->setSuffix(QStringLiteral(" px"));
+        contourLineWidth->setValue(qBound(0.5, contour.lineWidth, 4.0));
         contourForm->addRow(contourEnabled);
         contourForm->addRow(QStringLiteral("显示方式"), contourMode);
         contourForm->addRow(QStringLiteral("等值线数量"), contourLevels);
+        contourForm->addRow(QStringLiteral("线宽"), contourLineWidth);
         if (supportsContourLabels)
         {
             contourLabels = new QCheckBox(QStringLiteral("显示数值"), contourGroup);
@@ -1706,6 +2406,22 @@ inline bool editPostDisplaySettings(QWidget* parent, VisualWidgetService* servic
             contourLabelFont = makeSpin(8, 28, contour.labelFont);
             contourForm->addRow(contourLabels, contourLabelFont);
         }
+        auto syncContourDialogEnabled = [=]() {
+            const bool on = contourEnabled->isChecked();
+            contourMode->setEnabled(on);
+            contourLevels->setEnabled(on);
+            contourLineWidth->setEnabled(on);
+            if (contourLabels)
+                contourLabels->setEnabled(on);
+            if (contourLabelFont)
+                contourLabelFont->setEnabled(on && contourLabels && contourLabels->isChecked());
+        };
+        syncContourDialogEnabled();
+        QObject::connect(contourEnabled, &QCheckBox::toggled, contourGroup,
+                         [syncContourDialogEnabled](bool) { syncContourDialogEnabled(); });
+        if (contourLabels)
+            QObject::connect(contourLabels, &QCheckBox::toggled, contourGroup,
+                             [syncContourDialogEnabled](bool) { syncContourDialogEnabled(); });
         rootLayout->addWidget(contourGroup);
     }
 
@@ -1751,8 +2467,10 @@ inline bool editPostDisplaySettings(QWidget* parent, VisualWidgetService* servic
         PostContourStyle& contour = postContourStyle();
         contour.enabled = contourEnabled && contourEnabled->isChecked();
         if (auto* contourMode = dialog.findChild<QComboBox*>(QStringLiteral("postContourModeCombo")))
-            contour.monochrome = contourMode->currentData().toInt() == 1;
+            setPostContourDisplayMode(contourMode->currentData().toInt());
         contour.levels = contourLevels ? contourLevels->value() : contour.levels;
+        if (contourLineWidth)
+            contour.lineWidth = qBound(0.5, contourLineWidth->value(), 4.0);
         if (supportsContourLabels)
         {
             contour.labels = contourLabels && contourLabels->isChecked();
@@ -1809,13 +2527,13 @@ inline vtkSmartPointer<vtkActor> createPostContourActor(vtkAlgorithmOutput* inpu
     contour->ComputeGradientsOff();
     contour->ComputeScalarsOn();
     contour->UseScalarTreeOn();
-    const int levels = qMax(2, postContourStyle().levels);
-    contour->SetNumberOfContours(levels);
-    for (int i = 0; i < levels; ++i)
-    {
-        const double t = double(i + 1) / double(levels + 1);
-        contour->SetValue(i, minV + (maxV - minV) * t);
-    }
+    const QVector<double> contourValues =
+        computePostContourLevels(minV, maxV, postContourStyle().levels);
+    if (contourValues.isEmpty())
+        return nullptr;
+    contour->SetNumberOfContours(contourValues.size());
+    for (int i = 0; i < contourValues.size(); ++i)
+        contour->SetValue(i, contourValues.at(i));
 
     auto stripper = vtkSmartPointer<vtkStripper>::New();
     stripper->SetInputConnection(contour->GetOutputPort());
@@ -1837,13 +2555,283 @@ inline vtkSmartPointer<vtkActor> createPostContourActor(vtkAlgorithmOutput* inpu
     auto actor = vtkSmartPointer<vtkActor>::New();
     actor->SetMapper(mapper);
     actor->PickableOff();
-    actor->GetProperty()->LightingOff();
-    actor->GetProperty()->SetColor(0.10, 0.10, 0.10);
-    actor->GetProperty()->SetOpacity(1.0);
-    actor->GetProperty()->SetLineWidth(1.0);
+    applyPostContourLineStyle(actor);
     // 不在 Actor 层做 Tube、Shader 或局部 depth hack。
     // 共面关系由 setPostCoincidentTopologyActive() 在视图层统一处理。
     return actor;
+}
+
+inline vtkSmartPointer<vtkActor2D> createPostContourLabelActor(vtkPolyData* contourData,
+                                                               const QString& scalarName,
+                                                               double minV, double maxV,
+                                                               vtkRenderer* renderer = nullptr,
+                                                               bool cullOccluded3D = true)
+{
+    if (!contourData || scalarName.isEmpty() || !postContourStyle().enabled ||
+        !postContourStyle().labels || !(maxV > minV))
+        return nullptr;
+
+    const QByteArray scalarNameUtf8 = scalarName.toUtf8();
+    vtkDataArray* contourScalars =
+        contourData->GetPointData()
+            ? contourData->GetPointData()->GetArray(scalarNameUtf8.constData())
+            : nullptr;
+    if (!contourScalars || contourData->GetNumberOfCells() <= 0 ||
+        contourScalars->GetNumberOfTuples() < contourData->GetNumberOfPoints())
+        return nullptr;
+
+    struct LabelAnchor
+    {
+        double value{0.0};
+        double pos[3]{0.0, 0.0, 0.0};
+        double length{0.0};
+    };
+
+    const double span = std::max(std::abs(maxV - minV), 1.0e-12);
+    const double levelTol = span * 1.0e-5;
+    double bounds[6]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    contourData->GetBounds(bounds);
+    const double diag = std::sqrt(
+        (bounds[1] - bounds[0]) * (bounds[1] - bounds[0]) +
+        (bounds[3] - bounds[2]) * (bounds[3] - bounds[2]) +
+        (bounds[5] - bounds[4]) * (bounds[5] - bounds[4]));
+    // 3D 实体保留足够候选（薄板顶/底面均需有候选，由深度剔除与屏幕防碰撞筛选）；
+    // 2D 切面每级保留 1 个最长主线标注，避免小切面上紧挨着重复标出两个相同数字。
+    const double minWorldSep = std::max(diag * (cullOccluded3D ? 0.10 : 0.38), 1.0e-9);
+    const double minPolyLen = diag * 0.045;
+    const int maxPerLevel = cullOccluded3D ? 4 : 1;
+
+    QVector<double> levelKeys;
+    QVector<QVector<LabelAnchor>> levelBuckets;
+
+    const vtkIdType cellCount = contourData->GetNumberOfCells();
+    for (vtkIdType ci = 0; ci < cellCount; ++ci)
+    {
+        vtkCell* cell = contourData->GetCell(ci);
+        vtkIdList* ids = cell ? cell->GetPointIds() : nullptr;
+        if (!ids || ids->GetNumberOfIds() < 2)
+            continue;
+
+        const vtkIdType count = ids->GetNumberOfIds();
+        const double value = contourScalars->GetComponent(ids->GetId(count / 2), 0);
+        if (!std::isfinite(value))
+            continue;
+
+        // 按弧长求真正中点，避免加密网格区锚点偏挤到一侧
+        QVector<double> cumLen;
+        cumLen.reserve(static_cast<int>(count));
+        cumLen.push_back(0.0);
+        double prev[3]{0.0, 0.0, 0.0};
+        contourData->GetPoint(ids->GetId(0), prev);
+        for (vtkIdType pi = 1; pi < count; ++pi)
+        {
+            double cur[3]{0.0, 0.0, 0.0};
+            contourData->GetPoint(ids->GetId(pi), cur);
+            const double dx = cur[0] - prev[0];
+            const double dy = cur[1] - prev[1];
+            const double dz = cur[2] - prev[2];
+            cumLen.push_back(cumLen.last() + std::sqrt(dx * dx + dy * dy + dz * dz));
+            prev[0] = cur[0];
+            prev[1] = cur[1];
+            prev[2] = cur[2];
+        }
+        const double totalLen = cumLen.last();
+        if (!(totalLen > 0.0))
+            continue;
+
+        const double halfLen = 0.5 * totalLen;
+        double midPos[3]{0.0, 0.0, 0.0};
+        contourData->GetPoint(ids->GetId(count / 2), midPos);
+        for (int pi = 1; pi < cumLen.size(); ++pi)
+        {
+            if (cumLen[pi] >= halfLen)
+            {
+                const double segLen = std::max(cumLen[pi] - cumLen[pi - 1], 1.0e-12);
+                const double frac = qBound(0.0, (halfLen - cumLen[pi - 1]) / segLen, 1.0);
+                double a[3]{0.0, 0.0, 0.0}, b[3]{0.0, 0.0, 0.0};
+                contourData->GetPoint(ids->GetId(pi - 1), a);
+                contourData->GetPoint(ids->GetId(pi), b);
+                for (int k = 0; k < 3; ++k)
+                    midPos[k] = a[k] + (b[k] - a[k]) * frac;
+                break;
+            }
+        }
+
+        int bucketIdx = -1;
+        for (int i = 0; i < levelKeys.size(); ++i)
+        {
+            if (std::abs(levelKeys[i] - value) <= levelTol)
+            {
+                bucketIdx = i;
+                break;
+            }
+        }
+        if (bucketIdx < 0)
+        {
+            bucketIdx = levelKeys.size();
+            levelKeys.push_back(value);
+            levelBuckets.push_back({});
+        }
+        LabelAnchor anchor;
+        anchor.value = value;
+        anchor.pos[0] = midPos[0];
+        anchor.pos[1] = midPos[1];
+        anchor.pos[2] = midPos[2];
+        anchor.length = totalLen;
+        levelBuckets[bucketIdx].push_back(anchor);
+    }
+
+    if (levelBuckets.isEmpty())
+        return nullptr;
+
+    const QVector<double> plannedLevels =
+        computePostContourLevels(minV, maxV, postContourStyle().levels);
+    double stepHint = span / double(std::max(2, postContourStyle().levels + 1));
+    if (plannedLevels.size() >= 2)
+    {
+        const double d = std::abs(plannedLevels[1] - plannedLevels[0]);
+        if (d > 0.0 && std::isfinite(d))
+            stepHint = d;
+    }
+
+    auto labelPoints = vtkSmartPointer<vtkPoints>::New();
+    auto labelStrings = vtkSmartPointer<vtkStringArray>::New();
+    labelStrings->SetName("ContourLabelText");
+    auto labelPriorities = vtkSmartPointer<vtkDoubleArray>::New();
+    labelPriorities->SetName("ContourLabelPriority");
+
+    const int precision = postScalarBarStyle().precision;
+    for (auto& bucket : levelBuckets)
+    {
+        std::sort(bucket.begin(), bucket.end(),
+                  [](const LabelAnchor& a, const LabelAnchor& b) { return a.length > b.length; });
+        QVector<LabelAnchor> chosen;
+        chosen.reserve(maxPerLevel);
+        for (const LabelAnchor& cand : bucket)
+        {
+            if (chosen.size() >= maxPerLevel)
+                break;
+            // 已有较长主线时跳过极短碎片线，减少角落噪点标注
+            if (!chosen.isEmpty() && cand.length < minPolyLen)
+                continue;
+            bool tooClose = false;
+            for (const LabelAnchor& prev : chosen)
+            {
+                const double dx = cand.pos[0] - prev.pos[0];
+                const double dy = cand.pos[1] - prev.pos[1];
+                const double dz = cand.pos[2] - prev.pos[2];
+                if (std::sqrt(dx * dx + dy * dy + dz * dz) < minWorldSep)
+                {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose)
+                continue;
+            chosen.push_back(cand);
+        }
+        for (const LabelAnchor& c : chosen)
+        {
+            labelPoints->InsertNextPoint(c.pos);
+            const QByteArray textUtf8 =
+                formatPostContourValue(c.value, stepHint, precision).toUtf8();
+            labelStrings->InsertNextValue(textUtf8.constData());
+            labelPriorities->InsertNextValue(c.length);
+        }
+    }
+
+    if (labelPoints->GetNumberOfPoints() <= 0)
+        return nullptr;
+
+    auto labelPoly = vtkSmartPointer<vtkPolyData>::New();
+    labelPoly->SetPoints(labelPoints);
+    labelPoly->GetPointData()->AddArray(labelStrings);
+    labelPoly->GetPointData()->AddArray(labelPriorities);
+
+    auto textProp = vtkSmartPointer<vtkTextProperty>::New();
+    const bool dark = StyleManager::currentThemeName() == QStringLiteral("dark");
+    textProp->SetFontSize(qBound(8, postContourStyle().labelFont, 28));
+    textProp->SetColor(dark ? 0.94 : 0.08, dark ? 0.96 : 0.10, dark ? 0.98 : 0.14);
+    textProp->SetBold(0);
+    textProp->SetShadow(0);
+    // vtkLabelPlacementMapper 按左下角原点计算圆角底框，需保持 Left + Bottom 对齐才能精确居中。
+    textProp->SetJustificationToLeft();
+    textProp->SetVerticalJustificationToBottom();
+    const QString fontPath = postContourYaHeiFontPath();
+    if (!fontPath.isEmpty())
+    {
+        const QByteArray fontBytes = fontPath.toLocal8Bit();
+        textProp->SetFontFamily(VTK_FONT_FILE);
+        textProp->SetFontFile(fontBytes.constData());
+    }
+
+    auto hierarchy = vtkSmartPointer<vtkPointSetToLabelHierarchy>::New();
+    if (cullOccluded3D && renderer)
+    {
+        // 三维实体按当前视角深度缓冲剔除背面被遮挡的标注，避免背面文字穿透前景
+        auto visible = vtkSmartPointer<vtkSelectVisiblePoints>::New();
+        visible->SetInputData(labelPoly);
+        visible->SetRenderer(renderer);
+        visible->SetTolerance(0.015);
+        hierarchy->SetInputConnection(visible->GetOutputPort());
+    }
+    else
+    {
+        hierarchy->SetInputData(labelPoly);
+    }
+    hierarchy->SetLabelArrayName("ContourLabelText");
+    hierarchy->SetPriorityArrayName("ContourLabelPriority");
+    hierarchy->SetTextProperty(textProp);
+    hierarchy->SetTargetLabelCount(64);
+    hierarchy->SetMaximumDepth(4);
+
+    // vtkLabelPlacementMapper 自动做屏幕空间碰撞去重；
+    // 黑白模式下用与底色一致的紧贴衬底近似“断线嵌字”，云图模式下收紧边距去除厚重白贴纸感。
+    auto placementMapper = vtkSmartPointer<vtkLabelPlacementMapper>::New();
+    placementMapper->SetInputConnection(hierarchy->GetOutputPort());
+    const bool mono = postContourIsMonochrome();
+    if (mono)
+    {
+        placementMapper->SetShapeToRect();
+        placementMapper->SetStyleToFilled();
+        placementMapper->SetBackgroundColor(dark ? 0.24 : 0.965, dark ? 0.27 : 0.975,
+                                            dark ? 0.31 : 0.99);
+        placementMapper->SetBackgroundOpacity(0.95);
+        placementMapper->SetMargin(1.5);
+    }
+    else
+    {
+        placementMapper->SetShapeToRoundedRect();
+        placementMapper->SetStyleToFilled();
+        placementMapper->SetBackgroundColor(dark ? 0.14 : 1.0, dark ? 0.17 : 1.0,
+                                            dark ? 0.21 : 1.0);
+        placementMapper->SetBackgroundOpacity(dark ? 0.78 : 0.74);
+        placementMapper->SetMargin(1.5);
+    }
+    placementMapper->SetMaximumLabelFraction(0.20);
+    placementMapper->PlaceAllLabelsOff();
+    placementMapper->UseDepthBufferOff();
+
+    auto labelActor = vtkSmartPointer<vtkActor2D>::New();
+    labelActor->SetMapper(placementMapper);
+    labelActor->PickableOff();
+    return labelActor;
+}
+
+inline vtkSmartPointer<vtkActor2D> createPostContourLabelActor(vtkActor* contourActor,
+                                                               const QString& scalarName,
+                                                               double minV, double maxV,
+                                                               vtkRenderer* renderer = nullptr,
+                                                               bool cullOccluded3D = true)
+{
+    if (!contourActor)
+        return nullptr;
+    auto* contourMapper = vtkPolyDataMapper::SafeDownCast(contourActor->GetMapper());
+    if (!contourMapper)
+        return nullptr;
+    contourMapper->Update();
+    return createPostContourLabelActor(contourMapper->GetInput(), scalarName, minV, maxV,
+                                       renderer, cullOccluded3D);
 }
 
 inline vtkSmartPointer<vtkActor> createPostContextModelActor(vtkUnstructuredGrid* displayGrid)

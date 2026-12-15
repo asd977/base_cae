@@ -1,4 +1,5 @@
 #include "CellAreaPickGeometry.h"
+#include "EventManager.h"
 #include "PickManager.h"
 #include "PluginInterface.h"
 #include "ProjectNode.h"
@@ -12,6 +13,7 @@
 #include "services/UiFrameService.h"
 #include "services/VisualWidgetService.h"
 #include "struct/MeshMap.h"
+#include "../plugins/Base_Mesh/core/SmeshGridMerger.h"
 #include "../plugins/Base_Solver/CaveExcavationBodyPage.h"
 #include "../plugins/Base_Solver/SlopeExcavationProtocol.h"
 
@@ -54,6 +56,7 @@
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
 #include <vtkSmartPointer.h>
+#include <vtkStringArray.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkUnstructuredGridWriter.h>
 
@@ -944,6 +947,228 @@ void testWorkflowWithPlugins(QApplication& app)
     check(!visuals->getProp(QStringLiteral("mesh.grouping.selection.preview")) &&
               !page->property("mesh.grouping.preview.pending").toBool(),
           "leaving the page cancels queued preview and removes the overlay");
+
+    // 7. ID / Group / Domain mapping chain regression checks (Bugs #1-#9 + zero-copy pointer)
+    {
+        // Zero-copy mshPickMapSolidPtr() matches mshPickMapSolid()
+        const MshPickMap* pickPtr = mesh->mshPickMapSolidPtr();
+        check(pickPtr != nullptr && pickPtr->tagSets.size() == mesh->mshPickMapSolid().tagSets.size(),
+              "mshPickMapSolidPtr returns valid zero-copy map");
+
+        // Bug #2: Multi-region REGION (src_part + GroupName) survives VTU cache deletion & IIIN.DAT rebuild
+        auto multiReg = makeHexStripGrid(4, 1, 3);
+        auto* sp = vtkIntArray::SafeDownCast(multiReg->GetCellData()->GetArray("src_part"));
+        auto gn = vtkSmartPointer<vtkStringArray>::New();
+        gn->SetName("GroupName");
+        gn->SetNumberOfValues(4);
+        for (vtkIdType cid = 0; cid < 4; ++cid)
+        {
+            const int rid = (cid < 2) ? 1 : 2;
+            sp->SetValue(cid, rid);
+            gn->SetValue(cid, rid == 1 ? "围岩" : "断层带");
+        }
+        multiReg->GetCellData()->AddArray(gn);
+        const QString multiPath = projectDir.filePath("multi_region.vtk");
+        check(writeVtkGrid(multiReg, multiPath), "write multi-region vtk");
+        check(mesh->importGeneratedSmeshMesh(multiPath, &err), qPrintable(err));
+        check((mesh->domainCells({"REGION", 3, 1}) == QSet<MeshIdType>{0, 1}), "multi-region initial REGION=1");
+        check((mesh->domainCells({"REGION", 3, 2}) == QSet<MeshIdType>{2, 3}), "multi-region initial REGION=2");
+        check(mesh->saveProject(), "save multi-region project");
+
+        // Delete VTU binary & display caches to force IIIN.DAT rebuild
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_grid.vtu")));
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_surface.vtp")));
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_line.vtu")));
+        mesh->closeProject();
+        check(mesh->loadProject(), "reload multi-region from IIIN.DAT without VTU cache");
+        check((mesh->domainCells({"REGION", 3, 1}) == QSet<MeshIdType>{0, 1}),
+              "REGION=1 survives VTU cache deletion");
+        check((mesh->domainCells({"REGION", 3, 2}) == QSet<MeshIdType>{2, 3}),
+              "REGION=2 survives VTU cache deletion");
+        check(mesh->domainDisplayText({"REGION", 3, 2}).contains(QStringLiteral("断层带")),
+              "REGION GroupName survives VTU cache deletion");
+        // Second reload hits the freshly rebuilt VTU cache and must STILL keep REGION=1 & REGION=2
+        mesh->closeProject();
+        check(mesh->loadProject(), "second reload from rebuilt VTU cache");
+        check((mesh->domainCells({"REGION", 3, 1}) == QSet<MeshIdType>{0, 1}) &&
+                  (mesh->domainCells({"REGION", 3, 2}) == QSet<MeshIdType>{2, 3}),
+              "rebuilt VTU cache preserves restored REGION arrays");
+
+        // Bug #6: Carving provenance reuse on edit + restore on edit & delete
+        int carveTestId = 0;
+        check(mesh->saveSelectionGroup(0, QStringLiteral("局部剥离"), {1}, QStringLiteral("#4CAF50"),
+                                       true, &carveTestId, &err) && carveTestId > 0, qPrintable(err));
+        check((mesh->domainCells({"REGION", 3, 1}) == QSet<MeshIdType>{0}),
+              "carving {1} leaves REGION=1 with {0}");
+        check(mesh->availableDomains(QStringLiteral("REGION")).size() == 3,
+              "carving creates exactly 1 new REGION");
+        // Re-edit the carved group to {0, 1} and back to {1}: must reuse carved ID, never leak a 4th REGION
+        check(mesh->saveSelectionGroup(carveTestId, QStringLiteral("局部剥离改"), {0, 1}, QStringLiteral("#4CAF50"),
+                                       true, &carveTestId, &err), qPrintable(err));
+        check(mesh->saveSelectionGroup(carveTestId, QStringLiteral("局部剥离回"), {1}, QStringLiteral("#4CAF50"),
+                                       true, &carveTestId, &err), qPrintable(err));
+        check((mesh->domainCells({"REGION", 3, 1}) == QSet<MeshIdType>{0}),
+              "shrinking carved group restores removed cell 0 back to REGION=1");
+        check(mesh->availableDomains(QStringLiteral("REGION")).size() == 3,
+              "editing carved group reuses carved REGION ID without creating orphan regions");
+        check(mesh->deleteSelectionGroup(carveTestId, &err), qPrintable(err));
+        check((mesh->domainCells({"REGION", 3, 1}) == QSet<MeshIdType>{0, 1}) &&
+                  mesh->availableDomains(QStringLiteral("REGION")).size() == 2,
+              "deleting carved group restores carved cell 1 back to REGION=1");
+
+        // Bug #3: Mixed-dim grid (leading 2D quad + 4 3D hexes) Selection cellIds remap on IIIN.DAT reload
+        auto mixedGrid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        auto mixedPts = vtkSmartPointer<vtkPoints>::New();
+        mixedPts->DeepCopy(multiReg->GetPoints());
+        mixedGrid->SetPoints(mixedPts);
+        QHash<QString, vtkSmartPointer<vtkIntArray>> mArr;
+        for (const QString& n : {"MATYPE", "LAYER", "src_part", "KETYPE", "CELL_DIM", "elem_id"})
+        {
+            auto a = vtkSmartPointer<vtkIntArray>::New();
+            a->SetName(n.toUtf8().constData());
+            mArr.insert(n, a);
+            mixedGrid->GetCellData()->AddArray(a);
+        }
+        // Cell 0: lower-dim quad on x=0 face (dropped by IIIN.DAT export)
+        vtkNew<vtkIdList> qIds;
+        qIds->InsertNextId(0); qIds->InsertNextId(1); qIds->InsertNextId(3); qIds->InsertNextId(2);
+        mixedGrid->InsertNextCell(VTK_QUAD, qIds);
+        mArr["MATYPE"]->InsertNextValue(0);
+        mArr["LAYER"]->InsertNextValue(0);
+        mArr["src_part"]->InsertNextValue(0);
+        mArr["KETYPE"]->InsertNextValue(0);
+        mArr["CELL_DIM"]->InsertNextValue(2);
+        mArr["elem_id"]->InsertNextValue(0);
+        // Cells 1..4: the 4 hexes from multiReg
+        for (vtkIdType hc = 0; hc < 4; ++hc)
+        {
+            mixedGrid->InsertNextCell(multiReg->GetCellType(hc), multiReg->GetCell(hc)->GetPointIds());
+            mArr["MATYPE"]->InsertNextValue(3);
+            mArr["LAYER"]->InsertNextValue(1);
+            mArr["src_part"]->InsertNextValue(hc < 2 ? 1 : 2);
+            mArr["KETYPE"]->InsertNextValue(6);
+            mArr["CELL_DIM"]->InsertNextValue(3);
+            mArr["elem_id"]->InsertNextValue(static_cast<int>(hc + 1));
+        }
+        const QString mixedPath = projectDir.filePath("mixed_dim.vtk");
+        check(writeVtkGrid(mixedGrid, mixedPath), "write mixed-dim vtk");
+        check(mesh->importGeneratedSmeshMesh(mixedPath, &err), qPrintable(err));
+        int mixedSelId = 0;
+        check(mesh->saveSelectionGroup(0, QStringLiteral("跨快照选区"), {2, 4}, QStringLiteral("#2196F3"),
+                                       false, &mixedSelId, &err) && mixedSelId > 0, qPrintable(err));
+        check(mesh->saveProject(), "save mixed-dim project");
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_grid.vtu")));
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_surface.vtp")));
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_line.vtu")));
+        mesh->closeProject();
+        check(mesh->loadProject(), "reload mixed-dim project from IIIN.DAT");
+        check(mesh->getVtkUnstructuredGrid()->GetNumberOfCells() == 4,
+              "IIIN.DAT reload drops lower-dim quad leaving 4 solid cells");
+        check((mesh->domainCells({"Selection", 3, mixedSelId}) == QSet<MeshIdType>{1, 3}),
+              "Selection cellIds {2,4} remapped accurately to {1,3} after IIIN.DAT reload");
+
+        // Bug #5: removeBarElementRecord remaps Selection cellIds & preserves remaining bar records
+        check(mesh->importGeneratedSmeshMesh(multiPath, &err), qPrintable(err));
+        int barSelId = 0;
+        check(mesh->saveSelectionGroup(0, QStringLiteral("删杆保留区"), {1, 3}, QStringLiteral("#FF9800"),
+                                       false, &barSelId, &err) && barSelId > 0, qPrintable(err));
+        BarElementPlacement p1;
+        p1.start = {0.5, 0.5, 0.0}; p1.end = {0.5, 0.5, 1.0};
+        p1.segmentCount = 2; p1.arrayCount = 1; p1.installationLayer = -1; p1.matype = 10;
+        p1.placementUuid = QStringLiteral("bar-place-1");
+        BarElementPlacement p2;
+        p2.start = {2.5, 0.5, 0.0}; p2.end = {2.5, 0.5, 1.0};
+        p2.segmentCount = 2; p2.arrayCount = 1; p2.installationLayer = -2; p2.matype = 11;
+        p2.placementUuid = QStringLiteral("bar-place-2");
+        check(mesh->appendBarElements(p1, &err), qPrintable(err));
+        check(mesh->appendBarElements(p2, &err), qPrintable(err));
+        const auto barsBefore = mesh->barElementRecords();
+        check(barsBefore.size() == 2, "two bar element records appended");
+        check(mesh->removeBarElementRecord(barsBefore.first().id, &err), qPrintable(err));
+        check(mesh->barElementRecords().size() == 1, "one bar record remains after deletion");
+        check((mesh->domainCells({"Selection", 3, barSelId}) == QSet<MeshIdType>{1, 3}),
+              "Selection cellIds remain valid after removeBarElementRecord");
+
+        // Bug #8: SmeshGridMerger::mergeBySrcPart preserves negative LAYER and BAR_* arrays
+        {
+            vtkUnstructuredGrid* baseWithBar = mesh->getVtkUnstructuredGrid();
+            check(baseWithBar != nullptr, "base grid with bar present");
+            auto subReg2 = makeHexStripGrid(2, 2, 3);
+            QString mergeErr;
+            auto merged = SmeshGridMerger::mergeBySrcPart(baseWithBar, subReg2, QSet<int>{2}, &mergeErr);
+            check(merged != nullptr, qPrintable(mergeErr));
+            auto* mergedLayer = vtkIntArray::SafeDownCast(merged->GetCellData()->GetArray("LAYER"));
+            auto* mergedBarGroup = vtkIntArray::SafeDownCast(merged->GetCellData()->GetArray("BAR_GROUP"));
+            auto* mergedBarUuid = vtkStringArray::SafeDownCast(
+                merged->GetCellData()->GetAbstractArray("BAR_PLACEMENT_UUID"));
+            check(mergedLayer && mergedBarGroup && mergedBarUuid,
+                  "SmeshGridMerger preserves LAYER, BAR_GROUP, BAR_PLACEMENT_UUID arrays");
+            int retainedNegLayerBars = 0;
+            for (vtkIdType cid = 0; cid < merged->GetNumberOfCells(); ++cid)
+            {
+                if (mergedBarGroup->GetValue(cid) > 0)
+                {
+                    check(mergedLayer->GetValue(cid) == -2,
+                          "SmeshGridMerger preserves negative bar installation LAYER=-2");
+                    check(QString::fromStdString(mergedBarUuid->GetValue(cid)) == QStringLiteral("bar-place-2"),
+                          "SmeshGridMerger preserves BAR_PLACEMENT_UUID");
+                    ++retainedNegLayerBars;
+                }
+            }
+            check(retainedNegLayerBars == 2, "all 2 retained bar cells keep negative LAYER and BAR_* metadata");
+        }
+
+        // Bug #1, #6 (MATYPE carve), #7, #9: .dat import dirty tracking, MATYPE carve, & stale Selection on replace
+        const QString datFilePath = projectDir.filePath("clean_source.dat");
+        check(mesh->exportIiinDatFile(datFilePath, &err), qPrintable(err));
+        auto* meshObj = dynamic_cast<QObject*>(mesh);
+        check(meshObj != nullptr, "mesh service is QObject");
+        int groupsChangedHits = 0;
+        EventManager::instance().registerHandler(QStringLiteral("mesh.groups.changed"),
+                                                 [&](const QVariantMap&) { ++groupsChangedHits; });
+        check(QMetaObject::invokeMethod(meshObj, "importGridFile", Qt::DirectConnection,
+                                        Q_ARG(QString, datFilePath)),
+              "invoke importGridFile on .dat");
+        check(groupsChangedHits > 0, "importGridFile broadcasts mesh.groups.changed");
+        // Previous Selection group from before .dat import must be preserved as stale!
+        bool foundStaleAfterImport = false;
+        for (const MeshTagSet& tag : mesh->selectionTagSets(true))
+        {
+            if (tag.name == QStringLiteral("删杆保留区") && tag.stale && tag.cellIds.isEmpty())
+                foundStaleAfterImport = true;
+        }
+        check(foundStaleAfterImport, "importGridFile preserves prior Selection metadata marked stale");
+        check(mesh->sourceMeshFilePath() == datFilePath,
+              "freshly imported unmodified .dat exposes sourceMeshFilePath");
+
+        // MATYPE carving on .dat grid works AND marks .dat dirty!
+        int datCarveId = 0;
+        check(mesh->saveSelectionGroup(0, QStringLiteral("DAT剥离材料"), {0}, QStringLiteral("#E91E63"),
+                                       true, &datCarveId, &err) && datCarveId > 0, qPrintable(err));
+        check(mesh->sourceMeshFilePath().isEmpty(),
+              "editing MATYPE on imported .dat marks .dat dirty so sourceMeshFilePath becomes empty");
+        // Verify cell 0 got a distinct MATYPE from cell 1, and deleting datCarveId restores cell 0!
+        auto* datMat = vtkIntArray::SafeDownCast(mesh->getVtkUnstructuredGrid()->GetCellData()->GetArray("MATYPE"));
+        check(datMat && datMat->GetValue(0) != datMat->GetValue(1),
+              "carving on MATYPE-backed .dat grid assigns a distinct MATYPE to carved cell");
+        const int origCell1Mat = datMat->GetValue(1);
+        check(mesh->deleteSelectionGroup(datCarveId, &err), qPrintable(err));
+        datMat = vtkIntArray::SafeDownCast(mesh->getVtkUnstructuredGrid()->GetCellData()->GetArray("MATYPE"));
+        check(datMat && datMat->GetValue(0) == origCell1Mat,
+              "deleting carved MATYPE group restores cell 0 back to original MATYPE");
+
+        // Re-import clean .dat and verify applyCompiledMatypesToSolidCells also marks .dat dirty
+        check(QMetaObject::invokeMethod(meshObj, "importGridFile", Qt::DirectConnection,
+                                        Q_ARG(QString, datFilePath)),
+              "re-invoke importGridFile on .dat");
+        check(mesh->sourceMeshFilePath() == datFilePath, "re-imported .dat is clean again");
+        QHash<MeshIdType, int> compiledMats;
+        compiledMats.insert(0, 7);
+        check(mesh->applyCompiledMatypesToSolidCells(compiledMats, &err), qPrintable(err));
+        check(mesh->sourceMeshFilePath().isEmpty(),
+              "applyCompiledMatypesToSolidCells marks .dat dirty so solver exports updated MATYPE");
+    }
+
     mesh->closeProject();
     registry.registerService<ProjectManagerService>(previousTree);
     std::cout << "Workflow: Selection group persistence, carving, ordered override, prune/revert, cavern & slope excavation deduction, and remesh stale checks passed\n";

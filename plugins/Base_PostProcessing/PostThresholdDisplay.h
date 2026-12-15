@@ -1,6 +1,6 @@
 #pragma once
 #include <QString>
-#include <vtkClipDataSet.h>
+#include <vtkTableBasedClipDataSet.h>
 #include <vtkDataArray.h>
 #include <vtkDataObject.h>
 #include <vtkPointData.h>
@@ -39,7 +39,7 @@ inline PostThresholdGrids splitPostThreshold(vtkUnstructuredGrid* source,
         // Two primary outputs preserve all result arrays on both sides.
         for (bool below : {false, true})
         {
-            auto clip = vtkSmartPointer<vtkClipDataSet>::New();
+            auto clip = vtkSmartPointer<vtkTableBasedClipDataSet>::New();
             clip->SetInputData(source);
             clip->SetInputArrayToProcess(0, 0, 0, vtkDataObject::FIELD_ASSOCIATION_POINTS,
                                         field.toUtf8().constData());

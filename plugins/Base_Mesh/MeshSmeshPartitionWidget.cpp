@@ -266,7 +266,7 @@ MeshSmeshPartitionWidget::MeshSmeshPartitionWidget(QWidget* parent)
 
     m_rangeLabel = new QLabel(tr("实体范围：--"), coordEditor);
     m_rangeLabel->setWordWrap(true);
-    m_rangeLabel->setStyleSheet(QStringLiteral("color: palette(mid); font-size: 11px;"));
+    m_rangeLabel->setProperty("secondary", true);
     coordCol->addWidget(m_rangeLabel);
 
     form->addRow(tr("切面方向"), m_axis);

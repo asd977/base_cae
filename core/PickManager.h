@@ -101,6 +101,8 @@ class CORE_EXPORT PickManager : public QObject
 
     static void OnLeftButtonPress(vtkObject* caller, unsigned long, void* clientData, void*);
     static void OnLeftButtonRelease(vtkObject* caller, unsigned long, void* clientData, void*);
+    static void OnLeftButtonReleasePassive(vtkObject* caller, unsigned long, void* clientData,
+                                           void*);
     static void OnRightButtonPress(vtkObject* caller, unsigned long, void* clientData, void*);
     static void OnRightButtonRelease(vtkObject* caller, unsigned long, void* clientData, void*);
     static void OnMouseMove(vtkObject* caller, unsigned long, void* clientData, void*);
@@ -199,6 +201,8 @@ class CORE_EXPORT PickManager : public QObject
     void selectionChanged(const QString& domain, const QString& uuid, PickMode mode, GridKind kind);
     void cellAreaPicked(const QString& domain, const QString& uuid,
                         const QVector<vtkIdType>& cellIds, bool remove);
+    void clickPickEnabledChanged(const QString& domain, const QString& uuid, bool enabled);
+    void interactionStatusChanged(const QString& statusText, bool pickingActive);
 
   private:
     explicit PickManager(QObject* parent = nullptr);
@@ -209,13 +213,15 @@ class CORE_EXPORT PickManager : public QObject
     int nodeIdForPoint(GridKind kind, vtkIdType pointId) const;
 
     // picking
+    void ensureVisualInitialized();
     void setupPicking();
     void teardownPicking();
     bool pickAt(int x, int y);
     DomainKey resolveDomainKeyForCell(GridKind kind, vtkDataSet* ds, vtkIdType cellId) const;
     bool hardwareBoxSelect(int x0, int y0, int x1, int y1, bool deselect = false);
-    void updateDragRect(int x0, int y0, int x1, int y1, bool visible);
+    void updateDragRect(int x0, int y0, int x1, int y1, bool visible, bool deselect = false);
     void updateLassoOverlay(const QPointF* cursorPos = nullptr);
+    void emitInteractionStatus();
     bool cellPickingActive() const;
     bool effectiveCellPickRemove(vtkRenderWindowInteractor* iren) const;
     bool pickSingleTopCellAt(int x, int y, bool remove);
@@ -290,10 +296,12 @@ class CORE_EXPORT PickManager : public QObject
     PickMode m_pickMode = PickMode::Node;
 
     VisualWidgetService* m_visual = nullptr;
+    bool m_visualInitialized = false;
 
     // ============ observers / pickers ============
     vtkSmartPointer<vtkCallbackCommand> m_cbLeftPress;
     vtkSmartPointer<vtkCallbackCommand> m_cbLeftRelease;
+    vtkSmartPointer<vtkCallbackCommand> m_cbLeftReleasePassive;
     vtkSmartPointer<vtkCallbackCommand> m_cbRightPress;
     vtkSmartPointer<vtkCallbackCommand> m_cbRightRelease;
     vtkSmartPointer<vtkCallbackCommand> m_cbMouseMove;
@@ -303,6 +311,7 @@ class CORE_EXPORT PickManager : public QObject
     vtkSmartPointer<vtkHardwareSelector> m_hwSelector;
     unsigned long m_leftPressTag = 0;
     unsigned long m_leftReleaseTag = 0;
+    unsigned long m_leftReleasePassiveTag = 0;
     unsigned long m_rightPressTag = 0;
     unsigned long m_rightReleaseTag = 0;
     unsigned long m_mouseMoveTag = 0;

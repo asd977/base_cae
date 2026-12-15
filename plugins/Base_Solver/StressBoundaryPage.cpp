@@ -387,6 +387,7 @@ QString StressBoundaryPage::pickDomain()
 
 void StressBoundaryPage::beforeLoad()
 {
+    PickManager::instance().updateStructure();
     setupBatchGroupCombo();
     updateSelectionSummary();
     PickManager::instance().activate(pickDomain(), m_uuid, currentPickMode());
@@ -546,8 +547,10 @@ void StressBoundaryPage::setupBatchGroupCombo()
     const bool selectFaces = currentPickMode() == PickMode::Face;
     ui->labelPickHint->setText(
         selectFaces
-            ? QStringLiteral("提示：可框选网格面，或按边界分组添加。")
-            : QStringLiteral("提示：可框选网格边，或按边界分组添加。"));
+            ? QStringLiteral("单击或 Shift 框选网格面，Ctrl 拖拽取消；也可按边界分组添加。")
+            : QStringLiteral("单击或 Shift 框选网格边，Ctrl 拖拽取消；也可按边界分组添加。"));
+    ui->labelPickHint->setWordWrap(true);
+    ui->labelPickHint->setProperty("secondary", true);
     ui->btnClear->setText(selectFaces ? QStringLiteral("清空选面") : QStringLiteral("清空选边"));
 
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
@@ -571,6 +574,10 @@ void StressBoundaryPage::setupBatchGroupCombo()
     }
 
     ui->comboBoxGroup->blockSignals(false);
+    const bool hasGroups = ui->comboBoxGroup->count() > 0;
+    ui->comboBoxGroup->setEnabled(hasGroups);
+    if (ui->btnBatchAdd)
+        ui->btnBatchAdd->setEnabled(hasGroups);
 
     disconnect(ui->comboBoxGroup, nullptr, this, nullptr);
     disconnect(ui->btnBatchAdd, nullptr, this, nullptr);
@@ -588,12 +595,18 @@ void StressBoundaryPage::setupBatchGroupCombo()
                     if (!meshSvc)
                         return;
 
-                    const MshPickMap map = meshSvc->mshPickMapSolid();
+                    MshPickMap fallbackMap;
+                    const MshPickMap* mapPtr = meshSvc->mshPickMapSolidPtr();
+                    if (!mapPtr)
+                    {
+                        fallbackMap = meshSvc->mshPickMapSolid();
+                        mapPtr = &fallbackMap;
+                    }
                     const MeshTagKey key{
                         ui->comboBoxGroup->itemData(row, Qt::UserRole + 1).toString(),
                         ui->comboBoxGroup->itemData(row, Qt::UserRole + 2).toInt(),
                         ui->comboBoxGroup->itemData(row).toInt()};
-                    const MeshTagSet set = map.tagSets.value(key);
+                    const MeshTagSet set = mapPtr->tagSets.value(key);
                     if (currentPickMode() == PickMode::Face)
                     {
                         QVector<vtkIdType> faceKeys;
@@ -636,12 +649,18 @@ void StressBoundaryPage::onGroupChanged(int index)
     if (!meshSvc)
         return;
 
-    const MshPickMap map = meshSvc->mshPickMapSolid();
+    MshPickMap fallbackMap;
+    const MshPickMap* mapPtr = meshSvc->mshPickMapSolidPtr();
+    if (!mapPtr)
+    {
+        fallbackMap = meshSvc->mshPickMapSolid();
+        mapPtr = &fallbackMap;
+    }
     const MeshTagKey key{
         ui->comboBoxGroup->itemData(index, Qt::UserRole + 1).toString(),
         ui->comboBoxGroup->itemData(index, Qt::UserRole + 2).toInt(),
         ui->comboBoxGroup->itemData(index).toInt()};
-    const MeshTagSet set = map.tagSets.value(key);
+    const MeshTagSet set = mapPtr->tagSets.value(key);
 
     if (currentPickMode() == PickMode::Face)
     {

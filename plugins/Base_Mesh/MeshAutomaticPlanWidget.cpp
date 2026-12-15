@@ -1,4 +1,5 @@
 #include "MeshAutomaticPlanWidget.h"
+#include <StyleManager.h>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -31,9 +32,7 @@ MeshAutomaticPlanWidget::MeshAutomaticPlanWidget(QWidget* parent)
     m_simplifiedNotice->setObjectName(QStringLiteral("automaticPlanSimplifiedNotice"));
     m_simplifiedNotice->setWordWrap(true);
     m_simplifiedNotice->setTextFormat(Qt::PlainText);
-    m_simplifiedNotice->setStyleSheet(QStringLiteral(
-        "background: #fff7e6; color: #8c5200; border: 1px solid #ffd591; "
-        "border-radius: 4px; padding: 6px 8px;"));
+    m_simplifiedNotice->setProperty("warningBanner", true);
     m_simplifiedNotice->hide();
     layout->addWidget(m_simplifiedNotice);
     m_summary = new QLabel(this);
@@ -145,7 +144,7 @@ void MeshAutomaticPlanWidget::setMessage(const QString& message, bool error)
     m_report = message;
     m_status->setText(message);
     m_status->setVisible(!message.isEmpty());
-    m_status->setStyleSheet(error ? QStringLiteral("color: #a4262c;") : QString());
+    StyleManager::setStatusTone(m_status, error ? QStringLiteral("error") : QString());
     m_simplifiedNotice->hide();
     m_summary->hide();
     m_progress->hide();
@@ -165,7 +164,7 @@ void MeshAutomaticPlanWidget::setPlan(const QString& summary, const QJsonArray& 
     m_busy = false;
     m_executable = executable && !rows.isEmpty();
     setTitle(tr("网格方案"));
-    m_status->setStyleSheet({});
+    StyleManager::setStatusTone(m_status, QString());
     const QString simplifiedText = tr("快速预览未含共享面切分，正式生成时部分区域可能回退四面体。");
     m_simplifiedNotice->setVisible(simplifiedTopologyPreview);
     if (simplifiedTopologyPreview)

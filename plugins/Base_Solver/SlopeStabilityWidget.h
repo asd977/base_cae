@@ -50,6 +50,7 @@ class SlopeStabilityWidget : public BasePage
     void excavationStructureChanged();
     void navigateToExcavationStageRequested(int index);
     void navigateToReinforcementRequested();
+    void navigateToChildRequested(const QString& pageType);
 
 
   private slots:
@@ -82,6 +83,7 @@ class SlopeStabilityWidget : public BasePage
     QPointer<QCheckBox> m_quietBoundaryCheck = nullptr;
     QPointer<QuietBoundarySelector> m_quietBoundarySelection = nullptr;
     QPointer<QLabel> m_quietBoundaryStatus = nullptr;
+    QPushButton* m_btnQuietBoundary = nullptr;
     QMap<int, QWidget*> m_lineEditors;
     bool exportTdtraceDatFile() const;
     bool exportMaterialMappingsFile() const;

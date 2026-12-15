@@ -95,7 +95,7 @@ SlopeStabilityWidget::SlopeStabilityWidget(QWidget* parent)
     auto* excavationBox=new QGroupBox(QStringLiteral("分级开挖与加固"),this);
     auto* excavationLayout=new QVBoxLayout(excavationBox);
     m_excavation=new SlopeExcavationSettings(excavationBox);excavationLayout->addWidget(m_excavation);
-    ui->verticalLayout->insertWidget(1,excavationBox);
+    ui->contentLayout->insertWidget(0,excavationBox);
     connect(m_excavation,&SlopeExcavationSettings::initialStressRequested,this,&SlopeStabilityWidget::initialStressRequested);
     connect(m_excavation,&SlopeExcavationSettings::structureChanged,this,&SlopeStabilityWidget::excavationStructureChanged);
     connect(m_excavation,&SlopeExcavationSettings::navigateToStageRequested,this,&SlopeStabilityWidget::navigateToExcavationStageRequested);
@@ -291,11 +291,22 @@ void SlopeStabilityWidget::setupStableModeSections()
     m_quietBoundaryStatus = m_quietBoundarySelection->statusLabel();
     ui->dynamicForm->addRow(QString(),m_quietBoundaryCheck);
     ui->dynamicForm->addRow(m_quietBoundarySelection);
+    m_btnQuietBoundary = new QPushButton(QStringLiteral("选择粘弹性边界 →"), ui->dynamicGroup);
+    m_btnQuietBoundary->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    ui->dynamicForm->addRow(QString(), m_btnQuietBoundary);
+    ui->dynamicForm->setRowVisible(m_btnQuietBoundary, false);
+    connect(m_btnQuietBoundary, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("QuietBoundary")); });
     m_quietBoundarySelection->setEnabled(false);
     connect(m_quietBoundaryCheck,&QCheckBox::toggled,this,[this](bool enabled){
         if(!m_quietBoundarySelection)return;
         m_quietBoundarySelection->setEnabled(enabled);
         if(!enabled)m_quietBoundarySelection->stop();
+        if (m_btnQuietBoundary)
+        {
+            const int type = ui->line19Combo->currentData().toString().toInt();
+            ui->dynamicForm->setRowVisible(m_btnQuietBoundary, enabled && (type == 2 || type == 3));
+        }
     });
 }
 
@@ -332,6 +343,9 @@ void SlopeStabilityWidget::updateAnalysisModeVisibility()
 
     if (m_quietBoundaryStatus)
         m_quietBoundaryStatus->setText(m_quietBoundarySelection->summary());
+    if (m_btnQuietBoundary)
+        ui->dynamicForm->setRowVisible(
+            m_btnQuietBoundary, showDynamic && m_quietBoundaryCheck && m_quietBoundaryCheck->isChecked());
     updateMethodVisibility();
     updateDampingControls();
     updateTimeHistoryVisibility();

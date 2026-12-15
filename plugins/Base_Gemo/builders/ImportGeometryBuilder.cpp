@@ -47,6 +47,10 @@
 #include <TopoDS_Shape.hxx>
 #include <gp_Pnt.hxx>
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 #include <QColor>
 #include <QCryptographicHash>
 #include <QDir>
@@ -774,6 +778,49 @@ bool ImportGeometryBuilder::readDxfShape(const QString& filePath,
     return false;
 }
 
+bool ImportGeometryBuilder::readIgesShape(const QString& filePath,
+                                          TopoDS_Shape& shape,
+                                          QString& errorMsg)
+{
+    shape.Nullify();
+    errorMsg.clear();
+    try
+    {
+        IGESControl_Reader reader;
+        const IFSelect_ReturnStatus status = reader.ReadFile(filePath.toUtf8().constData());
+        if (status != IFSelect_RetDone)
+        {
+            errorMsg = QObject::tr("IGES 文件读取失败，状态码：%1").arg(static_cast<int>(status));
+            return false;
+        }
+        if (reader.TransferRoots() <= 0)
+        {
+            errorMsg = QObject::tr("IGES 文件中没有可转换的几何根对象。");
+            return false;
+        }
+        shape = reader.OneShape();
+        if (shape.IsNull())
+        {
+            errorMsg = QObject::tr("IGES 文件中未生成有效几何形状。");
+            return false;
+        }
+        return true;
+    }
+    catch (const Standard_Failure& failure)
+    {
+        errorMsg = QObject::tr("IGES 解析失败：%1").arg(occFailureMessage(failure));
+    }
+    catch (const std::exception& error)
+    {
+        errorMsg = QObject::tr("IGES 解析失败：%1").arg(QString::fromLocal8Bit(error.what()));
+    }
+    catch (...)
+    {
+        errorMsg = QObject::tr("IGES 解析失败：未知异常。");
+    }
+    return false;
+}
+
 bool ImportGeometryBuilder::recreateImportGeometry(const QString& uuid,
                                                     const QString& name,
                                                     const QString& filePath,
@@ -827,21 +874,7 @@ bool ImportGeometryBuilder::recreateImportGeometry(const QString& uuid,
         }
         else if (suffix == QStringLiteral("iges") || suffix == QStringLiteral("igs"))
         {
-            IGESControl_Reader reader;
-            const IFSelect_ReturnStatus status = reader.ReadFile(filePath.toUtf8().constData());
-            if (status != IFSelect_RetDone)
-            {
-                errorMsg = QObject::tr("IGES 文件读取失败，状态码：%1").arg(static_cast<int>(status));
-            }
-            else if (reader.TransferRoots() <= 0)
-            {
-                errorMsg = QObject::tr("IGES 文件中没有可转换的几何根对象。");
-            }
-            else
-            {
-                *shape = reader.OneShape();
-                success = !shape->IsNull();
-            }
+            success = readIgesShape(filePath, *shape, errorMsg);
         }
         else if (suffix == QStringLiteral("brep"))
         {

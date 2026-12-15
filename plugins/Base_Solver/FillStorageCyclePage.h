@@ -89,6 +89,7 @@ class FillStorageCyclePage : public BasePage
 
   signals:
     void requirementsChanged();
+    void navigateToBoundaryRequested(const QString& pageType);
     // P030 是土石坝分析级统一参数，但用户入口与每个工况的模态开关放在一起。
     void modalExtractionOrderChanged(int order);
 
@@ -139,6 +140,8 @@ class FillStorageCyclePage : public BasePage
   private:
     Ui::FillStorageCyclePage* ui = nullptr;
     QMap<QString, QWidget*> m_editors;
+    QPushButton* m_btnUpstreamFace = nullptr;
+    QPushButton* m_btnBaseUplift = nullptr;
     QTableWidget* m_wetTable = nullptr;
     QTableWidget* m_dynamicMaterialTable = nullptr;
     QTableWidget* m_dropTable = nullptr;

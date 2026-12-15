@@ -112,4 +112,44 @@ class VisualWidgetService
     {
         return setVisible(id, on, renderNow);
     }
+
+    // Optional curve / 2D / export helpers (non-pure virtual for mock compatibility).
+    virtual void setCurveHighlightRow(int rowIndex)
+    {
+        Q_UNUSED(rowIndex);
+    }
+
+    virtual bool exportCurrentCurveCsv(QWidget* parent = nullptr)
+    {
+        Q_UNUSED(parent);
+        return false;
+    }
+
+    virtual bool exportCurrentCurveImage(QWidget* parent = nullptr)
+    {
+        Q_UNUSED(parent);
+        return false;
+    }
+
+    virtual bool exportHighResViewImage(QWidget* parent = nullptr)
+    {
+        Q_UNUSED(parent);
+        return false;
+    }
+
+    virtual void set2DInteractionLocked(bool locked)
+    {
+        Q_UNUSED(locked);
+    }
+
+    virtual void set2DScaleAxesVisible(bool visible, bool renderNow = true)
+    {
+        Q_UNUSED(visible);
+        Q_UNUSED(renderNow);
+    }
+
+    virtual QWidget* renderCanvasWidget() const
+    {
+        return nullptr;
+    }
 };
