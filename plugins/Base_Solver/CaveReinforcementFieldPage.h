@@ -9,6 +9,7 @@
 
 class QComboBox;
 class QDoubleSpinBox;
+class QFormLayout;
 class QGroupBox;
 class vtkUnstructuredGrid;
 
@@ -49,6 +50,8 @@ class CaveReinforcementFieldPage : public BasePage
   private:
     void updateModeUi();
 
+    QGroupBox* m_groupBox = nullptr;
+    QFormLayout* m_form = nullptr;
     QComboBox* m_mode = nullptr;
     QComboBox* m_formula = nullptr;
     QDoubleSpinBox* m_actualStiffness = nullptr;
@@ -58,6 +61,4 @@ class CaveReinforcementFieldPage : public BasePage
     QDoubleSpinBox* m_cableLength = nullptr;
     QDoubleSpinBox* m_cableDeltaC = nullptr;
     QDoubleSpinBox* m_conceptStiffness = nullptr;
-    QGroupBox* m_actualBox = nullptr;
-    QGroupBox* m_conceptBox = nullptr;
 };

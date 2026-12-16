@@ -492,6 +492,17 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
             deactivateSurfacePick();
         updateSurfacePickStatus();
     });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& activeUuid, bool enabled)
+            {
+                if (domain != getPageType() || activeUuid != m_uuid)
+                    return;
+                if (!enabled && m_surfacePickActive)
+                {
+                    deactivateSurfacePick();
+                    updateSurfacePickStatus();
+                }
+            });
     connect(&PickManager::instance(), &PickManager::nodePicked, this,
             [this](const QString& domain, const QString& activeUuid, GridKind kind,
                    vtkIdType, int nodeId, double x, double y, double z,

@@ -10,6 +10,7 @@
 #include <services/MeshModuleControllerService.h>
 #include <services/PhysicalFieldService.h>
 #include <services/ProjectManagerService.h>
+#include <services/VisualWidgetService.h>
 
 #include <QDir>
 #include <QDirIterator>
@@ -56,12 +57,17 @@
 #include <utility>
 #include <vector>
 
+#include <vtkActor.h>
 #include <vtkCell.h>
 #include <vtkCellData.h>
 #include <vtkCellType.h>
 #include <vtkDataArray.h>
+#include <vtkExtractCells.h>
+#include <vtkGeometryFilter.h>
 #include <vtkIdList.h>
 #include <vtkPointData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkProperty.h>
 #include <vtkSmartPointer.h>
 #include <vtkStaticCellLocator.h>
 #include <vtkUnstructuredGrid.h>
@@ -1266,6 +1272,40 @@ QString caveExcavationMaterialError(const QDir& inputDir, vtkUnstructuredGrid* g
     return {};
 }
 
+QString caveCraneBeamMaterialError(const QDir& inputDir,
+                                   const QVector<int>& craneMaterials)
+{
+    if (craneMaterials.isEmpty())
+        return {};
+
+    QVector<QVector<double>> materials;
+    QString error;
+    if (!readImatValues(inputDir.filePath(QStringLiteral("IMAT.DAT")), &materials, &error))
+        return error;
+
+    QSet<int> invalid;
+    for (int material : craneMaterials)
+    {
+        const int rockClass = material > 0 && material <= materials.size()
+            ? int(materials.at(material - 1).value(99)) : 0;
+        // 求解器 DCLIKEY/CAVEIKEY 会将吊车梁材料从 MASET_ZA(1) 中摘出单独控制，
+        // 既让初始地应力按母岩计算，又在浇筑阶段保留混凝土自重（避免落入 JMC 容重清零）。
+        if (material == 1 || rockClass != 1)
+            invalid.insert(material);
+    }
+    if (invalid.isEmpty())
+        return {};
+
+    auto sorted = invalid.values();
+    std::sort(sorted.begin(), sorted.end());
+    QStringList ids;
+    for (int material : sorted)
+        ids << QString::number(material);
+    return QStringLiteral("吊车梁材料分区 %1 的开挖状态需设为「再生材料（1）」（并指定母岩材料编号），"
+                          "否则求解器无法正确处理初始地应力与吊车梁自重。请在材料设置中修改后重试。")
+        .arg(ids.join(QStringLiteral("、")));
+}
+
 QString caveBoltSupportError(const QDir& inputDir, vtkUnstructuredGrid* grid,
                              const QVector<vtkIdType>& exportedCells,
                              const QHash<vtkIdType, int>& removalLevelByCell,
@@ -1300,6 +1340,7 @@ QString caveBoltSupportError(const QDir& inputDir, vtkUnstructuredGrid* grid,
     {
         vtkIdType cellId;
         int installLevel;
+        int lx;
         std::array<vtkIdType, 2> endpoints;
         std::array<vtkIdType, 2> embeddedHosts;
     };
@@ -1325,11 +1366,12 @@ QString caveBoltSupportError(const QDir& inputDir, vtkUnstructuredGrid* grid,
         const int install = layers ? qMax(1, -int(layers->GetTuple1(cellId))) : 1;
         if (install > levelCount || lossLevel(cellId) == 0)
             continue;
+        const int lx = fields.at(3).toInt();
         const std::array<vtkIdType, 2> points{cell->GetPointId(0), cell->GetPointId(1)};
         const std::array<vtkIdType, 2> hosts{
             exportedCells.value(fields.at(1).toInt() - 1, -1),
             exportedCells.value(fields.at(2).toInt() - 1, -1)};
-        bolts.push_back({cellId, install, points, hosts});
+        bolts.push_back({cellId, install, lx, points, hosts});
         for (vtkIdType pointId : points)
             endpointLoss.insert(pointId, 0);
     }
@@ -1355,8 +1397,11 @@ QString caveBoltSupportError(const QDir& inputDir, vtkUnstructuredGrid* grid,
     {
         for (int end = 0; end < 2; ++end)
         {
-            int loss = endpointLoss.value(bolt.endpoints[end]);
-            if (loss == 0)
+            const bool isEmbedded =
+                (bolt.lx == 4) || (bolt.lx == 2 && end == 0) || (bolt.lx == 3 && end == 1);
+            int loss = isEmbedded ? lossLevel(bolt.embeddedHosts[end])
+                                  : endpointLoss.value(bolt.endpoints[end]);
+            if (loss == 0 && !isEmbedded)
                 loss = lossLevel(bolt.embeddedHosts[end]);
             if (loss > levelCount)
                 continue;
@@ -2283,6 +2328,7 @@ bool Solver::loadProject()
                 connect(supportPage, &CaveSupportComputationPage::liningEnabledChanged, this,
                         [this, node](bool)
                         {
+                            autoDetectEmptyLiningBoundaries(node);
                             syncCaveSupportConditionalNodes(node);
                         });
                 connect(supportPage, &CaveSupportComputationPage::craneBeamEnabledChanged, this,
@@ -2395,15 +2441,19 @@ bool Solver::loadProject()
                         gcPage = new GeoStressOuterForcePage();
                     else if (gcType == "CaveLiningInnerBoundary")
                     {
-                        gcPage = new StressBoundaryPage(
+                        auto* liningPage = new StressBoundaryPage(
                             gcType, QStringLiteral("衬砌内边界"),
                             QStringLiteral("IIJX_CHEN.DAT"));
+                        bindCaveLiningAutoDetect(node, liningPage, true);
+                        gcPage = liningPage;
                     }
                     else if (gcType == "CaveLiningOuterBoundary")
                     {
-                        gcPage = new StressBoundaryPage(
+                        auto* liningPage = new StressBoundaryPage(
                             gcType, QStringLiteral("衬砌外边界"),
                             QStringLiteral("IIJX_WAI.DAT"));
+                        bindCaveLiningAutoDetect(node, liningPage, false);
+                        gcPage = liningPage;
                     }
                     else if (gcType == "CaveCraneBeamArea")
                     {
@@ -2505,6 +2555,12 @@ bool Solver::loadProject()
                     break;
                 }
             }
+        }
+
+        if (analysisType == QStringLiteral("CaveExcavationAnalysis"))
+        {
+            if (auto* caveOverview = dynamic_cast<CaveExcavationWidget*>(analysisPage))
+                refreshCaveOverview(caveOverview, analysisNode);
         }
 
         if (analysisType == "SeepageAnalysis")
@@ -2836,6 +2892,12 @@ bool Solver::loadProject()
 
 void Solver::closeProject()
 {
+    clearCaveStageHighlight(false);
+    if (m_activeCaveOverviewPage)
+        m_activeCaveOverviewPage->hideOverviewTab();
+    m_activeCaveOverviewPage = nullptr;
+    m_activeCaveOverviewUuid.clear();
+
     m_batchActive = false;
     g_solverBatchSuppressModal = false;
     m_batchDispatching = false;
@@ -2933,169 +2995,6 @@ void Solver::initAction()
                        [this](const QVariantMap&)
                        {
                            onSpecificationCheckAction();
-                       });
-
-    // 渗流 / 土石坝 / 洞室 / 边坡页签子项快捷入口（严格定位到对应分析节点下）
-    em.registerHandler(PublicConstants::kActionSeepageUpstreamBoundary,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("SeepageAnalysis"),
-                               [this]() { onSeepageAction(); },
-                               QStringLiteral("SeepageBoundaryUpstreamWater"),
-                               QStringLiteral("当前渗流分析未启用上游渗流边界，请先在渗流分析设置中调整边界模式。"));
-                       });
-    em.registerHandler(PublicConstants::kActionSeepageDownstreamBoundary,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("SeepageAnalysis"),
-                               [this]() { onSeepageAction(); },
-                               QStringLiteral("SeepageBoundaryDownstreamWater"),
-                               QStringLiteral("当前渗流分析未启用下游渗流边界，请先在渗流分析设置中调整边界模式。"));
-                       });
-    em.registerHandler(PublicConstants::kActionSeepageNaturalBoundary,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("SeepageAnalysis"),
-                               [this]() { onSeepageAction(); },
-                               QStringLiteral("SeepageBoundaryNaturalSeepage"),
-                               QStringLiteral("请先在渗流分析设置中勾选“天然渗流初始面”，开启后即可设置该边界。"));
-                       });
-    em.registerHandler(PublicConstants::kActionSeepageDrainWell,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("SeepageAnalysis"),
-                               [this]() { onSeepageAction(); },
-                               QStringLiteral("SeepageBoundaryDrainWell"),
-                               QStringLiteral("请先在渗流分析设置中启用“排水井”，开启后即可拾取排水井区域。"));
-                       });
-
-    em.registerHandler(PublicConstants::kActionDamFillCycle,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("DamAnalysis"),
-                               [this]() { onStressStrainAction(); },
-                               QStringLiteral("FillStorageCycle"),
-                               QStringLiteral("请先在土石坝分析设置中启用静力填筑/蓄水计算。"));
-                       });
-    em.registerHandler(PublicConstants::kActionDamDynamic,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("DamAnalysis"),
-                               [this]() { onStressStrainAction(); },
-                               QStringLiteral("DamDynamicAnalysis"),
-                               QStringLiteral("请先在土石坝分析设置中切换到动力计算或静动力联合模式。"));
-                       });
-    em.registerHandler(PublicConstants::kActionDamUpstreamFace,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("DamAnalysis"),
-                               [this]() { onStressStrainAction(); },
-                               QStringLiteral("StressBoundaryDamUpstream"),
-                               QStringLiteral("请先在“填筑蓄水”中开启水压力面荷载，开启后即可拾取上游水压力作用面。"));
-                       });
-    em.registerHandler(PublicConstants::kActionDamBaseFace,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("DamAnalysis"),
-                               [this]() { onStressStrainAction(); },
-                               QStringLiteral("StressBoundaryDamBase"),
-                               QStringLiteral("请先在“填筑蓄水”中启用坝基扬压力（非均质坝），开启后即可拾取坝基扬压力作用面。"));
-                       });
-    em.registerHandler(PublicConstants::kActionDamIceRegion,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("DamAnalysis"),
-                               [this]() { onStressStrainAction(); },
-                               QStringLiteral("DamIceRegion"),
-                               QStringLiteral("请先在土石坝分析设置中开启“冻融/结冰”，开启后即可拾取结冰区域。"));
-                       });
-
-    em.registerHandler(PublicConstants::kActionCaveGeoStress,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("CaveExcavationAnalysis"),
-                               [this]() { onCaveExcavationAction(); },
-                               QStringLiteral("GeoStressRegressionAnalysis"),
-                               QStringLiteral("请先在洞室开挖工程中检查地应力回归子节点。"));
-                       });
-    em.registerHandler(PublicConstants::kActionCaveSupport,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("CaveExcavationAnalysis"),
-                               [this]() { onCaveExcavationAction(); },
-                               QStringLiteral("CaveSupportComputation"),
-                               QStringLiteral("请先在洞室开挖工程中检查开挖与加固子节点。"));
-                       });
-    em.registerHandler(PublicConstants::kActionCaveAddExcavationBody,
-                       [this](const QVariantMap&)
-                       {
-                           ProjectNode* cave = resolveOrCreateAnalysisNode(
-                               QStringLiteral("CaveExcavationAnalysis"),
-                               [this]() { onCaveExcavationAction(); });
-                           if (!cave)
-                               return;
-                           if (ProjectNode* support =
-                                   findChildByPageType(cave, QStringLiteral("CaveSupportComputation")))
-                           {
-                               cave->setExpanded(true);
-                               support->setExpanded(true);
-                               addCaveExcavationBodyNode(support, true);
-                           }
-                       });
-    em.registerHandler(PublicConstants::kActionCaveAddBlockPlane,
-                       [this](const QVariantMap&)
-                       {
-                           ProjectNode* block = resolveOrCreateAnalysisNode(
-                               QStringLiteral("CaveBlockStabilityAnalysis"),
-                               [this]() { onCaveBlockStabilityAction(); });
-                           if (block)
-                           {
-                               block->setExpanded(true);
-                               addCaveBlockPlaneNode(block, true);
-                           }
-                       });
-
-    em.registerHandler(PublicConstants::kActionSlopeAddExcavationStage,
-                       [this](const QVariantMap&)
-                       {
-                           ProjectNode* slope = resolveOrCreateAnalysisNode(
-                               QStringLiteral("SlopeStabilityAnalysis"),
-                               [this]() { onSlopeStabilityAction(); });
-                           auto* slopePage =
-                               slope ? dynamic_cast<SlopeStabilityWidget*>(slope->getPage()) : nullptr;
-                           if (!slope || !slopePage || !slopePage->excavationSettings())
-                               return;
-                           if (!slopePage->excavationEnabled())
-                           {
-                               if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
-                                   pm->setCurrentItem(slope);
-                               QMessageBox::information(
-                                   nullptr, QStringLiteral("分步开挖未启用"),
-                                   QStringLiteral("请先在当前边坡分析页面中启用分步开挖，启用后即可新增开挖级。"));
-                               return;
-                           }
-                           const int idx = slopePage->excavationSettings()->addStage();
-                           navigateToSlopeExcavationStage(slope, idx);
-                       });
-    em.registerHandler(PublicConstants::kActionSlopeQuietBoundary,
-                       [this](const QVariantMap&)
-                       {
-                           openAnalysisChildByShortcut(
-                               QStringLiteral("SlopeStabilityAnalysis"),
-                               [this]() { onSlopeStabilityAction(); },
-                               QStringLiteral("QuietBoundary"),
-                               QStringLiteral("请先在当前边坡分析页面中切换到动力模式并勾选“考虑粘弹性边界”。"));
                        });
 }
 
@@ -3477,6 +3376,7 @@ void Solver::removeNodeByUuid(const QString& uuid)
         }
         supportPage->setExcavationLevelCount(qMax(1, bodyCount));
         syncChildNodeNames(parent);
+        syncCavernExcavationCoverageHints(parent);
     }
     if (parent == m_root)
         syncAnalysisNodeNames();
@@ -4060,6 +3960,665 @@ void Solver::connectCaveOverview(CaveExcavationWidget* page,
             [openChild]() { openChild(QStringLiteral("GeoStressRegressionAnalysis")); });
     connect(page, &CaveExcavationWidget::openCaveSupportRequested, this,
             [openChild]() { openChild(QStringLiteral("CaveSupportComputation")); });
+    connect(page, &CaveExcavationWidget::refreshRequested, this,
+            [this, page, analysisNode]() { refreshCaveOverview(page, analysisNode); });
+    connect(page, &CaveExcavationWidget::overviewActivated, this,
+            [this, page, analysisNode]()
+            {
+                m_activeCaveOverviewPage = page;
+                m_activeCaveOverviewUuid = analysisNode ? analysisNode->getUuid() : QString();
+                ensureTreeSelectionObserver();
+            });
+    connect(page, &CaveExcavationWidget::overviewDeactivated, this,
+            [this, page]()
+            {
+                clearCaveStageHighlight(true);
+                if (page)
+                    page->clearStageSelection();
+            });
+    connect(page, &CaveExcavationWidget::stageHighlightRequested, this,
+            [this, analysisNode](int stageIndex)
+            {
+                highlightCaveStageIn3D(analysisNode, stageIndex);
+            });
+    connect(page, &CaveExcavationWidget::clearStageHighlightRequested, this,
+            [this]() { clearCaveStageHighlight(true); });
+    connect(page, &CaveExcavationWidget::stageNavigationRequested, this,
+            [this, analysisNode](int stageIndex, bool focusCraneBeam)
+            {
+                auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
+                ProjectNode* supportNode =
+                    findChildByPageType(analysisNode, QStringLiteral("CaveSupportComputation"));
+                if (!pm || !supportNode)
+                    return;
+                analysisNode->setExpanded(true);
+                supportNode->setExpanded(true);
+                if (focusCraneBeam)
+                {
+                    if (ProjectNode* craneNode = findChildByPageType(
+                            supportNode, QStringLiteral("CaveCraneBeamArea")))
+                    {
+                        pm->setCurrentItem(craneNode);
+                        return;
+                    }
+                    pm->setCurrentItem(supportNode);
+                    return;
+                }
+                int idx = 0;
+                for (ProjectNode* child : supportNode->getChildren())
+                {
+                    if (child && dynamic_cast<CaveExcavationBodyPage*>(child->getPage()))
+                    {
+                        ++idx;
+                        if (idx == stageIndex)
+                        {
+                            pm->setCurrentItem(child);
+                            return;
+                        }
+                    }
+                }
+                pm->setCurrentItem(supportNode);
+            });
+}
+
+void Solver::refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const
+{
+    if (!page || !analysisNode)
+        return;
+
+    CaveExcavationWidget::OverviewData data;
+
+    auto* materialSvc = ServiceRegistry::instance().getService<MaterialManagerService>();
+    const QMap<int, RockMaterialInfo> rockInfos =
+        materialSvc ? materialSvc->rockMaterialInfos() : QMap<int, RockMaterialInfo>{};
+
+    // 1) 前置地应力状态及材料一致性检查（对比 GEOSTR/IMAT.DAT 与当前围岩材料状态/母岩/模量）
+    const QString ws = analysisWorkspace(analysisNode);
+    const QDir geostrDir(QDir(ws).filePath(QStringLiteral("GEOSTR")));
+    const bool hasGeostr =
+        !ws.isEmpty() && QFileInfo::exists(geostrDir.filePath(QStringLiteral("IGEOSTRS.TXT")));
+    if (!hasGeostr)
+    {
+        data.geoStressState = CaveExcavationWidget::GeoStressState::Missing;
+        data.geoStressText = QStringLiteral("地应力：尚未计算初始地应力（请先完成步骤 1）");
+    }
+    else
+    {
+        QVector<QVector<double>> geostrMats;
+        QStringList changedIds;
+        if (readImatValues(geostrDir.filePath(QStringLiteral("IMAT.DAT")), &geostrMats, nullptr))
+        {
+            for (auto it = rockInfos.constBegin(); it != rockInfos.constEnd(); ++it)
+            {
+                const RockMaterialInfo& info = it.value();
+                if (!info.hasExcavationState || info.matype <= 0 ||
+                    info.matype > geostrMats.size())
+                {
+                    continue;
+                }
+                const QVector<double>& row = geostrMats.at(info.matype - 1);
+                const int oldItag = static_cast<int>(std::llround(row.value(99)));
+                const int oldOri = static_cast<int>(std::llround(row.value(83)));
+                const double oldE = row.value(1);
+                const double curE = info.modulusGpa * 1.0e9;
+                const bool stateChanged = (oldItag != info.excavationState);
+                const bool oriChanged =
+                    (info.excavationState != 0 && info.motherMatype >= 2 && oldOri != info.motherMatype);
+                const bool modChanged =
+                    (curE > 0.0 && std::abs(oldE - curE) > qMax(1.0e6, 0.01 * curE));
+                if (stateChanged || oriChanged || modChanged)
+                    changedIds << QString::number(info.matype);
+            }
+        }
+        if (!changedIds.isEmpty())
+        {
+            data.geoStressState = CaveExcavationWidget::GeoStressState::StaleMaterials;
+            const QStringList preview = changedIds.mid(0, 5);
+            const QString suffix = changedIds.size() > 5
+                ? QStringLiteral(" 等 %1 项").arg(changedIds.size())
+                : QString();
+            data.geoStressText =
+                QStringLiteral("地应力：材料 %1%2 已变更，建议重算初始地应力")
+                    .arg(preview.join(QStringLiteral("、")), suffix);
+            data.geoStressTooltip =
+                QStringLiteral("当前围岩材料的开挖状态、母岩归属或模量与上次 GEOSTR 计算时不一致：\n%1")
+                    .arg(changedIds.join(QStringLiteral("、")));
+        }
+        else
+        {
+            data.geoStressState = CaveExcavationWidget::GeoStressState::Ready;
+            data.geoStressText = QStringLiteral("地应力：已完成初始地应力回归");
+        }
+    }
+
+    // 2) 收集开挖级、吊车梁与网格锚杆统计
+    ProjectNode* supportNode =
+        findChildByPageType(analysisNode, QStringLiteral("CaveSupportComputation"));
+    auto* supportPage = supportNode
+        ? dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage())
+        : nullptr;
+    if (!supportNode || !supportPage)
+    {
+        page->setOverviewData(data);
+        return;
+    }
+
+    QVector<CaveExcavationBodyPage*> bodyPages;
+    CaveCraneBeamAreaPage* cranePage = nullptr;
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (!child)
+            continue;
+        if (auto* body = dynamic_cast<CaveExcavationBodyPage*>(child->getPage()))
+            bodyPages.push_back(body);
+        else if (auto* crane = dynamic_cast<CaveCraneBeamAreaPage*>(child->getPage()))
+            cranePage = crane;
+    }
+
+    const int stageCount = qMax(bodyPages.size(), supportPage->excavationLevelCount());
+    const bool reinforced = supportPage->reinforcedTaskEnabled();
+    const bool craneEnabled = supportPage->craneBeamEnabled();
+    const int craneStage = supportPage->craneBeamInstallStage();
+    const double craneAlpha = supportPage->craneBeamReleaseFactor();
+
+    QSet<int> craneElementIds;
+    QVector<int> craneMaterialIds;
+    QString craneMatError;
+    if (craneEnabled && cranePage)
+    {
+        for (int eid : cranePage->selectedElementIds())
+            craneElementIds.insert(eid);
+        craneMaterialIds = cranePage->selectedMaterialIds(&craneMatError);
+    }
+
+    // 一次性扫描网格构建 elem_id -> MATYPE 映射，以及各级激活锚杆统计
+    QHash<int, int> matByElemId;
+    QMap<int, int> boltsByStage;
+    int orphanBolts = 0;
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+    {
+        vtkUnstructuredGrid* grid = meshSvc->getVtkUnstructuredGrid();
+        if (!grid)
+            grid = meshSvc->getVtkUnstructuredGridSolid();
+        if (grid && grid->GetCellData())
+        {
+            vtkDataArray* matArr = grid->GetCellData()->GetArray("MATYPE");
+            vtkDataArray* elemArr = grid->GetCellData()->GetArray("elem_id");
+            vtkDataArray* layerArr = grid->GetCellData()->GetArray("LAYER");
+            vtkDataArray* keArr = grid->GetCellData()->GetArray("KETYPE");
+            const vtkIdType nCells = grid->GetNumberOfCells();
+            matByElemId.reserve(static_cast<int>(nCells));
+            for (vtkIdType cid = 0; cid < nCells; ++cid)
+            {
+                vtkCell* cell = grid->GetCell(cid);
+                if (!cell)
+                    continue;
+                const int mat = matArr ? static_cast<int>(matArr->GetTuple1(cid)) : 0;
+                if (cell->GetCellDimension() == 1)
+                {
+                    if (mat == 1)
+                        continue;
+                    if (keArr && static_cast<int>(keArr->GetTuple1(cid)) == 21)
+                        continue;
+                    const int install =
+                        layerArr ? qMax(1, -static_cast<int>(layerArr->GetTuple1(cid))) : 1;
+                    if (install <= stageCount)
+                        boltsByStage[install] += 1;
+                    else
+                        ++orphanBolts;
+                }
+                else
+                {
+                    const int eid = elemArr ? static_cast<int>(elemArr->GetTuple1(cid))
+                                            : static_cast<int>(cid + 1);
+                    matByElemId.insert(eid, mat);
+                }
+            }
+        }
+    }
+
+    data.stages.reserve(stageCount);
+    for (int stage = 1; stage <= stageCount; ++stage)
+    {
+        CaveExcavationWidget::StageRow row;
+        row.stageIndex = stage;
+
+        QStringList issues;
+        CaveExcavationBodyPage* body =
+            (stage - 1 < bodyPages.size()) ? bodyPages.at(stage - 1) : nullptr;
+        QVector<int> elemIds = body ? body->selectedElementIds() : QVector<int>{};
+        if (craneEnabled && !craneElementIds.isEmpty())
+        {
+            elemIds.erase(std::remove_if(elemIds.begin(), elemIds.end(),
+                                         [&craneElementIds](int eid) {
+                                             return craneElementIds.contains(eid);
+                                         }),
+                          elemIds.end());
+        }
+
+        if (elemIds.isEmpty())
+        {
+            row.excavationText = QStringLiteral("未选择");
+            issues << QStringLiteral("未选开挖区");
+        }
+        else
+        {
+            QSet<int> stageMats;
+            for (int eid : elemIds)
+            {
+                const int mat = matByElemId.value(eid, 0);
+                if (mat > 0)
+                    stageMats.insert(mat);
+            }
+            QList<int> sortedMats = stageMats.values();
+            std::sort(sortedMats.begin(), sortedMats.end());
+            QStringList matParts;
+            QStringList conflictMats;
+            for (int mid : sortedMats)
+            {
+                matParts << QString::number(mid);
+                if (mid == 1)
+                {
+                    conflictMats << QString::number(mid);
+                }
+                else if (rockInfos.contains(mid) && rockInfos[mid].hasExcavationState)
+                {
+                    const int st = rockInfos[mid].excavationState;
+                    if (st == 1 || (reinforced && st != -1))
+                        conflictMats << QString::number(mid);
+                }
+            }
+            const QString matSummary = sortedMats.size() <= 3
+                ? matParts.join(QStringLiteral("、"))
+                : QStringLiteral("%1 等 %2 区")
+                      .arg(matParts.mid(0, 3).join(QStringLiteral("、")))
+                      .arg(sortedMats.size());
+            row.excavationText = matParts.isEmpty()
+                ? QStringLiteral("%1 单元").arg(elemIds.size())
+                : QStringLiteral("MAT %1（%2 单元）").arg(matSummary).arg(elemIds.size());
+            row.excavationTooltip = matParts.isEmpty()
+                ? row.excavationText
+                : QStringLiteral("材料分区：%1\n单元数：%2")
+                      .arg(matParts.join(QStringLiteral("、")))
+                      .arg(elemIds.size());
+            if (!conflictMats.isEmpty())
+            {
+                issues << QStringLiteral("材料 %1 非开挖岩类")
+                              .arg(conflictMats.join(QStringLiteral("、")));
+            }
+        }
+
+        const int boltCount = boltsByStage.value(stage, 0);
+        if (!reinforced)
+            row.boltText = QStringLiteral("—");
+        else if (boltCount > 0)
+            row.boltText = QStringLiteral("%1 根").arg(boltCount);
+        else
+            row.boltText = QStringLiteral("0 根");
+
+        if (craneEnabled && stage == craneStage)
+        {
+            row.hasCraneBeam = true;
+            if (craneMaterialIds.isEmpty())
+            {
+                row.craneBeamText = QStringLiteral("未选区域");
+                issues << QStringLiteral("吊车梁区域未选");
+            }
+            else
+            {
+                QStringList cParts;
+                QStringList badCrane;
+                for (int cid : craneMaterialIds)
+                {
+                    cParts << QString::number(cid);
+                    if (rockInfos.contains(cid) && rockInfos[cid].hasExcavationState &&
+                        rockInfos[cid].excavationState != 1)
+                    {
+                        badCrane << QString::number(cid);
+                    }
+                }
+                row.craneBeamText = QStringLiteral("浇筑 MAT %1（α=%2）")
+                                        .arg(cParts.join(QStringLiteral("/")))
+                                        .arg(craneAlpha, 0, 'g', 3);
+                if (!badCrane.isEmpty())
+                {
+                    issues << QStringLiteral("吊车梁材料 %1 需设为再生材料（1）")
+                                  .arg(badCrane.join(QStringLiteral("、")));
+                }
+            }
+        }
+        else
+        {
+            row.craneBeamText = QStringLiteral("—");
+        }
+
+        if (issues.isEmpty())
+        {
+            row.statusText = QStringLiteral("正常");
+            row.hasWarning = false;
+        }
+        else
+        {
+            row.statusText = issues.size() == 1 ? issues.first()
+                                                : QStringLiteral("%1 项待检查").arg(issues.size());
+            row.statusTooltip = issues.join(QLatin1Char('\n'));
+            row.hasWarning = true;
+        }
+        data.stages.push_back(row);
+    }
+
+    // 3) 概览摘要与底部全局项（只列求解器真实生效的设置）
+    int totalActivatedBolts = 0;
+    for (int stage = 1; stage <= stageCount; ++stage)
+        totalActivatedBolts += boltsByStage.value(stage, 0);
+    int warningStageCount = 0;
+    for (const CaveExcavationWidget::StageRow& row : data.stages)
+    {
+        if (row.hasWarning)
+            ++warningStageCount;
+    }
+
+    QStringList summaryParts;
+    summaryParts << QStringLiteral("共 %1 级开挖").arg(stageCount);
+    if (reinforced)
+        summaryParts << QStringLiteral("激活锚杆 %1 根").arg(totalActivatedBolts);
+    if (craneEnabled)
+        summaryParts << QStringLiteral("第 %1 级浇筑吊车梁").arg(craneStage);
+    if (warningStageCount > 0)
+    {
+        summaryParts << QStringLiteral("%1 级待检查").arg(warningStageCount);
+        data.stageSummaryWarning = true;
+    }
+    else
+    {
+        summaryParts << QStringLiteral("各阶段配置正常");
+    }
+    data.stageSummaryText = QStringLiteral("施工阶段：%1").arg(summaryParts.join(QStringLiteral("，")));
+
+    QStringList footerParts;
+    if (reinforced)
+        footerParts << QStringLiteral("锚杆延迟步：LOAD_JA = %1").arg(supportPage->boltDelayStep());
+    if (supportPage->liningEnabled())
+    {
+        const int outerMode = supportPage->outerWaterModeCode();
+        const bool innerOn = supportPage->innerWaterEnabled();
+        QString waterDesc;
+        if (outerMode == 0 && !innerOn)
+            waterDesc = QStringLiteral("无水压");
+        else if (outerMode != 0 && innerOn)
+            waterDesc = QStringLiteral("内外水压");
+        else if (outerMode == 3)
+            waterDesc = QStringLiteral("渗流外水压");
+        else if (outerMode == 2)
+            waterDesc = QStringLiteral("恒定外水位");
+        else
+            waterDesc = QStringLiteral("洞内水压");
+        footerParts << QStringLiteral("衬砌专项：已启用（%1）").arg(waterDesc);
+    }
+    else
+    {
+        footerParts << QStringLiteral("衬砌专项：未启用");
+    }
+    const int calcType = supportPage->calculationTypeCode();
+    if (calcType == 1)
+    {
+        footerParts << QStringLiteral("动力分析：未启用");
+    }
+    else
+    {
+        QStringList dynParts;
+        if (supportPage->modalAnalysisEnabled())
+            dynParts << QStringLiteral("模态 %1 阶").arg(supportPage->modalCount());
+        if (supportPage->timeHistoryEnabled())
+            dynParts << QStringLiteral("地震时程");
+        footerParts << QStringLiteral("动力分析：%1")
+                           .arg(dynParts.isEmpty() ? QStringLiteral("未启用")
+                                                   : dynParts.join(QStringLiteral("+")));
+    }
+    if (orphanBolts > 0)
+    {
+        footerParts << QStringLiteral("注意：另有 %1 根锚杆层号超过第 %2 级，不会参与计算")
+                           .arg(orphanBolts)
+                           .arg(stageCount);
+        data.footerWarning = true;
+    }
+    data.footerText = footerParts.join(QStringLiteral(" ｜ "));
+
+    page->setOverviewData(data);
+}
+
+void Solver::ensureTreeSelectionObserver() const
+{
+    QTreeWidget* tree = m_root ? m_root->treeWidget() : nullptr;
+    if (!tree || tree == m_observedTree)
+        return;
+    m_observedTree = tree;
+    connect(tree, &QTreeWidget::currentItemChanged, const_cast<Solver*>(this),
+            &Solver::onTreeCurrentItemChanged, Qt::UniqueConnection);
+}
+
+void Solver::onTreeCurrentItemChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous)
+{
+    Q_UNUSED(previous);
+    if (!m_activeCaveOverviewPage || m_activeCaveOverviewUuid.isEmpty())
+        return;
+
+    bool insideActiveCave = false;
+    bool isCaveRoot = false;
+    if (auto* curNode = dynamic_cast<ProjectNode*>(current))
+    {
+        if (curNode->getUuid() == m_activeCaveOverviewUuid)
+        {
+            insideActiveCave = true;
+            isCaveRoot = true;
+        }
+    }
+    if (!insideActiveCave)
+    {
+        for (QTreeWidgetItem* item = current; item; item = item->parent())
+        {
+            if (auto* node = dynamic_cast<ProjectNode*>(item);
+                node && node->getUuid() == m_activeCaveOverviewUuid)
+            {
+                insideActiveCave = true;
+                break;
+            }
+        }
+    }
+
+    if (!insideActiveCave)
+    {
+        clearCaveStageHighlight(true);
+        m_activeCaveOverviewPage->hideOverviewTab();
+        m_activeCaveOverviewPage = nullptr;
+        m_activeCaveOverviewUuid.clear();
+    }
+    else if (!isCaveRoot)
+    {
+        // 切换至同工程下的开挖级/吊车梁等子节点时清除总览临时高亮，避免与子节点拾取高亮重叠，但保留下方总览标签页。
+        clearCaveStageHighlight(true);
+        m_activeCaveOverviewPage->clearStageSelection();
+    }
+}
+
+void Solver::clearCaveStageHighlight(bool renderNow) const
+{
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual)
+        return;
+
+    visual->removeProp(QStringLiteral("cave.stage.overview.excavation"), false);
+    visual->removeProp(QStringLiteral("cave.stage.overview.bolts"), false);
+    visual->removeProp(QStringLiteral("cave.stage.overview.cranebeam"), false);
+    if (renderNow)
+        visual->render();
+}
+
+void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const
+{
+    clearCaveStageHighlight(false);
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!visual || !meshSvc || !analysisNode || stageIndex < 1)
+        return;
+
+    vtkUnstructuredGrid* grid = meshSvc->getVtkUnstructuredGrid();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+        grid = meshSvc->getVtkUnstructuredGridSolid();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+    {
+        visual->render();
+        return;
+    }
+
+    ProjectNode* supportNode =
+        findChildByPageType(analysisNode, QStringLiteral("CaveSupportComputation"));
+    auto* supportPage = supportNode
+        ? dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage())
+        : nullptr;
+    if (!supportNode || !supportPage)
+    {
+        visual->render();
+        return;
+    }
+
+    QVector<CaveExcavationBodyPage*> bodyPages;
+    CaveCraneBeamAreaPage* cranePage = nullptr;
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (!child)
+            continue;
+        if (auto* body = dynamic_cast<CaveExcavationBodyPage*>(child->getPage()))
+            bodyPages.push_back(body);
+        else if (auto* crane = dynamic_cast<CaveCraneBeamAreaPage*>(child->getPage()))
+            cranePage = crane;
+    }
+
+    const bool reinforced = supportPage->reinforcedTaskEnabled();
+    const bool craneEnabled = supportPage->craneBeamEnabled();
+    const int craneStage = supportPage->craneBeamInstallStage();
+
+    QSet<int> craneElemIds;
+    if (craneEnabled && cranePage)
+    {
+        for (int eid : cranePage->selectedElementIds())
+            craneElemIds.insert(eid);
+    }
+
+    QSet<int> stageExcaElemIds;
+    if (stageIndex - 1 < bodyPages.size() && bodyPages.at(stageIndex - 1))
+    {
+        for (int eid : bodyPages.at(stageIndex - 1)->selectedElementIds())
+        {
+            if (!craneElemIds.contains(eid))
+                stageExcaElemIds.insert(eid);
+        }
+    }
+    const bool showCraneThisStage = craneEnabled && stageIndex == craneStage && !craneElemIds.isEmpty();
+
+    vtkDataArray* matArr = grid->GetCellData() ? grid->GetCellData()->GetArray("MATYPE") : nullptr;
+    vtkDataArray* elemArr = grid->GetCellData() ? grid->GetCellData()->GetArray("elem_id") : nullptr;
+    vtkDataArray* layerArr = grid->GetCellData() ? grid->GetCellData()->GetArray("LAYER") : nullptr;
+    vtkDataArray* keArr = grid->GetCellData() ? grid->GetCellData()->GetArray("KETYPE") : nullptr;
+
+    auto excaCellIds = vtkSmartPointer<vtkIdList>::New();
+    auto craneCellIds = vtkSmartPointer<vtkIdList>::New();
+    auto boltCellIds = vtkSmartPointer<vtkIdList>::New();
+
+    const vtkIdType nCells = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (!cell)
+            continue;
+        const int mat = matArr ? static_cast<int>(matArr->GetTuple1(cid)) : 0;
+        if (cell->GetCellDimension() == 1)
+        {
+            if (!reinforced || mat == 1)
+                continue;
+            if (keArr && static_cast<int>(keArr->GetTuple1(cid)) == 21)
+                continue;
+            const int install = layerArr ? qMax(1, -static_cast<int>(layerArr->GetTuple1(cid))) : 1;
+            if (install == stageIndex)
+                boltCellIds->InsertNextId(cid);
+        }
+        else
+        {
+            const int eid = elemArr ? static_cast<int>(elemArr->GetTuple1(cid))
+                                    : static_cast<int>(cid + 1);
+            if (showCraneThisStage && craneElemIds.contains(eid))
+                craneCellIds->InsertNextId(cid);
+            else if (stageExcaElemIds.contains(eid))
+                excaCellIds->InsertNextId(cid);
+        }
+    }
+
+    auto addSurfaceActor = [&](const QString& id, const QString& name, vtkIdList* cellIds,
+                               double r, double g, double b, double opacity)
+    {
+        if (!cellIds || cellIds->GetNumberOfIds() <= 0)
+            return;
+        auto extract = vtkSmartPointer<vtkExtractCells>::New();
+        extract->SetInputData(grid);
+        extract->SetCellList(cellIds);
+        auto surface = vtkSmartPointer<vtkGeometryFilter>::New();
+        surface->SetInputConnection(extract->GetOutputPort());
+        surface->Update();
+
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputConnection(surface->GetOutputPort());
+        mapper->ScalarVisibilityOff();
+        mapper->SetResolveCoincidentTopologyToPolygonOffset();
+        mapper->SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0);
+
+        auto actor = vtkSmartPointer<vtkActor>::New();
+        actor->SetMapper(mapper);
+        actor->PickableOff();
+        actor->GetProperty()->SetColor(r, g, b);
+        actor->GetProperty()->SetOpacity(opacity);
+        actor->GetProperty()->SetEdgeVisibility(true);
+        actor->GetProperty()->SetEdgeColor(r * 0.65, g * 0.65, b * 0.65);
+        actor->GetProperty()->SetLineWidth(1.0);
+        visual->addProp(id, actor, QStringLiteral("cave.stage.overview"), name, false, false);
+    };
+
+    // 开挖体：暖琥珀色半透明表面
+    addSurfaceActor(QStringLiteral("cave.stage.overview.excavation"),
+                    QStringLiteral("第 %1 级开挖体").arg(stageIndex),
+                    excaCellIds, 0.90, 0.49, 0.13, 0.78);
+    // 吊车梁：青绿色高亮表面
+    addSurfaceActor(QStringLiteral("cave.stage.overview.cranebeam"),
+                    QStringLiteral("第 %1 级吊车梁").arg(stageIndex),
+                    craneCellIds, 0.06, 0.60, 0.42, 0.88);
+
+    // 激活锚杆：钴蓝色加粗线段
+    if (boltCellIds->GetNumberOfIds() > 0)
+    {
+        auto extract = vtkSmartPointer<vtkExtractCells>::New();
+        extract->SetInputData(grid);
+        extract->SetCellList(boltCellIds);
+        auto geom = vtkSmartPointer<vtkGeometryFilter>::New();
+        geom->SetInputConnection(extract->GetOutputPort());
+        geom->Update();
+
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputConnection(geom->GetOutputPort());
+        mapper->ScalarVisibilityOff();
+        mapper->SetResolveCoincidentTopologyToPolygonOffset();
+        mapper->SetRelativeCoincidentTopologyLineOffsetParameters(-2.0, -2.0);
+
+        auto actor = vtkSmartPointer<vtkActor>::New();
+        actor->SetMapper(mapper);
+        actor->PickableOff();
+        actor->GetProperty()->LightingOff();
+        actor->GetProperty()->SetColor(0.11, 0.44, 0.85);
+        actor->GetProperty()->SetLineWidth(2.8);
+        visual->addProp(QStringLiteral("cave.stage.overview.bolts"),
+                        actor, QStringLiteral("cave.stage.overview"),
+                        QStringLiteral("第 %1 级激活锚杆").arg(stageIndex), false, false);
+    }
+
+    visual->render();
 }
 
 int Solver::countFillStorageCycles(ProjectNode* analysisNode) const
@@ -4251,15 +4810,45 @@ void Solver::syncCavernExcavationCoverageHints(ProjectNode* supportNode) const
         return a.layer > b.layer; // -1, -2, -3...
     });
 
+    QSet<int> craneBeamElemIds;
+    if (auto* supportPage = dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage());
+        supportPage && supportPage->craneBeamEnabled())
+    {
+        for (ProjectNode* child : supportNode->getChildren())
+        {
+            if (auto* cranePage = child
+                    ? dynamic_cast<CaveCraneBeamAreaPage*>(child->getPage())
+                    : nullptr)
+            {
+                for (int eid : cranePage->selectedElementIds())
+                    craneBeamElemIds.insert(eid);
+                break;
+            }
+        }
+    }
+
     QHash<int, QString> cumulativeOwners;
     for (const StageItem& s : stages)
     {
+        s.page->setCraneBeamElementIds(craneBeamElemIds);
         s.page->setEarlierStageElementOwners(cumulativeOwners);
         const QString title = QStringLiteral("「层号 %1」").arg(s.layer);
         for (int eid : s.page->selectedElementIds())
         {
+            if (craneBeamElemIds.contains(eid))
+                continue;
             if (!cumulativeOwners.contains(eid))
                 cumulativeOwners.insert(eid, title);
+        }
+    }
+
+    if (m_activeCaveOverviewPage && m_activeCaveOverviewPage->isOverviewTabVisible()
+        && !m_activeCaveOverviewUuid.isEmpty())
+    {
+        if (ProjectNode* owner = topLevelAnalysisNode(supportNode);
+            owner && owner->getUuid() == m_activeCaveOverviewUuid)
+        {
+            refreshCaveOverview(m_activeCaveOverviewPage, owner);
         }
     }
 }
@@ -4663,6 +5252,7 @@ void Solver::addCaveSupportComputationNode(ProjectNode* analysisNode, bool setCu
     connect(page, &CaveSupportComputationPage::liningEnabledChanged, this,
             [this, node](bool)
             {
+                autoDetectEmptyLiningBoundaries(node);
                 syncCaveSupportConditionalNodes(node);
             });
     connect(page, &CaveSupportComputationPage::craneBeamEnabledChanged, this,
@@ -4717,6 +5307,7 @@ void Solver::addCaveLiningBoundaryNode(ProjectNode* supportNode, bool innerBound
     const QString fileName = innerBoundary ? QStringLiteral("IIJX_CHEN.DAT")
                                            : QStringLiteral("IIJX_WAI.DAT");
     auto* page = new StressBoundaryPage(pageType, title, fileName);
+    bindCaveLiningAutoDetect(supportNode, page, innerBoundary);
     auto* node = new ProjectNode(title, QUuid::createUuid().toString(), page);
     setupNodeRole(node, innerBoundary ? QStringLiteral("CaveLiningInnerBoundary")
                                       : QStringLiteral("CaveLiningOuterBoundary"));
@@ -4907,30 +5498,6 @@ ProjectNode* Solver::resolveOrCreateAnalysisNode(const QString& kind,
     return lastCreated;
 }
 
-void Solver::openAnalysisChildByShortcut(const QString& analysisKind,
-                                         const std::function<void()>& createAction,
-                                         const QString& childPageType,
-                                         const QString& hiddenHint)
-{
-    ProjectNode* analysis = resolveOrCreateAnalysisNode(analysisKind, createAction);
-    if (!analysis)
-        return;
-
-    ProjectNode* target = findChildByPageType(analysis, childPageType);
-    if (!target || target->data(0, ProjectNode::RoleConditionallyHidden).toBool() || target->isHidden())
-    {
-        if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
-            pm->setCurrentItem(analysis);
-        if (!hiddenHint.isEmpty())
-            QMessageBox::information(nullptr, analysis->text(0), hiddenHint);
-        return;
-    }
-
-    analysis->setExpanded(true);
-    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
-        pm->setCurrentItem(target);
-}
-
 void Solver::addStaticLoadNode(ProjectNode* analysisNode, const QString& kind, bool setCurrent)
 {
     if (!isStaticLoadNodeKind(kind))
@@ -5112,6 +5679,7 @@ void Solver::onCaveExcavationAction()
 
     addGeoStressRegressionNode(analysisNode, false);
     addCaveSupportComputationNode(analysisNode, false);
+    refreshCaveOverview(cavePage, analysisNode);
 
     m_root->addChild(analysisNode);
     analysisNode->setExpanded(true);
@@ -6033,6 +6601,9 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
                                  QStringLiteral("请先完成或停止当前批量计算。"));
         return;
     }
+    clearCaveStageHighlight(true);
+    if (m_activeCaveOverviewPage)
+        m_activeCaveOverviewPage->clearStageSelection();
     m_pendingComputeWidget = qobject_cast<QWidget*>(sender());
     const QString projectDir =
         PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
@@ -6112,28 +6683,58 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
             return;
         }
     }
-    if (caveStaticActive && supportPage->liningEnabled())
+    if (caveStaticActive && supportPage->liningInnerBoundaryRequired())
     {
-        if (!liningInnerBoundaryPage || !liningOuterBoundaryPage)
+        if (!liningInnerBoundaryPage)
         {
             solverWarning(
                 nullptr, QStringLiteral("请完善衬砌设置"),
-                QStringLiteral("衬砌边界设置未正确加载。请重新打开工程后再试。"));
+                QStringLiteral("衬砌内边界设置未正确加载。请重新打开工程后再试。"));
             return;
         }
         if (liningInnerBoundaryPage->selectionCount() <= 0)
         {
+            QString autoMsg;
+            if (liningInnerBoundaryPage->runAutoDetect(&autoMsg))
+            {
+                qCInfo(caeSolverLog) << autoMsg;
+            }
+            if (liningInnerBoundaryPage->selectionCount() <= 0)
+            {
+                solverWarning(
+                    nullptr, QStringLiteral("请完善衬砌设置"),
+                    autoMsg.isEmpty()
+                        ? QStringLiteral("已启用洞内水压，未能自动识别衬砌内边界，请在“衬砌内边界”中手动选择。")
+                        : QStringLiteral("已启用洞内水压，未能自动识别衬砌内边界：%1").arg(autoMsg));
+                return;
+            }
+        }
+    }
+    if (caveStaticActive && supportPage->liningOuterBoundaryRequired())
+    {
+        if (!liningOuterBoundaryPage)
+        {
             solverWarning(
                 nullptr, QStringLiteral("请完善衬砌设置"),
-                QStringLiteral("请在“衬砌内边界”中选择衬砌与洞腔接触的网格边或网格面。"));
+                QStringLiteral("衬砌外边界设置未正确加载。请重新打开工程后再试。"));
             return;
         }
         if (liningOuterBoundaryPage->selectionCount() <= 0)
         {
-            solverWarning(
-                nullptr, QStringLiteral("请完善衬砌设置"),
-                QStringLiteral("请在“衬砌外边界”中选择衬砌与围岩接触的网格边或网格面。"));
-            return;
+            QString autoMsg;
+            if (liningOuterBoundaryPage->runAutoDetect(&autoMsg))
+            {
+                qCInfo(caeSolverLog) << autoMsg;
+            }
+            if (liningOuterBoundaryPage->selectionCount() <= 0)
+            {
+                solverWarning(
+                    nullptr, QStringLiteral("请完善衬砌设置"),
+                    autoMsg.isEmpty()
+                        ? QStringLiteral("已启用衬砌外水压，未能自动识别衬砌外边界，请在“衬砌外边界”中手动选择。")
+                        : QStringLiteral("已启用衬砌外水压，未能自动识别衬砌外边界：%1").arg(autoMsg));
+                return;
+            }
         }
     }
     if (excavationBodies.isEmpty())
@@ -6249,6 +6850,14 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
 
     const bool needsDynamicFiles = (caveCalculationType != 1);
 
+    QSet<int> craneBeamSourceElements;
+    if (caveStaticActive && supportPage->craneBeamEnabled() && craneBeamAreaPage)
+    {
+        const QVector<int> craneIds = craneBeamAreaPage->selectedElementIds();
+        for (int elemId : craneIds)
+            craneBeamSourceElements.insert(elemId);
+    }
+
     QVector<QVector<int>> selectedSourceElements;
     selectedSourceElements.reserve(excavationBodies.size());
     QSet<int> assignedSourceElements;
@@ -6281,8 +6890,14 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
 
         QVector<int> effectiveIds;
         effectiveIds.reserve(elemIds.size());
+        bool skippedCraneOnly = false;
         for (int elemId : elemIds)
         {
+            if (craneBeamSourceElements.contains(elemId))
+            {
+                skippedCraneOnly = true;
+                continue;
+            }
             if (assignedSourceElements.contains(elemId))
                 continue;
             assignedSourceElements.insert(elemId);
@@ -6292,8 +6907,11 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
         {
             solverWarning(
                 nullptr, QStringLiteral("请检查开挖区域"),
-                QStringLiteral("“%1”所选单元已全部在更早开挖级中被移除，当前级次无有效新增开挖单元，请检查设置。")
-                    .arg(bodyTitle));
+                skippedCraneOnly
+                    ? QStringLiteral("“%1”所选单元全部位于吊车梁区域内，当前级次无有效开挖岩体单元，请检查设置。")
+                          .arg(bodyTitle)
+                    : QStringLiteral("“%1”所选单元已全部在更早开挖级中被移除，当前级次无有效新增开挖单元，请检查设置。")
+                          .arg(bodyTitle));
             return;
         }
         selectedSourceElements.push_back(effectiveIds);
@@ -6408,17 +7026,59 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
     }
     else
     {
-        if (supportPage->liningEnabled())
+        if (caveStaticActive && supportPage->liningEnabled())
         {
-            if (!liningInnerBoundaryPage->exportDatFile())
+            if (supportPage->liningInnerBoundaryRequired())
             {
-                ok = false;
-                failedFiles << QStringLiteral("衬砌内边界");
+                if (!liningInnerBoundaryPage || !liningInnerBoundaryPage->exportDatFile())
+                {
+                    ok = false;
+                    failedFiles << QStringLiteral("衬砌内边界");
+                }
             }
-            if (!liningOuterBoundaryPage->exportDatFile())
+            else
             {
-                ok = false;
-                failedFiles << QStringLiteral("衬砌外边界");
+                QFile::remove(inputDir.filePath(QStringLiteral("IIJX_CHEN.DAT")));
+            }
+
+            if (supportPage->liningOuterBoundaryRequired())
+            {
+                if (!liningOuterBoundaryPage || !liningOuterBoundaryPage->exportDatFile())
+                {
+                    ok = false;
+                    failedFiles << QStringLiteral("衬砌外边界");
+                }
+            }
+            else
+            {
+                // 求解器 CHENIIWL 无条件读取 IIJX_WAI.DAT；未启用外水压时自动写出合法的 0 面空文件。
+                const int meshDim =
+                    PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
+                QSaveFile emptyOuter(inputDir.filePath(QStringLiteral("IIJX_WAI.DAT")));
+                if (emptyOuter.open(QIODevice::WriteOnly | QIODevice::Text))
+                {
+                    QTextStream os(&emptyOuter);
+                    if (meshDim == 2)
+                    {
+                        os << "0        4     NJX   MAKOD\n";
+                        os << "    KJX     KE1     KE2     JD1     JD2  JAT\n";
+                    }
+                    else
+                    {
+                        os << "0        6     NJX   MAKOD\n";
+                        os << "    KJX     KE1     KE2     JD1     JD2     JD3     JD4  JAT\n";
+                    }
+                    if (!emptyOuter.commit())
+                    {
+                        ok = false;
+                        failedFiles << QStringLiteral("IIJX_WAI.DAT");
+                    }
+                }
+                else
+                {
+                    ok = false;
+                    failedFiles << QStringLiteral("IIJX_WAI.DAT");
+                }
             }
         }
         else
@@ -6738,10 +7398,45 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
             const bool reinforced = supportPage->reinforcedTaskEnabled();
             QString error = caveExcavationMaterialError(inputDir, caveCtx.grid,
                 calculationElementsByLevel, caveCtx.calculationElemToCellId, reinforced);
+            if (error.isEmpty() && supportPage->craneBeamEnabled() && craneBeamAreaPage)
+            {
+                QString craneMatErr;
+                const QVector<int> craneMaterials =
+                    craneBeamAreaPage->selectedMaterialIds(&craneMatErr);
+                error = !craneMatErr.isEmpty()
+                    ? craneMatErr
+                    : caveCraneBeamMaterialError(inputDir, craneMaterials);
+            }
             const bool materialConflict = !error.isEmpty();
             if (!materialConflict && reinforced)
+            {
+                // 若存在被选入开挖体但材料 ITAG_EX>=0 的实体单元，按实际开挖移除集合重算一次 INOUSE 宿主，
+                // 避免杆端绑定到即将挖除的单元。
+                QSet<qint64> excludedCells;
+                excludedCells.reserve(removalLevelByCell.size());
+                bool needsRebind = false;
+                QVector<QVector<double>> imatValues;
+                const bool hasImat =
+                    readImatValues(inputDir.filePath(QStringLiteral("IMAT.DAT")), &imatValues, nullptr);
+                vtkDataArray* matArr =
+                    caveCtx.grid->GetCellData() ? caveCtx.grid->GetCellData()->GetArray("MATYPE") : nullptr;
+                for (auto it = removalLevelByCell.constBegin(); it != removalLevelByCell.constEnd(); ++it)
+                {
+                    excludedCells.insert(static_cast<qint64>(it.key()));
+                    if (!needsRebind && hasImat && matArr)
+                    {
+                        const int mat = int(matArr->GetTuple1(it.key()));
+                        const int rockClass = mat > 0 && mat <= imatValues.size()
+                            ? int(imatValues.at(mat - 1).value(99)) : 0;
+                        if (mat != 1 && rockClass >= 0)
+                            needsRebind = true;
+                    }
+                }
+                if (needsRebind)
+                    exportInouseDatFile(excludedCells);
                 error = caveBoltSupportError(inputDir, caveCtx.grid, caveCtx.exportedCells,
                                              removalLevelByCell, excavationBodies.size());
+            }
             if (!error.isEmpty())
             {
                 printSolverOutput(workspaceDir.absolutePath(), error);
@@ -9029,11 +9724,13 @@ void Solver::syncCaveSupportConditionalNodes(ProjectNode* supportNode) const
         return;
 
     const bool showStatic = (page->calculationTypeCode() != 2);
-    const bool liningEnabled = showStatic && page->liningEnabled();
+    const bool liningInnerRequired = showStatic && page->liningInnerBoundaryRequired();
+    const bool liningOuterRequired = showStatic && page->liningOuterBoundaryRequired();
     const bool craneEnabled = showStatic && page->craneBeamEnabled();
     int innerCount = 0;
     int outerCount = 0;
     int craneCount = 0;
+    QVector<int> craneMaterials;
     for (ProjectNode* child : supportNode->getChildren())
     {
         if (!child || !child->getPage())
@@ -9041,28 +9738,289 @@ void Solver::syncCaveSupportConditionalNodes(ProjectNode* supportNode) const
         const QString type = child->getPage()->getPageType();
         if (auto* boundary = dynamic_cast<StressBoundaryPage*>(child->getPage()))
         {
-            if (type == QStringLiteral("CaveLiningInnerBoundary")
-                || type == QStringLiteral("CaveLiningOuterBoundary"))
+            if (type == QStringLiteral("CaveLiningInnerBoundary"))
             {
-                if (type == QStringLiteral("CaveLiningInnerBoundary"))
-                    innerCount = boundary->selectionCount();
-                else
-                    outerCount = boundary->selectionCount();
+                innerCount = boundary->selectionCount();
                 updateBoundaryNodeStatus(
-                    child, boundary->selectionCount(), liningEnabled,
-                    QStringLiteral("衬砌内力计算未启用"));
+                    child, boundary->selectionCount(), liningInnerRequired,
+                    QStringLiteral("未启用衬砌洞内水压"));
+            }
+            else if (type == QStringLiteral("CaveLiningOuterBoundary"))
+            {
+                outerCount = boundary->selectionCount();
+                updateBoundaryNodeStatus(
+                    child, boundary->selectionCount(), liningOuterRequired,
+                    QStringLiteral("未启用衬砌外水压"));
             }
         }
         else if (auto* cranePage = dynamic_cast<CaveCraneBeamAreaPage*>(child->getPage()))
         {
             craneCount = cranePage->selectionCount();
+            if (craneEnabled)
+            {
+                QString ignoredErr;
+                craneMaterials = cranePage->selectedMaterialIds(&ignoredErr);
+            }
             updateBoundaryNodeStatus(
                 child, cranePage->selectionCount(), craneEnabled,
                 QStringLiteral("吊车梁施工未启用"));
         }
     }
+    page->setCraneBeamMaterials(craneMaterials);
     page->setLiningSelectionCounts(innerCount, outerCount);
     page->setCraneBeamSelectionCount(craneCount);
+    syncCavernExcavationCoverageHints(supportNode);
+
+    if (m_activeCaveOverviewPage && m_activeCaveOverviewPage->isOverviewTabVisible()
+        && !m_activeCaveOverviewUuid.isEmpty())
+    {
+        if (ProjectNode* owner = topLevelAnalysisNode(supportNode);
+            owner && owner->getUuid() == m_activeCaveOverviewUuid)
+        {
+            refreshCaveOverview(m_activeCaveOverviewPage, owner);
+        }
+    }
+}
+
+void Solver::bindCaveLiningAutoDetect(ProjectNode* supportNode, StressBoundaryPage* page,
+                                      bool innerBoundary) const
+{
+    if (!supportNode || !page)
+        return;
+
+    const QString btnText = innerBoundary ? QStringLiteral("自动识别衬砌内边界")
+                                          : QStringLiteral("自动识别衬砌外边界");
+    page->setAutoDetectAction(
+        btnText,
+        [this, supportNode, innerBoundary](QVector<vtkIdType>& outKeys, QString* message) -> bool
+        {
+            return detectCaveLiningBoundaryKeys(supportNode, innerBoundary, outKeys, message);
+        });
+}
+
+void Solver::autoDetectEmptyLiningBoundaries(ProjectNode* supportNode) const
+{
+    auto* page = supportNode
+        ? dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage())
+        : nullptr;
+    if (!page || page->calculationTypeCode() == 2)
+        return;
+
+    const bool needInner = page->liningInnerBoundaryRequired();
+    const bool needOuter = page->liningOuterBoundaryRequired();
+    if (!needInner && !needOuter)
+        return;
+
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (!child || !child->getPage())
+            continue;
+        auto* boundary = dynamic_cast<StressBoundaryPage*>(child->getPage());
+        if (!boundary || boundary->selectionCount() > 0)
+            continue;
+        const QString type = child->getPage()->getPageType();
+        if (needInner && type == QStringLiteral("CaveLiningInnerBoundary"))
+            boundary->runAutoDetect();
+        else if (needOuter && type == QStringLiteral("CaveLiningOuterBoundary"))
+            boundary->runAutoDetect();
+    }
+}
+
+bool Solver::detectCaveLiningBoundaryKeys(ProjectNode* supportNode, bool innerBoundary,
+                                          QVector<vtkIdType>& outKeys, QString* message) const
+{
+    outKeys.clear();
+    auto fail = [message](const QString& text)
+    {
+        if (message)
+            *message = text;
+        return false;
+    };
+
+    if (!supportNode)
+        return fail(QStringLiteral("未找到洞室开挖与加固节点。"));
+
+    PickManager& pm = PickManager::instance();
+    pm.updateStructure();
+
+    vtkUnstructuredGrid* grid = pm.solidGrid();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+    {
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+        {
+            grid = meshSvc->getVtkUnstructuredGridSolid();
+            if (!grid || grid->GetNumberOfCells() <= 0)
+                grid = meshSvc->getVtkUnstructuredGrid();
+        }
+    }
+    if (!grid || grid->GetNumberOfCells() <= 0)
+        return fail(QStringLiteral("当前工程尚未加载可用网格。"));
+
+    auto* materialSvc = ServiceRegistry::instance().getService<MaterialManagerService>();
+    const QMap<int, RockMaterialInfo> rockInfos =
+        materialSvc ? materialSvc->rockMaterialInfos() : QMap<int, RockMaterialInfo>{};
+    if (rockInfos.isEmpty())
+        return fail(QStringLiteral("未检测到围岩开挖材料，请先在材料中将衬砌材料设为“再生材料”。"));
+
+    auto* supportPage = dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage());
+    const bool craneEnabled = supportPage && supportPage->craneBeamEnabled();
+
+    QSet<int> craneElemIds;
+    QSet<int> craneMatIds;
+    QSet<int> excavatedElemIds;
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (!child || !child->getPage())
+            continue;
+        if (auto* cranePage = dynamic_cast<CaveCraneBeamAreaPage*>(child->getPage());
+            cranePage && craneEnabled)
+        {
+            for (int eid : cranePage->selectedElementIds())
+                craneElemIds.insert(eid);
+            QString ignored;
+            for (int mid : cranePage->selectedMaterialIds(&ignored))
+                craneMatIds.insert(mid);
+        }
+    }
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (auto* bodyPage = child ? dynamic_cast<CaveExcavationBodyPage*>(child->getPage()) : nullptr)
+        {
+            for (int eid : bodyPage->selectedElementIds())
+            {
+                if (!craneElemIds.contains(eid))
+                    excavatedElemIds.insert(eid);
+            }
+        }
+    }
+
+    const int meshDim = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
+    const int targetDim = (meshDim == 2) ? 2 : 3;
+
+    vtkDataArray* matArr = grid->GetCellData() ? grid->GetCellData()->GetArray("MATYPE") : nullptr;
+    vtkDataArray* elemArr = grid->GetCellData() ? grid->GetCellData()->GetArray("elem_id") : nullptr;
+    if (!matArr)
+        return fail(QStringLiteral("网格缺少材料分区属性（MATYPE），无法自动识别衬砌边界。"));
+
+    QSet<vtkIdType> liningCells;
+    QSet<vtkIdType> excavatedCells;
+    QSet<vtkIdType> rockCells;
+
+    const vtkIdType nCells = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (!cell || cell->GetCellDimension() != targetDim)
+            continue;
+        const int mat = static_cast<int>(matArr->GetTuple1(cid));
+        if (mat <= 1)
+            continue;
+        const int eid = elemArr ? static_cast<int>(elemArr->GetTuple1(cid))
+                                : static_cast<int>(cid + 1);
+
+        const bool isLiningMat = rockInfos.contains(mat)
+            && rockInfos[mat].hasExcavationState
+            && rockInfos[mat].excavationState == 1
+            && !craneElemIds.contains(eid)
+            && !craneMatIds.contains(mat);
+        if (isLiningMat)
+        {
+            liningCells.insert(cid);
+        }
+        else if (excavatedElemIds.contains(eid))
+        {
+            excavatedCells.insert(cid);
+        }
+        else
+        {
+            rockCells.insert(cid);
+        }
+    }
+
+    if (liningCells.isEmpty())
+    {
+        return fail(QStringLiteral("未检测到衬砌再生材料单元（请先在材料中将衬砌材料设为“再生材料”，且不要与吊车梁区域重叠）。"));
+    }
+    if (innerBoundary && excavatedCells.isEmpty())
+    {
+        return fail(QStringLiteral("尚未设置开挖体单元，无法识别衬砌与洞腔接触的内边界。"));
+    }
+
+    grid->BuildLinks();
+    const QSet<vtkIdType>& targetNeighbors = innerBoundary ? excavatedCells : rockCells;
+    auto neighbors = vtkSmartPointer<vtkIdList>::New();
+
+    for (vtkIdType cid : std::as_const(liningCells))
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (!cell)
+            continue;
+        if (targetDim == 3)
+        {
+            const int nFaces = cell->GetNumberOfFaces();
+            for (int f = 0; f < nFaces; ++f)
+            {
+                vtkCell* face = cell->GetFace(f);
+                if (!face || face->GetNumberOfPoints() < 3)
+                    continue;
+                neighbors->Reset();
+                grid->GetCellNeighbors(cid, face->GetPointIds(), neighbors);
+                bool matches = false;
+                for (vtkIdType ni = 0; ni < neighbors->GetNumberOfIds(); ++ni)
+                {
+                    if (targetNeighbors.contains(neighbors->GetId(ni)))
+                    {
+                        matches = true;
+                        break;
+                    }
+                }
+                if (matches)
+                    outKeys.push_back(pm.packFaceKey(cid, f));
+            }
+        }
+        else
+        {
+            const int nEdges = cell->GetNumberOfEdges();
+            for (int e = 0; e < nEdges; ++e)
+            {
+                vtkCell* edge = cell->GetEdge(e);
+                if (!edge || edge->GetNumberOfPoints() < 2)
+                    continue;
+                neighbors->Reset();
+                grid->GetCellNeighbors(cid, edge->GetPointIds(), neighbors);
+                bool matches = false;
+                for (vtkIdType ni = 0; ni < neighbors->GetNumberOfIds(); ++ni)
+                {
+                    if (targetNeighbors.contains(neighbors->GetId(ni)))
+                    {
+                        matches = true;
+                        break;
+                    }
+                }
+                if (matches)
+                    outKeys.push_back(pm.packEdgeKey(cid, e));
+            }
+        }
+    }
+
+    std::sort(outKeys.begin(), outKeys.end());
+    outKeys.erase(std::unique(outKeys.begin(), outKeys.end()), outKeys.end());
+
+    if (outKeys.isEmpty())
+    {
+        return fail(innerBoundary
+                        ? QStringLiteral("未找到衬砌再生材料与开挖体之间的接触面，请检查衬砌材料与开挖区域划分。")
+                        : QStringLiteral("未找到衬砌再生材料与保留围岩之间的接触面，请检查衬砌材料与围岩网格划分。"));
+    }
+
+    if (message)
+    {
+        const QString unit = (targetDim == 3) ? QStringLiteral("个面") : QStringLiteral("条边");
+        *message = innerBoundary
+            ? QStringLiteral("已自动识别衬砌内边界：%1 %2（衬砌与洞腔接触面）。").arg(outKeys.size()).arg(unit)
+            : QStringLiteral("已自动识别衬砌外边界：%1 %2（衬砌与围岩接触面）。").arg(outKeys.size()).arg(unit);
+    }
+    return true;
 }
 
 ProjectNode* Solver::topLevelAnalysisNode(ProjectNode* node) const
@@ -10314,7 +11272,7 @@ bool Solver::forceIiinLayersToOne(const QString& analysisDir) const
     return true;
 }
 
-bool Solver::exportInouseDatFile()
+bool Solver::exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells)
 {
     const QString projectDir =
         PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
@@ -10353,6 +11311,27 @@ bool Solver::exportInouseDatFile()
     }
     const int ndim = qMax(2, qMin(configuredNdim, meshMaxDim > 0 ? meshMaxDim : configuredNdim));
 
+    // 与 Fortran A14_PINOUSE / ELETYPE_BAR (CAE03.f90:10144) 一致：
+    // 为锚杆/杆单元寻找嵌入宿主实体单元时，排除空单元（MATYPE=1）、开挖岩类（ITAG_EX<0）
+    // 及已标记开挖移除的实体单元，仅绑定到保留围岩及再生/吊车梁实体（ITAG_EX>=0）。
+    QVector<QVector<double>> imatValues;
+    readImatValues(inputDir.filePath(QStringLiteral("IMAT.DAT")), &imatValues, nullptr);
+    vtkDataArray* matypeArr =
+        grid->GetCellData() ? grid->GetCellData()->GetArray("MATYPE") : nullptr;
+    auto isExcludedSolid = [&](vtkIdType cid) -> bool
+    {
+        if (excludedExcavatedCells.contains(static_cast<qint64>(cid)))
+            return true;
+        if (!matypeArr)
+            return false;
+        const int mat = static_cast<int>(matypeArr->GetTuple1(cid));
+        if (mat == 1)
+            return true;
+        if (mat > 0 && mat <= imatValues.size() && int(imatValues.at(mat - 1).value(99)) < 0)
+            return true;
+        return false;
+    };
+
     // IIIN 只导出当前研究维度的实体单元和一维杆单元。INOUSE 中所有单元号
     // 必须使用同一导出顺序，不能直接使用包含边界面单元的 VTK cellId + 1。
     QHash<vtkIdType, int> calculationElementByCell;
@@ -10380,9 +11359,12 @@ bool Solver::exportInouseDatFile()
     QVector<int> noUseElems;
     noUseElems.reserve(static_cast<int>(nCells / 10 + 1));
 
-    QVector<QVector<int>> pointToSolidElems(static_cast<int>(nPts));
-    QVector<vtkIdType> solidCellIds;
-    solidCellIds.reserve(static_cast<int>(nCells));
+    QVector<QVector<int>> pointToAllSolidElems(static_cast<int>(nPts));
+    QVector<QVector<int>> pointToRetainedSolidElems(static_cast<int>(nPts));
+    QVector<vtkIdType> allSolidCellIds;
+    QVector<vtkIdType> retainedSolidCellIds;
+    allSolidCellIds.reserve(static_cast<int>(nCells));
+    retainedSolidCellIds.reserve(static_cast<int>(nCells));
 
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
@@ -10399,72 +11381,96 @@ bool Solver::exportInouseDatFile()
         }
 
         const bool isSolid = (cell->GetCellDimension() >= ndim);
+        const bool isRetainedSolid = isSolid && !isExcludedSolid(cid);
         if (isSolid)
-            solidCellIds.push_back(cid);
+        {
+            allSolidCellIds.push_back(cid);
+            if (isRetainedSolid)
+                retainedSolidCellIds.push_back(cid);
+        }
         for (vtkIdType i = 0; i < np; ++i)
         {
             const vtkIdType pid = ptIds->GetId(i);
             usedPointIds.insert(pid);
             if (isSolid && pid >= 0 && pid < nPts)
             {
-                pointToSolidElems[static_cast<int>(pid)].push_back(calculationElement);
+                pointToAllSolidElems[static_cast<int>(pid)].push_back(calculationElement);
+                if (isRetainedSolid)
+                    pointToRetainedSolidElems[static_cast<int>(pid)].push_back(calculationElement);
             }
         }
     }
 
-    vtkSmartPointer<vtkUnstructuredGrid> solidGrid = vtkSmartPointer<vtkUnstructuredGrid>::New();
-    solidGrid->SetPoints(grid->GetPoints());
-    solidGrid->Allocate(static_cast<vtkIdType>(solidCellIds.size()));
-    QVector<int> solidLocalToGlobal;
-    solidLocalToGlobal.reserve(solidCellIds.size());
-    for (vtkIdType sourceCellId : std::as_const(solidCellIds))
+    auto buildSolidLocator = [&](const QVector<vtkIdType>& sourceCells,
+                                 vtkSmartPointer<vtkUnstructuredGrid>& outGrid,
+                                 QVector<int>& outLocalToGlobal,
+                                 vtkSmartPointer<vtkStaticCellLocator>& outLocator)
     {
-        vtkCell* solid = grid->GetCell(sourceCellId);
-        vtkIdList* pointIds = solid ? solid->GetPointIds() : nullptr;
-        const vtkIdType pointCount = pointIds ? pointIds->GetNumberOfIds() : 0;
-        if (!solid || !pointIds || pointCount <= 0)
-            continue;
-
-        vtkIdType insertedCellId = -1;
-        if (solid->GetCellType() == VTK_POLYHEDRON)
+        outGrid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        outGrid->SetPoints(grid->GetPoints());
+        outGrid->Allocate(static_cast<vtkIdType>(sourceCells.size()));
+        outLocalToGlobal.clear();
+        outLocalToGlobal.reserve(sourceCells.size());
+        for (vtkIdType sourceCellId : sourceCells)
         {
-            // vtkPolyhedron 不能只复制 GetPointIds()：多面体的拓扑还依赖独立的 face stream。
-            // 若使用普通 InsertNextCell(type, pointIds) 重建，会丢失面连接信息，并可能在
-            // VTK 9.2 内部访问无效的多面体面数据。这里完整复制“点 + 面流”。
-            vtkIdType faceCount = 0;
-            const vtkIdType* faceStream = nullptr;
-            grid->GetFaceStream(sourceCellId, faceCount, faceStream);
-            if (faceCount > 0 && faceStream)
+            vtkCell* solid = grid->GetCell(sourceCellId);
+            vtkIdList* pointIds = solid ? solid->GetPointIds() : nullptr;
+            const vtkIdType pointCount = pointIds ? pointIds->GetNumberOfIds() : 0;
+            if (!solid || !pointIds || pointCount <= 0)
+                continue;
+
+            vtkIdType insertedCellId = -1;
+            if (solid->GetCellType() == VTK_POLYHEDRON)
             {
-                insertedCellId = solidGrid->InsertNextCell(
-                    VTK_POLYHEDRON,
-                    pointCount,
-                    pointIds->GetPointer(0),
-                    faceCount,
-                    faceStream);
+                // vtkPolyhedron 不能只复制 GetPointIds()：多面体的拓扑还依赖独立的 face stream。
+                // 若使用普通 InsertNextCell(type, pointIds) 重建，会丢失面连接信息，并可能在
+                // VTK 9.2 内部访问无效的多面体面数据。这里完整复制“点 + 面流”。
+                vtkIdType faceCount = 0;
+                const vtkIdType* faceStream = nullptr;
+                grid->GetFaceStream(sourceCellId, faceCount, faceStream);
+                if (faceCount > 0 && faceStream)
+                {
+                    insertedCellId = outGrid->InsertNextCell(
+                        VTK_POLYHEDRON,
+                        pointCount,
+                        pointIds->GetPointer(0),
+                        faceCount,
+                        faceStream);
+                }
+                else
+                {
+                    qCWarning(caeSolverLog) << "INOUSE: polyhedron cell has no valid face stream, source cell id ="
+                               << sourceCellId;
+                }
             }
             else
             {
-                qCWarning(caeSolverLog) << "INOUSE: polyhedron cell has no valid face stream, source cell id ="
-                           << sourceCellId;
+                insertedCellId = outGrid->InsertNextCell(solid->GetCellType(), pointIds);
             }
-        }
-        else
-        {
-            insertedCellId = solidGrid->InsertNextCell(solid->GetCellType(), pointIds);
-        }
 
-        // solidLocalToGlobal 必须和 solidGrid 的本地 cellId 严格一一对应。
-        // 插入失败时不追加映射，避免 locator 返回的本地编号映射到错误计算单元。
-        if (insertedCellId >= 0)
-            solidLocalToGlobal.push_back(calculationElementByCell.value(sourceCellId));
-    }
-    auto solidLocator = vtkSmartPointer<vtkStaticCellLocator>::New();
-    if (solidGrid->GetNumberOfCells() > 0)
-    {
-        solidLocator->SetDataSet(solidGrid);
-        solidLocator->BuildLocator();
-    }
+            // localToGlobal 必须和 outGrid 的本地 cellId 严格一一对应。
+            if (insertedCellId >= 0)
+                outLocalToGlobal.push_back(calculationElementByCell.value(sourceCellId));
+        }
+        outLocator = vtkSmartPointer<vtkStaticCellLocator>::New();
+        if (outGrid->GetNumberOfCells() > 0)
+        {
+            outLocator->SetDataSet(outGrid);
+            outLocator->BuildLocator();
+        }
+    };
+
+    vtkSmartPointer<vtkUnstructuredGrid> retainedSolidGrid;
+    QVector<int> retainedLocalToGlobal;
+    vtkSmartPointer<vtkStaticCellLocator> retainedLocator;
+    buildSolidLocator(retainedSolidCellIds, retainedSolidGrid, retainedLocalToGlobal, retainedLocator);
+
+    const bool hasExcludedSolids = (retainedSolidCellIds.size() != allSolidCellIds.size());
+    vtkSmartPointer<vtkUnstructuredGrid> allSolidGrid;
+    QVector<int> allLocalToGlobal;
+    vtkSmartPointer<vtkStaticCellLocator> allLocator;
+    if (hasExcludedSolids)
+        buildSolidLocator(allSolidCellIds, allSolidGrid, allLocalToGlobal, allLocator);
 
     QVector<int> noUseNodes;
     noUseNodes.reserve(static_cast<int>(nPts / 10 + 1));
@@ -10510,62 +11516,311 @@ bool Solver::exportInouseDatFile()
         return inside;
     };
 
-    auto pickRelatedSolid = [&](vtkIdType pid, const double xyzSelf[3], const double xyzOther[3]) -> int
+    auto pickRelatedSolid = [&](vtkIdType pid, const double xyzSelf[3], const double xyzOther[3],
+                                bool* boundToRetained = nullptr,
+                                double outEvalXyz[3] = nullptr) -> int
     {
-        auto distanceToCell = [&](int ke, const double xyz[3]) -> double
+        if (boundToRetained)
+            *boundToRetained = false;
+        if (outEvalXyz)
+        {
+            outEvalXyz[0] = xyzSelf[0];
+            outEvalXyz[1] = xyzSelf[1];
+            outEvalXyz[2] = xyzSelf[2];
+        }
+
+        auto pointToSegmentDist2 = [](const double p[3], const double a[3], const double b[3],
+                                      double closest[3]) -> double
+        {
+            const double ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const double ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+            const double ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            double t = (ab2 > 1.0e-30) ? ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2) : 0.0;
+            t = qBound(0.0, t, 1.0);
+            closest[0] = a[0] + t * ab[0];
+            closest[1] = a[1] + t * ab[1];
+            closest[2] = a[2] + t * ab[2];
+            const double dx = p[0] - closest[0];
+            const double dy = p[1] - closest[1];
+            const double dz = p[2] - closest[2];
+            return dx * dx + dy * dy + dz * dz;
+        };
+
+        auto pointToTriangleDist2 = [&](const double p[3], const double a[3], const double b[3],
+                                        const double c[3], double closest[3]) -> double
+        {
+            const double ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const double ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            const double ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+            const double d1 = ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2];
+            const double d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2];
+            if (d1 <= 0.0 && d2 <= 0.0)
+            {
+                std::copy(a, a + 3, closest);
+            }
+            else
+            {
+                const double bp[3] = {p[0] - b[0], p[1] - b[1], p[2] - b[2]};
+                const double d3 = ab[0] * bp[0] + ab[1] * bp[1] + ab[2] * bp[2];
+                const double d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2];
+                if (d3 >= 0.0 && d4 <= d3)
+                {
+                    std::copy(b, b + 3, closest);
+                }
+                else
+                {
+                    const double vc = d1 * d4 - d3 * d2;
+                    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+                    {
+                        const double denom = d1 - d3;
+                        const double v = (denom > 1.0e-30) ? (d1 / denom) : 0.0;
+                        closest[0] = a[0] + v * ab[0];
+                        closest[1] = a[1] + v * ab[1];
+                        closest[2] = a[2] + v * ab[2];
+                    }
+                    else
+                    {
+                        const double cp[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+                        const double d5 = ab[0] * cp[0] + ab[1] * cp[1] + ab[2] * cp[2];
+                        const double d6 = ac[0] * cp[0] + ac[1] * cp[1] + ac[2] * cp[2];
+                        if (d6 >= 0.0 && d5 <= d6)
+                        {
+                            std::copy(c, c + 3, closest);
+                        }
+                        else
+                        {
+                            const double vb = d5 * d2 - d1 * d6;
+                            if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+                            {
+                                const double denom = d2 - d6;
+                                const double w = (denom > 1.0e-30) ? (d2 / denom) : 0.0;
+                                closest[0] = a[0] + w * ac[0];
+                                closest[1] = a[1] + w * ac[1];
+                                closest[2] = a[2] + w * ac[2];
+                            }
+                            else
+                            {
+                                const double va = d3 * d6 - d5 * d4;
+                                if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+                                {
+                                    const double denom = (d4 - d3) + (d5 - d6);
+                                    const double w = (denom > 1.0e-30) ? ((d4 - d3) / denom) : 0.0;
+                                    closest[0] = b[0] + w * (c[0] - b[0]);
+                                    closest[1] = b[1] + w * (c[1] - b[1]);
+                                    closest[2] = b[2] + w * (c[2] - b[2]);
+                                }
+                                else
+                                {
+                                    const double sum = va + vb + vc;
+                                    if (sum > 1.0e-30)
+                                    {
+                                        const double inv = 1.0 / sum;
+                                        const double v = vb * inv;
+                                        const double w = vc * inv;
+                                        closest[0] = a[0] + v * ab[0] + w * ac[0];
+                                        closest[1] = a[1] + v * ab[1] + w * ac[1];
+                                        closest[2] = a[2] + v * ab[2] + w * ac[2];
+                                    }
+                                    else
+                                    {
+                                        return pointToSegmentDist2(p, a, b, closest);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const double dx = p[0] - closest[0];
+            const double dy = p[1] - closest[1];
+            const double dz = p[2] - closest[2];
+            return dx * dx + dy * dy + dz * dz;
+        };
+
+        auto distanceToCell = [&](int ke, const double xyz[3], double outClosest[3] = nullptr) -> double
         {
             vtkCell* solid = cellOfCalculationElement(ke);
             if (!solid)
                 return std::numeric_limits<double>::max();
-            std::array<double, 3> closestPt{0.0, 0.0, 0.0};
+            std::array<double, 3> closestPt{xyz[0], xyz[1], xyz[2]};
             std::array<double, 3> pcoords{0.0, 0.0, 0.0};
             int subId = 0;
             double dist2 = std::numeric_limits<double>::max();
             const vtkIdType wn = (solid->GetNumberOfPoints() > 0) ? solid->GetNumberOfPoints() : 1;
             std::vector<double> weights(static_cast<size_t>(wn), 0.0);
-            solid->EvaluatePosition(const_cast<double*>(xyz), closestPt.data(), subId, pcoords.data(), dist2,
-                                    weights.data());
-            return dist2;
+            const int evalOk = solid->EvaluatePosition(
+                const_cast<double*>(xyz), closestPt.data(), subId, pcoords.data(), dist2, weights.data());
+            if (evalOk == 1)
+            {
+                if (outClosest)
+                    std::copy(xyz, xyz + 3, outClosest);
+                return 0.0;
+            }
+
+            // VTK 对斜棱锥/斜六面体在单元外使用参数截断估算 dist2（或返回 -1），会产生明显偏斜误差；
+            // 对所有边界面（3D 三角片）或边界边（2D 线段）做解析正交投影，得到精确欧氏距离。
+            double bestDist2 = (evalOk == 0) ? dist2 : std::numeric_limits<double>::max();
+            std::array<double, 3> bestPt = closestPt;
+            if (solid->GetCellDimension() >= 3)
+            {
+                const int nFaces = solid->GetNumberOfFaces();
+                for (int f = 0; f < nFaces; ++f)
+                {
+                    vtkCell* face = solid->GetFace(f);
+                    vtkPoints* fPts = face ? face->GetPoints() : nullptr;
+                    const vtkIdType fn = fPts ? fPts->GetNumberOfPoints() : 0;
+                    if (fn < 3)
+                        continue;
+                    double p0[3], pi[3], pj[3], cand[3];
+                    fPts->GetPoint(0, p0);
+                    for (vtkIdType i = 1; i + 1 < fn; ++i)
+                    {
+                        fPts->GetPoint(i, pi);
+                        fPts->GetPoint(i + 1, pj);
+                        const double d2 = pointToTriangleDist2(xyz, p0, pi, pj, cand);
+                        if (d2 < bestDist2)
+                        {
+                            bestDist2 = d2;
+                            std::copy(cand, cand + 3, bestPt.begin());
+                        }
+                    }
+                }
+            }
+            else if (solid->GetCellDimension() == 2)
+            {
+                const int nEdges = solid->GetNumberOfEdges();
+                for (int e = 0; e < nEdges; ++e)
+                {
+                    vtkCell* edge = solid->GetEdge(e);
+                    vtkPoints* ePts = edge ? edge->GetPoints() : nullptr;
+                    if (!ePts || ePts->GetNumberOfPoints() < 2)
+                        continue;
+                    double a[3], b[3], cand[3];
+                    ePts->GetPoint(0, a);
+                    ePts->GetPoint(1, b);
+                    const double d2 = pointToSegmentDist2(xyz, a, b, cand);
+                    if (d2 < bestDist2)
+                    {
+                        bestDist2 = d2;
+                        std::copy(cand, cand + 3, bestPt.begin());
+                    }
+                }
+            }
+            if (outClosest)
+                std::copy(bestPt.begin(), bestPt.end(), outClosest);
+            return bestDist2;
         };
 
-        QVector<int> candidates;
-        QVector<int> related;
-        if (pid >= 0 && pid < nPts)
-            related = pointToSolidElems[static_cast<int>(pid)];
-        candidates = related;
-        if (candidates.isEmpty())
+        auto selectFromList = [&](const QVector<int>& related) -> int
         {
-            if (solidLocator && solidGrid->GetNumberOfCells() > 0)
+            if (related.isEmpty())
+                return 0;
+            QVector<int> selfInside = findContainingSolid(related, xyzSelf);
+            if (selfInside.isEmpty())
+                selfInside = related;
+            if (selfInside.size() == 1)
+                return selfInside.front();
+
+            double bestDist2 = std::numeric_limits<double>::max();
+            int bestKe = selfInside.front();
+            for (int ke : selfInside)
             {
-                const vtkIdType localCell = solidLocator->FindCell(const_cast<double*>(xyzSelf));
-                if (localCell >= 0 && localCell < solidLocalToGlobal.size())
-                    return solidLocalToGlobal[static_cast<int>(localCell)];
+                const double dist2 = distanceToCell(ke, xyzOther);
+                if (dist2 < bestDist2)
+                {
+                    bestDist2 = dist2;
+                    bestKe = ke;
+                }
             }
-            return 0;
-        }
-        if (candidates.isEmpty())
-            return 0;
+            return bestKe;
+        };
 
-        QVector<int> selfInside = findContainingSolid(candidates, xyzSelf);
-        if (selfInside.isEmpty() && !related.isEmpty())
-            selfInside = related;
-        if (selfInside.isEmpty())
-            return 0;
-        if (selfInside.size() == 1)
-            return selfInside.front();
-
-        double bestDist2 = std::numeric_limits<double>::max();
-        int bestKe = selfInside.front();
-        for (int ke : selfInside)
+        // 1) 若端点直接与保留围岩/再生实体共享节点，优先直接绑定到保留实体。
+        if (pid >= 0 && pid < nPts && !pointToRetainedSolidElems[static_cast<int>(pid)].isEmpty())
         {
-            const double dist2 = distanceToCell(ke, xyzOther);
-            if (dist2 < bestDist2)
+            const int ke = selectFromList(pointToRetainedSolidElems[static_cast<int>(pid)]);
+            if (ke > 0)
             {
-                bestDist2 = dist2;
-                bestKe = ke;
+                if (boundToRetained)
+                    *boundToRetained = true;
+                return ke;
             }
         }
-        return bestKe;
+
+        // 2) 在保留实体网格中查找嵌入宿主：先严格命中，再采用与 Fortran INNER_3D (CAE03.f90:9783)
+        //    完全一致的单元包围盒容差 TOLIN = 0.01 m 筛选候选保留单元（覆盖开挖面毫米级离散误差及
+        //    圆弧拱顶弦长离散弓高），并在候选中按精确欧氏面距离择优。
+        if (retainedLocator && retainedSolidGrid && retainedSolidGrid->GetNumberOfCells() > 0)
+        {
+            const vtkIdType localCell = retainedLocator->FindCell(const_cast<double*>(xyzSelf));
+            if (localCell >= 0 && localCell < retainedLocalToGlobal.size())
+            {
+                if (boundToRetained)
+                    *boundToRetained = true;
+                return retainedLocalToGlobal[static_cast<int>(localCell)];
+            }
+
+            constexpr double kTolin = 0.01;
+            double bbox[6] = {
+                xyzSelf[0] - kTolin, xyzSelf[0] + kTolin,
+                xyzSelf[1] - kTolin, xyzSelf[1] + kTolin,
+                ndim >= 3 ? xyzSelf[2] - kTolin : -1.0e30,
+                ndim >= 3 ? xyzSelf[2] + kTolin : 1.0e30};
+            vtkNew<vtkIdList> nearby;
+            retainedLocator->FindCellsWithinBounds(bbox, nearby);
+
+            int bestKe = 0;
+            double bestSelfDist2 = std::numeric_limits<double>::max();
+            double bestOtherDist2 = std::numeric_limits<double>::max();
+            double bestSnap[3] = {xyzSelf[0], xyzSelf[1], xyzSelf[2]};
+            for (vtkIdType idx = 0; idx < nearby->GetNumberOfIds(); ++idx)
+            {
+                const vtkIdType candLocal = nearby->GetId(idx);
+                if (candLocal < 0 || candLocal >= retainedLocalToGlobal.size())
+                    continue;
+                const int ke = retainedLocalToGlobal[static_cast<int>(candLocal)];
+                vtkCell* candCell = cellOfCalculationElement(ke);
+                if (!candCell)
+                    continue;
+                double cb[6] = {};
+                candCell->GetBounds(cb);
+                if (xyzSelf[0] < cb[0] - kTolin || xyzSelf[0] > cb[1] + kTolin ||
+                    xyzSelf[1] < cb[2] - kTolin || xyzSelf[1] > cb[3] + kTolin ||
+                    (ndim >= 3 && (xyzSelf[2] < cb[4] - kTolin || xyzSelf[2] > cb[5] + kTolin)))
+                    continue;
+                double candSnap[3] = {xyzSelf[0], xyzSelf[1], xyzSelf[2]};
+                const double selfDist2 = distanceToCell(ke, xyzSelf, candSnap);
+                const double otherDist2 = distanceToCell(ke, xyzOther);
+                if (selfDist2 + 1.0e-12 < bestSelfDist2 ||
+                    (std::abs(selfDist2 - bestSelfDist2) <= 1.0e-12 && otherDist2 < bestOtherDist2))
+                {
+                    bestSelfDist2 = selfDist2;
+                    bestOtherDist2 = otherDist2;
+                    bestKe = ke;
+                    std::copy(candSnap, candSnap + 3, bestSnap);
+                }
+            }
+            if (bestKe > 0)
+            {
+                if (boundToRetained)
+                    *boundToRetained = true;
+                if (outEvalXyz)
+                    std::copy(bestSnap, bestSnap + 3, outEvalXyz);
+                return bestKe;
+            }
+        }
+
+        // 3) 若超出容差未找到保留实体（例如真正悬空在开挖体内部的锚杆），回退到全实体查找，
+        //    交由后续 caveBoltSupportError 正常拦截提示。
+        if (pid >= 0 && pid < nPts && !pointToAllSolidElems[static_cast<int>(pid)].isEmpty())
+            return selectFromList(pointToAllSolidElems[static_cast<int>(pid)]);
+        if (hasExcludedSolids && allLocator && allSolidGrid && allSolidGrid->GetNumberOfCells() > 0)
+        {
+            const vtkIdType localCell = allLocator->FindCell(const_cast<double*>(xyzSelf));
+            if (localCell >= 0 && localCell < allLocalToGlobal.size())
+                return allLocalToGlobal[static_cast<int>(localCell)];
+        }
+        return 0;
     };
 
     auto evaluateRst = [&](int ke, const double xyz[3], QVector<double>& rst)
@@ -10719,8 +11974,8 @@ bool Solver::exportInouseDatFile()
         if (p0 < 0 || p0 >= nPts || p1 < 0 || p1 >= nPts)
             continue;
 
-        const auto& rel0 = pointToSolidElems[static_cast<int>(p0)];
-        const auto& rel1 = pointToSolidElems[static_cast<int>(p1)];
+        const auto& rel0 = pointToRetainedSolidElems[static_cast<int>(p0)];
+        const auto& rel1 = pointToRetainedSolidElems[static_cast<int>(p1)];
         bool s0 = rel0.isEmpty();
         bool s1 = rel1.isEmpty();
 
@@ -10731,8 +11986,16 @@ bool Solver::exportInouseDatFile()
 
         BarRow row;
         row.ke = calculationElementByCell.value(cid);
-        row.ke1 = pickRelatedSolid(p0, xyz0, xyz1);
-        row.ke2 = pickRelatedSolid(p1, xyz1, xyz0);
+        bool retained0 = false;
+        bool retained1 = false;
+        double evalXyz0[3] = {xyz0[0], xyz0[1], xyz0[2]};
+        double evalXyz1[3] = {xyz1[0], xyz1[1], xyz1[2]};
+        row.ke1 = pickRelatedSolid(p0, xyz0, xyz1, &retained0, evalXyz0);
+        row.ke2 = pickRelatedSolid(p1, xyz1, xyz0, &retained1, evalXyz1);
+        if (!retained0 && !pointToAllSolidElems[static_cast<int>(p0)].isEmpty())
+            s0 = false;
+        if (!retained1 && !pointToAllSolidElems[static_cast<int>(p1)].isEmpty())
+            s1 = false;
         // Never emit LXBAR=2/3/4 with KE1==0 or KE2==0 (causes JM(0,:) out-of-bounds in SOLVER).
         if ((s0 && row.ke1 <= 0) || (s1 && row.ke2 <= 0))
         {
@@ -10749,8 +12012,8 @@ bool Solver::exportInouseDatFile()
             row.lx = 3;
         else
             row.lx = 4;
-        evaluateRst(row.ke1, xyz0, row.rst1);
-        evaluateRst(row.ke2, xyz1, row.rst2);
+        evaluateRst(row.ke1, evalXyz0, row.rst1);
+        evaluateRst(row.ke2, evalXyz1, row.rst2);
         barRows.push_back(row);
 
         if (s0)

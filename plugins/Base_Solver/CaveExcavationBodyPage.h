@@ -37,6 +37,7 @@ class CaveExcavationBodyPage : public BasePage
     QVector<int> selectedElementIds();
     QStringList staleSelectedGroupNames() const;
     void setEarlierStageElementOwners(const QHash<int, QString>& earlierStageByElem);
+    void setCraneBeamElementIds(const QSet<int>& craneBeamElemIds);
 
   signals:
     void excavationLayerChanged(int layer);
@@ -87,6 +88,7 @@ class CaveExcavationBodyPage : public BasePage
     QTimer* m_groupPreviewTimer = nullptr;
     QCheckBox* m_viewPickCheck = nullptr;
     QHash<int, QString> m_earlierStageByElem;
+    QSet<int> m_craneBeamElementIds;
     QSet<DomainKey> m_savedDomains;
     bool m_viewPickEnabled = false;
     bool m_pageActive = false;

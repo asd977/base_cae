@@ -617,7 +617,8 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
         PublicConstants::kActionPhysicalConcentratedForce,PublicConstants::kActionPhysicalLinearForce,
         PublicConstants::kActionPhysicalSurfaceForce,PublicConstants::kActionPhysicalTemperatureLoad,
         PublicConstants::kActionPhysicalBeamLoad,
-        PublicConstants::kActionSlopeStabilityKey,PublicConstants::kActionSeepageKey,PublicConstants::kActionStressStrainKey})
+        PublicConstants::kActionSlopeStabilityKey,PublicConstants::kActionSeepageKey,PublicConstants::kActionStressStrainKey,
+        PublicConstants::kActionCaveExcavationKey})
         EventManager::instance().sendEvent(action);
     registry.getService<PreProcessingService>()->newProject();
     EventManager::instance().sendEvent(PublicConstants::kActionGeomTerrainSurface);
@@ -626,8 +627,8 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
     auto* workspace=frame->findChild<QWidget*>("settingWorkspace");check(workspace,"real settings workspace");
     auto* stack=workspace->findChild<QStackedWidget*>("projectSettingStackWidget");check(stack,"real settings stack");
     QMap<QString,ProjectNode*> pages;
-    const QStringList classes{"MaterialEntryWidget","SolverSettingWidget","GeneralStaticWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel","NephogramSettingWidget",
-        "DamAnalysisWidget","SeepageWidget","DisplacementConstraintWidget",
+    const QStringList classes{"MaterialModelWidget","MaterialEntryWidget","SolverSettingWidget","GeneralStaticWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel","NephogramSettingWidget",
+        "DamAnalysisWidget","SeepageWidget","CaveExcavationWidget","GeoStressMeasurePointPage","CaveSupportComputationPage","CaveCraneBeamAreaPage","CaveExcavationBodyPage","DisplacementConstraintWidget",
         "BodyForcePage","PointForcePage","LinearForcePage","FaceLoadPage","TemperatureLoadPage","BeamLoadPage","SeismicAndAddedMassPage"};
     for(QTreeWidgetItemIterator it(tree);*it;++it)
         if(auto* node=dynamic_cast<ProjectNode*>(*it);node && node->getPage())
@@ -651,6 +652,20 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
                 auto* spin=page->findChild<QDoubleSpinBox*>(value.first);check(spin,"survey coordinate field");spin->setValue(value.second);
             }
             app.processEvents();
+        }
+        if(cls=="CaveSupportComputationPage") {
+            auto* creepChk=page->findChild<QCheckBox*>("checkCreepSchedule");
+            check(!creepChk || !creepChk->isVisibleTo(page),"solver-ignored creep schedule must stay hidden");
+            check(page->findChild<QComboBox*>("comboLiningOuterWaterMode")!=nullptr,"lining outer water mode combo present");
+            check(page->findChild<QCheckBox*>("checkLiningInnerWater")!=nullptr,"lining inner water check present");
+        }
+        if(cls=="CaveExcavationWidget") {
+            auto* summary=page->findChild<QLabel*>("stageSummaryLabel");
+            auto* openBtn=page->findChild<QPushButton*>("openOverviewTabButton");
+            check(summary && !summary->text().trimmed().isEmpty(),"cave stage summary label populated");
+            check(openBtn!=nullptr,"cave open overview tab button present");
+            auto* bottomTable=frame->findChild<QTableWidget*>("caveStageOverviewTable");
+            check(bottomTable && bottomTable->columnCount()==5 && bottomTable->rowCount()>=1,"bottom cave stage overview table populated");
         }
         if(cls=="SeismicAndAddedMassPage") {
             auto* table=page->findChild<QTableWidget*>("tableSeismic");check(table,"seismic numeric table");
@@ -737,6 +752,26 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
                 mode->setCurrentIndex(original);app.processEvents();
             }
         }
+        page->setStyleSheet(originalStyle);app.processEvents();
+        if(cls=="CaveSupportComputationPage") {
+            QCheckBox* liningChk=nullptr;
+            for(auto* cb:page->findChildren<QCheckBox*>())
+                if(cb->text().contains(QStringLiteral("衬砌内力"))) liningChk=cb;
+            auto* outerCombo=page->findChild<QComboBox*>("comboLiningOuterWaterMode");
+            auto* innerChk=page->findChild<QCheckBox*>("checkLiningInnerWater");
+            if(liningChk && outerCombo && innerChk) {
+                liningChk->setChecked(true);
+                outerCombo->setCurrentIndex(outerCombo->findData(2));
+                innerChk->setChecked(true);
+                for(int tick=0;tick<4;++tick)app.processEvents();
+                check(layoutOverlaps(page)==0,"cave support lining water controls overlap");
+                check(workspace->grab().save(output+"/cave-lining-water-expanded.png"),"cave lining water screenshot");
+                page->loadJson(state);app.processEvents();
+            }
+        }
+        if(cls=="CaveExcavationWidget") {
+            check(frame->grab().save(output+"/cave-overview-bottom-tab.png"),"cave overview bottom tab full window screenshot");
+        }
         if(cls=="MaterialEntryWidget") {
             auto* advanced=page->findChild<QGroupBox*>("materialAdvancedGroup");advanced->setChecked(true);
             for(int tick=0;tick<4;++tick)app.processEvents();
@@ -745,7 +780,7 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
             advanced->setChecked(false);app.processEvents();
             check(materialSnapshot()==materialBefore,"material grouping modified saved data");
         }
-        page->setStyleSheet(originalStyle);app.processEvents();check(page->saveJson()==state,"layout changes preserve page settings");
+        check(page->saveJson()==state,"layout changes preserve page settings");
     }
     registry.registerService<MeshModuleControllerService>(originalMesh);
     registry.registerService<ProjectManagerService>(originalTree);

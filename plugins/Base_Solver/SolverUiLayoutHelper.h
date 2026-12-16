@@ -375,12 +375,10 @@ class ComputeControlsBinder final : public QObject
 {
   public:
     ComputeControlsBinder(QWidget* page,
-                          QPushButton* numericalButton,
-                          QPushButton* standardButton)
+                          QPushButton* numericalButton)
         : QObject(page),
           m_page(page),
-          m_numericalButton(numericalButton),
-          m_standardButton(standardButton)
+          m_numericalButton(numericalButton)
     {
         if (m_page)
             m_page->installEventFilter(this);
@@ -418,26 +416,15 @@ class ComputeControlsBinder final : public QObject
 
         const bool computing = m_numericalButton->property("computing").toBool();
         m_numericalButton->setText(computing ? QStringLiteral("停止计算")
-                                             : QStringLiteral("数值法计算"));
+                                             : QStringLiteral("开始计算"));
         m_numericalButton->setIcon(ThemedIcon::icon(
             computing ? QStringLiteral(":/resources/actions/act-stop.svg")
                       : QStringLiteral(":/resources/actions/act-play.svg")));
         m_numericalButton->setIconSize(QSize(15, 15));
-        if (m_standardButton)
-        {
-            m_standardButton->setEnabled(!computing);
-            if (m_standardButton->icon().isNull())
-            {
-                m_standardButton->setIcon(
-                    ThemedIcon::icon(QStringLiteral(":/resources/actions/act-check.svg")));
-                m_standardButton->setIconSize(QSize(15, 15));
-            }
-        }
     }
 
     QPointer<QWidget> m_page;
     QPointer<QPushButton> m_numericalButton;
-    QPointer<QPushButton> m_standardButton;
 };
 
 inline QString computeDevice(const QWidget* page)
@@ -472,14 +459,9 @@ inline void setupComputeControls(QWidget* page)
     buttonRow->setContentsMargins(0, 0, 0, 0);
     buttonRow->setSpacing(10);
 
-    auto* standardButton = new QPushButton(QStringLiteral("规范法计算"), panel);
-    standardButton->setObjectName(QStringLiteral("btnStandardCompute"));
-    standardButton->setProperty("computeMethod", QStringLiteral("standard"));
-    standardButton->setToolTip(QStringLiteral("当前分析暂不支持规范法计算。"));
-
     numericalButton->setProperty("computeMethod", QStringLiteral("numerical"));
     numericalButton->setProperty("primary", true);
-    numericalButton->setText(QStringLiteral("数值法计算"));
+    numericalButton->setText(QStringLiteral("开始计算"));
 
     if (!replaceWidgetInLayout(page->layout(), numericalButton, panel))
     {
@@ -488,17 +470,9 @@ inline void setupComputeControls(QWidget* page)
     }
 
     buttonRow->addWidget(numericalButton, 1);
-    buttonRow->addWidget(standardButton, 1);
     panelLayout->addLayout(buttonRow);
 
-    QObject::connect(standardButton, &QPushButton::clicked, page, [page]() {
-        QMessageBox::information(
-            page,
-            QStringLiteral("规范法计算"),
-            QStringLiteral("当前分析暂不支持规范法计算。"));
-    });
-
-    new ComputeControlsBinder(page, numericalButton, standardButton);
+    new ComputeControlsBinder(page, numericalButton);
     page->setProperty("_solverComputeControlsReady", true);
 }
 
@@ -669,7 +643,7 @@ inline void polishPage(QWidget* page)
     if (QTableView* table = page->findChild<QTableView*>(QStringLiteral("strengthReserveTable")))
         polishTable(table, 150, 224);
     if (QTableView* table = page->findChild<QTableView*>(QStringLiteral("measureTable")))
-        polishTable(table, 170, 280);
+        polishTable(table, 220, QWIDGETSIZE_MAX);
     if (QTableView* table = page->findChild<QTableView*>(QStringLiteral("tableNodes")))
         polishTable(table, 160, 260);
 }

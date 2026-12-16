@@ -167,6 +167,7 @@ bool isBasicMaterialColumn(const QString& modelKey, const QString& column)
     if (modelKey == QStringLiteral("huangjinping_underground_plant"))
     {
         static const QSet<QString> columns = {
+            QStringLiteral("岩类分区"), QStringLiteral("母岩材料编号"),
             QStringLiteral("变形模量E（GPa）"), QStringLiteral("泊松比μ"),
             QStringLiteral("容重t/m3"), QStringLiteral("抗剪断强度内摩擦系数"),
             QStringLiteral("凝聚力C‘（MPa）")};
@@ -689,32 +690,40 @@ QLabel* createParameterLabel(const QString& text, const QString& toolTip, QWidge
 }
 
 void updateConditionalParameterVisibility(const QString& modelKey, const MaterialEntry* entry,
-                                          QFormLayout* advancedLayout,
-                                          const QMap<QString, QLineEdit*>& valueEdits)
+                                          QFormLayout* basicLayout, QFormLayout* advancedLayout,
+                                          const QMap<QString, QLineEdit*>& valueEdits,
+                                          QComboBox* motherRockCombo)
 {
-    if (!entry || !advancedLayout ||
-        modelKey != QStringLiteral("huangjinping_underground_plant"))
+    if (!entry || modelKey != QStringLiteral("huangjinping_underground_plant"))
     {
         return;
     }
 
     // 与 MaterialManager 写 CONMAT 的条件保持一致：
-    // ITAG_EX=-1 才写荷载释放系数；ITAG_EX=1 才写再生开挖级。
+    // 普通围岩（0）无需母岩；ITAG_EX=-1 才显示半开挖区荷载释放系数；
+    // 再生时对应开挖级（CONMAT(:,59)）求解器未使用，界面不展示。
     const QString excavationState =
-        entry->properties.value(QStringLiteral("岩类分区"), QStringLiteral("0"));
+        entry->properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
 
-    const auto setVisible = [advancedLayout, &valueEdits](const QString& column, bool visible) {
-        const auto it = valueEdits.constFind(column);
-        if (it == valueEdits.constEnd() || !it.value())
-            return;
-        QWidget* fieldWidget = it.value()->parentWidget();
-        advancedLayout->setRowVisible(fieldWidget ? fieldWidget : it.value(), visible);
-    };
+    if (basicLayout && motherRockCombo)
+    {
+        basicLayout->setRowVisible(motherRockCombo, excavationState != QStringLiteral("0"));
+    }
 
-    setVisible(QStringLiteral("半开挖区荷载释放系数"),
-               excavationState == QStringLiteral("-1"));
-    setVisible(QStringLiteral("再生时对应开挖级"),
-               excavationState == QStringLiteral("1"));
+    if (advancedLayout)
+    {
+        const auto setAdvancedVisible = [advancedLayout, &valueEdits](const QString& column,
+                                                                      bool visible) {
+            const auto it = valueEdits.constFind(column);
+            if (it == valueEdits.constEnd() || !it.value())
+                return;
+            QWidget* fieldWidget = it.value()->parentWidget();
+            advancedLayout->setRowVisible(fieldWidget ? fieldWidget : it.value(), visible);
+        };
+
+        setAdvancedVisible(QStringLiteral("半开挖区荷载释放系数"),
+                           excavationState == QStringLiteral("-1"));
+    }
 }
 
 bool isLineMaterialModel(const QString& modelKey)
@@ -870,6 +879,7 @@ MaterialEntryWidget::~MaterialEntryWidget()
 void MaterialEntryWidget::beforeLoad()
 {
     m_beforeUnloadHandled = false;
+    refreshMotherRockOptions();
     if (m_materialManager)
     {
         m_materialManager->setPickContext(getPageType(), m_uuid);
@@ -978,6 +988,46 @@ void MaterialEntryWidget::refreshEntryName()
 
     const QSignalBlocker blocker(m_nameEdit);
     m_nameEdit->setText(entry->name);
+}
+
+void MaterialEntryWidget::refreshMotherRockOptions()
+{
+    if (!m_motherRockCombo || !m_materialManager ||
+        m_modelKey != QStringLiteral("huangjinping_underground_plant"))
+    {
+        return;
+    }
+    MaterialEntry* entry = lookupEntry();
+    if (!entry)
+        return;
+
+    const QSignalBlocker blocker(m_motherRockCombo);
+    m_motherRockCombo->clear();
+    m_motherRockCombo->addItem(QStringLiteral("同当前材料"), QStringLiteral("0"));
+
+    const auto options = m_materialManager->motherRockOptions(m_entryId);
+    for (const auto& pair : options)
+    {
+        m_motherRockCombo->addItem(pair.second, QString::number(pair.first));
+    }
+
+    const QString raw = entry->properties.value(QStringLiteral("母岩材料编号")).trimmed();
+    bool ok = false;
+    const int oriMatype = static_cast<int>(std::llround(raw.toDouble(&ok)));
+    QString targetData = QStringLiteral("0");
+    if (ok && oriMatype >= 2 && !entry->appliedMatypes.contains(oriMatype))
+    {
+        targetData = QString::number(oriMatype);
+    }
+
+    int idx = m_motherRockCombo->findData(targetData);
+    if (idx < 0 && targetData != QStringLiteral("0"))
+    {
+        m_motherRockCombo->addItem(
+            QStringLiteral("材料 %1（当前非原岩或未配置）").arg(targetData), targetData);
+        idx = m_motherRockCombo->count() - 1;
+    }
+    m_motherRockCombo->setCurrentIndex(idx >= 0 ? idx : 0);
 }
 
 void MaterialEntryWidget::onNameEdited(const QString& text)
@@ -1100,7 +1150,8 @@ void MaterialEntryWidget::onOptionValueChanged(int)
     entry->properties.insert(column, combo->currentData().toString());
     if (column == QStringLiteral("残余摩擦系数沿用峰值"))
         refreshFrictionAngleFields(entry);
-    updateConditionalParameterVisibility(model->key, entry, m_advancedLayout, m_valueEdits);
+    updateConditionalParameterVisibility(model->key, entry, m_basicLayout, m_advancedLayout,
+                                         m_valueEdits, m_motherRockCombo);
     m_materialManager->notifyEntryUpdated(m_entryId, false);
 }
 
@@ -1485,6 +1536,20 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
             PickManager::instance().setBoxSelectEnabled(getPageType(), m_uuid, enabled);
         }
     });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain != getPageType() || uuid != m_uuid)
+                    return;
+                m_viewPickEnabled = enabled;
+                if (m_viewPickCheck && m_viewPickCheck->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(m_viewPickCheck);
+                    m_viewPickCheck->setChecked(enabled);
+                }
+                if (m_pickInteractionReady)
+                    PickManager::instance().setBoxSelectEnabled(getPageType(), m_uuid, enabled);
+            });
 
     QWidget* appliedRowWidget = new QWidget(assignmentCard);
     appliedRowWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -1782,28 +1847,50 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
         }
 
         if (model->key == QStringLiteral("huangjinping_underground_plant") &&
+            (column == QStringLiteral("母岩材料编号") ||
+             column == QStringLiteral("再生时对应开挖级")))
+        {
+            // 母岩材料编号改为下拉框紧跟在“开挖状态”之后；
+            // 再生时对应开挖级（CONMAT(:,59)）求解器未读取，界面隐藏以避免误导。
+            continue;
+        }
+
+        if (model->key == QStringLiteral("huangjinping_underground_plant") &&
             column == QStringLiteral("岩类分区"))
         {
             auto* optionBox = new QComboBox(targetParent);
-            optionBox->addItem(QStringLiteral("普通围岩"), QStringLiteral("0"));
-            optionBox->addItem(QStringLiteral("半开挖区"), QStringLiteral("-1"));
-            optionBox->addItem(QStringLiteral("开挖区"), QStringLiteral("-2"));
-            optionBox->addItem(QStringLiteral("再生材料"), QStringLiteral("1"));
-            optionBox->addItem(QStringLiteral("加固材料"), QStringLiteral("2"));
-            const QString storedValue = entry->properties.value(column);
-            int optionIndex = optionBox->findData(storedValue);
-            if (optionIndex < 0 && !storedValue.trimmed().isEmpty())
+            optionBox->setObjectName(QStringLiteral("excavationStateCombo"));
+            // 与求解器 LXCONMAT (CAE07.f90) 一致：仅识别 0 原岩、-1 开挖/半开挖、1 再生材料。
+            optionBox->addItem(QStringLiteral("普通围岩（原岩）"), QStringLiteral("0"));
+            optionBox->addItem(QStringLiteral("开挖岩类（开挖/半开挖）"), QStringLiteral("-1"));
+            optionBox->addItem(QStringLiteral("再生材料（衬砌/回填）"), QStringLiteral("1"));
+            const QString storedValue = entry->properties.value(column).trimmed();
+            int optionIndex = optionBox->findData(storedValue.isEmpty() ? QStringLiteral("0")
+                                                                        : storedValue);
+            if (optionIndex < 0 && !storedValue.isEmpty())
             {
-                optionBox->addItem(QStringLiteral("原工程设置（%1）").arg(storedValue),
+                optionBox->addItem(QStringLiteral("原工程设置（%1，求解器不识别）").arg(storedValue),
                                    storedValue);
                 optionIndex = optionBox->count() - 1;
             }
             optionBox->setCurrentIndex(optionIndex >= 0 ? optionIndex : 0);
             optionBox->setProperty("columnName", column);
-            optionBox->setToolTip(QStringLiteral("用于区分普通围岩、半开挖、开挖、再生及加固材料。"));
+            optionBox->setToolTip(
+                QStringLiteral("求解器开挖计算仅识别：普通围岩（0）、开挖岩类（-1）与再生材料（1）。"));
             connect(optionBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                     &MaterialEntryWidget::onOptionValueChanged);
             targetLayout->addRow(QStringLiteral("开挖状态"), optionBox);
+
+            // 紧随“开挖状态”提供母岩材料下拉选择（仅开挖/再生状态可见）
+            m_motherRockCombo = new QComboBox(targetParent);
+            m_motherRockCombo->setObjectName(QStringLiteral("motherRockCombo"));
+            m_motherRockCombo->setProperty("columnName", QStringLiteral("母岩材料编号"));
+            m_motherRockCombo->setToolTip(
+                QStringLiteral("指定该开挖或再生材料在开挖前对应的原始母岩，用于初始地应力替换与模型树分组。"));
+            refreshMotherRockOptions();
+            connect(m_motherRockCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                    &MaterialEntryWidget::onOptionValueChanged);
+            targetLayout->addRow(QStringLiteral("母岩材料"), m_motherRockCombo);
             continue;
         }
 
@@ -2093,7 +2180,8 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     refreshFrictionAngleFields(entry);
     refreshFrictionCoefficientFields(model, entry);
 
-    updateConditionalParameterVisibility(model->key, entry, m_advancedLayout, m_valueEdits);
+    updateConditionalParameterVisibility(model->key, entry, m_basicLayout, m_advancedLayout,
+                                         m_valueEdits, m_motherRockCombo);
 
     // ===== 附加渗流 / 流变模型属于专业扩展，统一放在“高级参数” =====
     m_advancedLayout->addRow(createSubsectionLabel(QStringLiteral("附加模型"), advancedPage));
@@ -2184,6 +2272,7 @@ void MaterialEntryWidget::clearForm()
 
     m_nameEdit = nullptr;
     m_modelCombo = nullptr;
+    m_motherRockCombo = nullptr;
     m_basicLayout = nullptr;
     m_advancedLayout = nullptr;
     m_valueEdits.clear();

@@ -26,11 +26,13 @@
 #include <QJsonObject>
 #include <QScopedValueRollback>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QString>
 #include <QTextStream>
 #include <QUuid>
 #include <QtGlobal>
 #include <cmath>
+#include <memory>
 #include <QDialog>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -203,17 +205,17 @@ QVector<ReferenceTableData> buildMaterialReferenceTables()
     t.rows.append(QStringList() << "f10-14" << "17" << "7" << "-1" << "0" << "0" << "0.2" << "0.35" << "2.23" << "0.35" << "0.05" << "0.0" << "0.0");
     t.rows.append(QStringList() << "裂隙" << "18" << "8" << "-1" << "0" << "0" << "3.0" << "0.38" << "1.5" << "0.50" << "0.30" << "0.0" << "0.0");
     t.rows.append(QStringList() << "裂隙密集带" << "19" << "9" << "-1" << "0" << "0" << "5.75" << "0.30" << "2.65" << "0.85" << "0.78" << "0.0" << "0.0");
-    t.rows.append(QStringList() << "尾水连接管（III）" << "23" << "4" << "-2" << "0.3213" << "0" << "9.00" << "0.25" << "2.65" << "1.05" << "1.13" << "1.0" << "5.0");
-    t.rows.append(QStringList() << "母线洞（III）" << "24" << "4" << "-2" << "0.3213" << "0" << "9.00" << "0.25" << "2.65" << "1.05" << "1.13" << "1.0" << "5.0");
-    t.rows.append(QStringList() << "f10-14过尾水连接管" << "27" << "7" << "-2" << "0.3213" << "0" << "0.2" << "0.35" << "2.23" << "0.35" << "0.05" << "1.0" << "9.0");
-    t.rows.append(QStringList() << "裂隙过母线洞" << "28" << "8" << "-2" << "0.3213" << "0" << "5.75" << "0.30" << "2.65" << "0.85" << "0.78" << "1.0" << "7.0");
-    t.rows.append(QStringList() << "裂隙过尾水连接管" << "29" << "9" << "-2" << "0.3213" << "0" << "5.75" << "0.30" << "2.65" << "0.85" << "0.78" << "1.0" << "7.0");
-    t.rows.append(QStringList() << "吊车梁岩体（母岩为III）" << "43" << "4" << "2" << "0" << "-4" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
-    t.rows.append(QStringList() << "喷C25砼" << "44" << "4" << "2" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
-    t.rows.append(QStringList() << "母线洞喷C25砼" << "45" << "4" << "2" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
-    t.rows.append(QStringList() << "裂隙过吊车梁" << "46" << "8" << "2" << "0" << "-4" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
-    t.rows.append(QStringList() << "f10-14过喷C25砼" << "47" << "7" << "2" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
-    t.rows.append(QStringList() << "裂隙过喷C25砼" << "48" << "8" << "2" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
+    t.rows.append(QStringList() << "尾水连接管（III）" << "23" << "4" << "-1" << "0.3213" << "0" << "9.00" << "0.25" << "2.65" << "1.05" << "1.13" << "1.0" << "5.0");
+    t.rows.append(QStringList() << "母线洞（III）" << "24" << "4" << "-1" << "0.3213" << "0" << "9.00" << "0.25" << "2.65" << "1.05" << "1.13" << "1.0" << "5.0");
+    t.rows.append(QStringList() << "f10-14过尾水连接管" << "27" << "7" << "-1" << "0.3213" << "0" << "0.2" << "0.35" << "2.23" << "0.35" << "0.05" << "1.0" << "9.0");
+    t.rows.append(QStringList() << "裂隙过母线洞" << "28" << "8" << "-1" << "0.3213" << "0" << "5.75" << "0.30" << "2.65" << "0.85" << "0.78" << "1.0" << "7.0");
+    t.rows.append(QStringList() << "裂隙过尾水连接管" << "29" << "9" << "-1" << "0.3213" << "0" << "5.75" << "0.30" << "2.65" << "0.85" << "0.78" << "1.0" << "7.0");
+    t.rows.append(QStringList() << "吊车梁岩体（母岩为III）" << "43" << "4" << "1" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
+    t.rows.append(QStringList() << "喷C25砼" << "44" << "4" << "1" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
+    t.rows.append(QStringList() << "母线洞喷C25砼" << "45" << "4" << "1" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
+    t.rows.append(QStringList() << "裂隙过吊车梁" << "46" << "8" << "1" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
+    t.rows.append(QStringList() << "f10-14过喷C25砼" << "47" << "7" << "1" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
+    t.rows.append(QStringList() << "裂隙过喷C25砼" << "48" << "8" << "1" << "0" << "0" << "22.4" << "0.167" << "2.4" << "1.4" << "3.9" << "0.0" << "0.0");
     tables.append(t);
 
     t = {};
@@ -1163,6 +1165,31 @@ void MaterialManager::setupTreeWidget()
                                               renameEntryFromProjectTree(uuid);
                                           },
                                           QStringLiteral("rename"));
+                MaterialModel* clickedModel = nullptr;
+                MaterialEntry* clickedEntry = findEntry(uuid, &clickedModel);
+                if (clickedModel && clickedEntry &&
+                    clickedModel->key == QStringLiteral("huangjinping_underground_plant") &&
+                    clickedEntry->properties.value(QStringLiteral("岩类分区"), QStringLiteral("0"))
+                            .trimmed() == QStringLiteral("0") &&
+                    !clickedEntry->appliedMatypes.isEmpty())
+                {
+                    ContextMenuHub::addAction(menu, this, QStringLiteral("派生开挖岩类"),
+                                              [this, uuid]
+                                              {
+                                                  const QString derivedId =
+                                                      deriveRockMaterial(uuid, -1);
+                                                  if (!derivedId.isEmpty())
+                                                      focusOnMaterial(derivedId);
+                                              });
+                    ContextMenuHub::addAction(menu, this, QStringLiteral("派生再生材料"),
+                                              [this, uuid]
+                                              {
+                                                  const QString derivedId =
+                                                      deriveRockMaterial(uuid, 1);
+                                                  if (!derivedId.isEmpty())
+                                                      focusOnMaterial(derivedId);
+                                              });
+                }
                 const auto targets = assignableMaterialEntries();
                 if (targets.size() > 1)
                 {
@@ -1181,6 +1208,19 @@ void MaterialManager::setupTreeWidget()
                 ContextMenuHub::addAction(menu, this, "删除",
                                           [this, uuid]
                                           {
+                                              const QStringList dependents =
+                                                  dependentMaterialNamesForMother(uuid);
+                                              if (!dependents.isEmpty())
+                                              {
+                                                  const auto answer = QMessageBox::question(
+                                                      nullptr, QStringLiteral("确认删除母岩材料"),
+                                                      QStringLiteral(
+                                                          "以下开挖/再生材料正引用该材料作为母岩：\n%1\n\n"
+                                                          "删除后这些材料将退回模型顶层，需重新指定母岩。是否继续删除？")
+                                                          .arg(dependents.join(QStringLiteral("、"))));
+                                                  if (answer != QMessageBox::Yes)
+                                                      return;
+                                              }
                                               removeEntryFromProjectTree(uuid);
                                           },
                                           QStringLiteral("delete"));
@@ -1522,17 +1562,26 @@ void MaterialManager::notifyLibraryChanged(bool refreshProjectTree)
 
 void MaterialManager::notifyEntryUpdated(const QString& entryId, bool nameChanged)
 {
+    MaterialModel* model = nullptr;
+    MaterialEntry* entry = findEntry(entryId, &model);
     if (nameChanged)
     {
         ProjectNode* item = m_entryItems.value(entryId, nullptr);
-        MaterialEntry* entry = findEntry(entryId);
         if (item && entry)
         {
-            item->setText(0, entry->name);
+            item->setText(0, formatEntryTreeLabel(model, entry));
             item->setName(entry->name);
             if (BasePage* page = item->getPage())
                 page->setDisplayName(entry->name);
         }
+    }
+    if (model && model->key == QStringLiteral("huangjinping_underground_plant"))
+    {
+        syncUndergroundRockHierarchy();
+    }
+    else if (model && m_modelWidgets.contains(model->key))
+    {
+        m_modelWidgets[model->key]->setModel(*model);
     }
 }
 
@@ -1953,7 +2002,7 @@ void MaterialManager::focusOnMaterial(const QString& entryId)
     {
         if (m_rootItem)
             m_rootItem->setExpanded(true);
-        if (auto* parent = dynamic_cast<ProjectNode*>(item->parent()))
+        for (QTreeWidgetItem* parent = item->parent(); parent; parent = parent->parent())
             parent->setExpanded(true);
         m_projectManagerService->setCurrentItem(item);
     }
@@ -2083,23 +2132,28 @@ void MaterialManager::rebuildProjectTree()
             modelItem->addChild(entryItem);
             entryCreated = true;
         }
-        else if (entryItem->parent() != modelItem)
+        else if (model->key != QStringLiteral("huangjinping_underground_plant") &&
+                 entryItem->parent() != modelItem)
         {
-            auto* oldParent = dynamic_cast<ProjectNode*>(entryItem->parent());
-            if (oldParent)
+            if (auto* oldParent = entryItem->parent())
             {
                 oldParent->removeChild(entryItem);
             }
             modelItem->addChild(entryItem);
         }
-        entryItem->setText(0, entry->name);
+        else if (!entryItem->parent())
+        {
+            modelItem->addChild(entryItem);
+        }
+        entryItem->setText(0, formatEntryTreeLabel(model, entry));
+        entryItem->setName(entry->name);
         if (!entryCreated && m_entryWidgets.contains(entryId))
         {
             m_entryWidgets[entryId]->setEntry(model->key, entryId);
         }
     }
 
-    // remove stale entry items
+    // remove stale entry items (先摘离其可能挂载的子节点，避免 Qt 递归析构误删有效派生节点)
     QList<QString> staleEntries;
     for (auto it = m_entryItems.cbegin(); it != m_entryItems.cend(); ++it)
     {
@@ -2113,7 +2167,12 @@ void MaterialManager::rebuildProjectTree()
         ProjectNode* item = m_entryItems.take(id);
         if (item)
         {
-            if (auto* parent = dynamic_cast<ProjectNode*>(item->parent()))
+            while (item->childCount() > 0)
+            {
+                QTreeWidgetItem* detached = item->takeChild(0);
+                Q_UNUSED(detached);
+            }
+            if (auto* parent = item->parent())
             {
                 parent->removeChild(item);
             }
@@ -2147,6 +2206,8 @@ void MaterialManager::rebuildProjectTree()
                 {
                     orphanEntries.append(it.key());
                     ProjectNode* entryItem = it.value();
+                    while (entryItem->childCount() > 0)
+                        entryItem->takeChild(0);
                     item->removeChild(entryItem);
                     delete entryItem;
                     it = m_entryItems.erase(it);
@@ -2175,6 +2236,339 @@ void MaterialManager::rebuildProjectTree()
         }
     }
 
+    reparentUndergroundRockTreeItems();
+    for (auto it = m_modelWidgets.constBegin(); it != m_modelWidgets.constEnd(); ++it)
+    {
+        if (MaterialModel* model = findModel(it.key()); model && it.value())
+            it.value()->setModel(*model);
+    }
+}
+
+QString MaterialManager::formatEntryTreeLabel(const MaterialModel* model,
+                                              const MaterialEntry* entry) const
+{
+    if (!entry)
+        return QString();
+    const QString base = entry->name.trimmed().isEmpty() ? QStringLiteral("未命名材料")
+                                                         : entry->name.trimmed();
+    if (!model || model->key != QStringLiteral("huangjinping_underground_plant"))
+        return base;
+
+    const QString state =
+        entry->properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+    if (state == QStringLiteral("-1"))
+        return base.endsWith(QStringLiteral("（开挖）")) ? base : base + QStringLiteral("（开挖）");
+    if (state == QStringLiteral("1"))
+        return base.endsWith(QStringLiteral("（再生）")) ? base : base + QStringLiteral("（再生）");
+    if (!state.isEmpty() && state != QStringLiteral("0"))
+        return base + QStringLiteral("（状态%1）").arg(state);
+    return base;
+}
+
+void MaterialManager::reparentUndergroundRockTreeItems()
+{
+    const QString rockKey = QStringLiteral("huangjinping_underground_plant");
+    MaterialModel* model = findModel(rockKey);
+    ProjectNode* modelItem = m_modelItems.value(rockKey, nullptr);
+    if (!model || !modelItem)
+        return;
+
+    QTreeWidget* tree = modelItem->treeWidget();
+    QTreeWidgetItem* prevCurrent = tree ? tree->currentItem() : nullptr;
+
+    QHash<int, ProjectNode*> motherNodeByMatype;
+    QHash<int, QString> motherIdByMatype;
+    for (const auto& entry : model->materials)
+    {
+        if (!m_addedEntryIds.contains(entry.id))
+            continue;
+        ProjectNode* item = m_entryItems.value(entry.id, nullptr);
+        if (!item)
+            continue;
+        const QString state =
+            entry.properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+        if (state != QStringLiteral("0"))
+            continue;
+        for (int matype : entry.appliedMatypes)
+        {
+            if (isComputableMatype(matype) && !motherNodeByMatype.contains(matype))
+            {
+                motherNodeByMatype.insert(matype, item);
+                motherIdByMatype.insert(matype, entry.id);
+            }
+        }
+    }
+
+    // 先处理原岩节点回顶层，避免后续挂子节点时出现环路或父节点尚未归位。
+    for (const auto& entry : model->materials)
+    {
+        if (!m_addedEntryIds.contains(entry.id))
+            continue;
+        ProjectNode* item = m_entryItems.value(entry.id, nullptr);
+        if (!item)
+            continue;
+        item->setText(0, formatEntryTreeLabel(model, &entry));
+        item->setName(entry.name);
+
+        const QString state =
+            entry.properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+        if (state == QStringLiteral("0") && item->parent() != modelItem)
+        {
+            const std::unique_ptr<QSignalBlocker> blocker =
+                tree ? std::make_unique<QSignalBlocker>(tree) : nullptr;
+            if (QTreeWidgetItem* oldParent = item->parent())
+                oldParent->removeChild(item);
+            modelItem->addChild(item);
+        }
+    }
+
+    // 再把开挖/再生派生材料投影到对应母岩下；找不到同模型原岩时兜底挂回模型顶层。
+    for (const auto& entry : model->materials)
+    {
+        if (!m_addedEntryIds.contains(entry.id))
+            continue;
+        ProjectNode* item = m_entryItems.value(entry.id, nullptr);
+        if (!item)
+            continue;
+
+        const QString state =
+            entry.properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+        if (state == QStringLiteral("0"))
+            continue;
+
+        ProjectNode* targetParent = modelItem;
+        bool oriOk = false;
+        const int oriMatype = static_cast<int>(
+            std::llround(entry.properties.value(QStringLiteral("母岩材料编号")).toDouble(&oriOk)));
+        if (oriOk && isComputableMatype(oriMatype) &&
+            motherNodeByMatype.contains(oriMatype) &&
+            motherIdByMatype.value(oriMatype) != entry.id)
+        {
+            targetParent = motherNodeByMatype.value(oriMatype);
+        }
+
+        // 若该节点曾经作为原岩挂载过子节点，先释放这些子节点。
+        if (item->childCount() > 0)
+        {
+            const std::unique_ptr<QSignalBlocker> blocker =
+                tree ? std::make_unique<QSignalBlocker>(tree) : nullptr;
+            while (item->childCount() > 0)
+            {
+                if (auto* childNode = dynamic_cast<ProjectNode*>(item->takeChild(0)))
+                    modelItem->addChild(childNode);
+            }
+        }
+
+        if (item->parent() != targetParent)
+        {
+            const std::unique_ptr<QSignalBlocker> blocker =
+                tree ? std::make_unique<QSignalBlocker>(tree) : nullptr;
+            if (QTreeWidgetItem* oldParent = item->parent())
+                oldParent->removeChild(item);
+            targetParent->addChild(item);
+            if (item == prevCurrent && targetParent != modelItem)
+                targetParent->setExpanded(true);
+        }
+    }
+
+    if (tree && prevCurrent && tree->currentItem() != prevCurrent)
+    {
+        const QSignalBlocker blocker(tree);
+        tree->setCurrentItem(prevCurrent);
+    }
+}
+
+void MaterialManager::syncUndergroundRockHierarchy()
+{
+    reparentUndergroundRockTreeItems();
+    const QString rockKey = QStringLiteral("huangjinping_underground_plant");
+    if (MaterialModel* model = findModel(rockKey))
+    {
+        if (m_modelWidgets.contains(rockKey) && m_modelWidgets[rockKey])
+            m_modelWidgets[rockKey]->setModel(*model);
+        for (const auto& entry : model->materials)
+        {
+            if (MaterialEntryWidget* widget = m_entryWidgets.value(entry.id, nullptr))
+                widget->refreshMotherRockOptions();
+        }
+    }
+}
+
+QMap<int, RockMaterialInfo> MaterialManager::rockMaterialInfos() const
+{
+    QMap<int, RockMaterialInfo> result;
+    for (const auto& model : m_models)
+    {
+        const bool isRockExcavation =
+            (model.key == QStringLiteral("huangjinping_underground_plant"));
+        for (const auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id))
+                continue;
+            const QString stateStr =
+                entry.properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+            bool stateOk = false;
+            const int state = isRockExcavation ? static_cast<int>(std::llround(stateStr.toDouble(&stateOk))) : 0;
+            bool oriOk = false;
+            const int ori = isRockExcavation
+                ? static_cast<int>(std::llround(
+                      entry.properties.value(QStringLiteral("母岩材料编号")).toDouble(&oriOk)))
+                : 0;
+            const double eGpa =
+                entry.properties.value(QStringLiteral("变形模量E（GPa）")).toDouble();
+
+            for (int matype : entry.appliedMatypes)
+            {
+                if (!isComputableMatype(matype))
+                    continue;
+                RockMaterialInfo info;
+                info.matype = matype;
+                info.entryId = entry.id;
+                info.name = entry.name.trimmed().isEmpty()
+                    ? QStringLiteral("材料 %1").arg(matype) : entry.name.trimmed();
+                info.modelKey = model.key;
+                info.excavationState = stateOk ? state : 0;
+                info.hasExcavationState = isRockExcavation;
+                info.motherMatype = (oriOk && isComputableMatype(ori)) ? ori : matype;
+                info.modulusGpa = eGpa;
+                result.insert(matype, info);
+            }
+        }
+    }
+    return result;
+}
+
+void MaterialManager::focusMaterialEntry(const QString& entryId)
+{
+    focusOnMaterial(entryId);
+}
+
+QVector<QPair<int, QString>> MaterialManager::motherRockOptions(
+    const QString& excludeEntryId) const
+{
+    QMap<int, QString> byMatype;
+    for (const auto& model : m_models)
+    {
+        if (model.key != QStringLiteral("huangjinping_underground_plant"))
+            continue;
+        for (const auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id) || entry.id == excludeEntryId)
+                continue;
+            const QString state =
+                entry.properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+            if (state != QStringLiteral("0"))
+                continue;
+            const QString baseName = entry.name.trimmed().isEmpty()
+                ? QStringLiteral("未命名原岩") : entry.name.trimmed();
+            QList<int> matypes = entry.appliedMatypes.values();
+            std::sort(matypes.begin(), matypes.end());
+            for (int matype : matypes)
+            {
+                if (!isComputableMatype(matype))
+                    continue;
+                byMatype.insert(matype,
+                                QStringLiteral("%1（编号 %2）").arg(baseName).arg(matype));
+            }
+        }
+    }
+    QVector<QPair<int, QString>> options;
+    options.reserve(byMatype.size());
+    for (auto it = byMatype.constBegin(); it != byMatype.constEnd(); ++it)
+        options.append({it.key(), it.value()});
+    return options;
+}
+
+QVector<const MaterialEntry*> MaterialManager::projectEntriesForModel(
+    const QString& modelKey) const
+{
+    QVector<const MaterialEntry*> entries;
+    for (const auto& model : m_models)
+    {
+        if (model.key != modelKey)
+            continue;
+        for (const auto& entry : model.materials)
+        {
+            if (m_addedEntryIds.contains(entry.id))
+                entries.append(&entry);
+        }
+        break;
+    }
+    return entries;
+}
+
+QString MaterialManager::deriveRockMaterial(const QString& sourceEntryId, int excavationState)
+{
+    MaterialModel* model = nullptr;
+    MaterialEntry* source = findEntry(sourceEntryId, &model);
+    if (!model || !source || model->key != QStringLiteral("huangjinping_underground_plant"))
+        return QString();
+
+    QList<int> sourceMatypes = source->appliedMatypes.values();
+    std::sort(sourceMatypes.begin(), sourceMatypes.end());
+    const int motherMatype = sourceMatypes.isEmpty() ? 0 : sourceMatypes.first();
+
+    MaterialEntry derived;
+    derived.id = QUuid::createUuid().toString();
+    const QString suffix =
+        (excavationState == 1) ? QStringLiteral("_再生") : QStringLiteral("_开挖");
+    derived.name = makeUniqueMaterialName(source->name.trimmed() + suffix);
+    derived.properties = source->properties;
+    derived.properties.insert(QStringLiteral("岩类分区"), QString::number(excavationState));
+    derived.properties.insert(QStringLiteral("母岩材料编号"),
+                              motherMatype >= FIRST_COMPUTABLE_MATYPE
+                                  ? QString::number(motherMatype)
+                                  : QStringLiteral("0"));
+    derived.properties.insert(QStringLiteral("半开挖区荷载释放系数"), QStringLiteral("0"));
+    derived.properties.insert(QStringLiteral("再生时对应开挖级"), QStringLiteral("0"));
+    derived.seepageModelKey = source->seepageModelKey;
+    derived.seepageProperties = source->seepageProperties;
+    derived.creepModelKey = source->creepModelKey;
+
+    model->materials.append(derived);
+    m_addedEntryIds.insert(derived.id);
+    notifyLibraryChanged(true);
+    return derived.id;
+}
+
+QStringList MaterialManager::dependentMaterialNamesForMother(const QString& motherEntryId) const
+{
+    QStringList names;
+    const MaterialEntry* mother = nullptr;
+    const MaterialModel* rockModel = nullptr;
+    for (const auto& model : m_models)
+    {
+        if (model.key != QStringLiteral("huangjinping_underground_plant"))
+            continue;
+        rockModel = &model;
+        for (const auto& entry : model.materials)
+        {
+            if (entry.id == motherEntryId)
+            {
+                mother = &entry;
+                break;
+            }
+        }
+        break;
+    }
+    if (!rockModel || !mother || mother->appliedMatypes.isEmpty())
+        return names;
+
+    for (const auto& entry : rockModel->materials)
+    {
+        if (!m_addedEntryIds.contains(entry.id) || entry.id == motherEntryId)
+            continue;
+        const QString state =
+            entry.properties.value(QStringLiteral("岩类分区"), QStringLiteral("0")).trimmed();
+        if (state == QStringLiteral("0"))
+            continue;
+        bool oriOk = false;
+        const int ori = static_cast<int>(
+            std::llround(entry.properties.value(QStringLiteral("母岩材料编号")).toDouble(&oriOk)));
+        if (oriOk && mother->appliedMatypes.contains(ori))
+            names.append(formatEntryTreeLabel(rockModel, &entry));
+    }
+    return names;
 }
 
 void MaterialManager::clearProjectTree()

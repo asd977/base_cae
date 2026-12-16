@@ -6,6 +6,7 @@
 #include <PublicVariables.h>
 #include <SolverFilePaths.h>
 #include <ServiceRegistry.h>
+#include <services/MaterialManagerService.h>
 #include <services/MeshModuleControllerService.h>
 #include <struct/MeshMap.h>
 
@@ -14,6 +15,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QDoubleSpinBox>
+#include <QDoubleValidator>
 #include <QFile>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -21,11 +23,13 @@
 #include <QHash>
 #include <QHeaderView>
 #include <QHBoxLayout>
+#include <QIntValidator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -49,6 +53,7 @@
 #include <vtkUnstructuredGrid.h>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "CaveReinforcementFieldPage.h"
@@ -90,12 +95,45 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
     m_accZEdit = ui->editAccZ;
 
     m_reinforcementFieldPage = new CaveReinforcementFieldPage(this);
-    ui->contentLayout->insertWidget(4, m_reinforcementFieldPage);
+    ui->contentLayout->insertWidget(2, m_reinforcementFieldPage);
     setupBusinessUi();
     hideInternalControls();
 
     SolverUiLayoutHelper::polishPage(this);
     SolverUiLayoutHelper::setupComputeControls(this);
+    if (m_btnLiningInner)
+        m_btnLiningInner->setMinimumWidth(116);
+    if (m_btnLiningOuter)
+        m_btnLiningOuter->setMinimumWidth(116);
+    if (m_btnCraneBeamArea)
+        m_btnCraneBeamArea->setMinimumWidth(116);
+    if (m_btnQuietBoundary)
+        m_btnQuietBoundary->setMinimumWidth(116);
+
+    auto installDoubleValidator = [](QLineEdit* edit, double minVal, double maxVal)
+    {
+        if (!edit)
+            return;
+        auto* validator = new QDoubleValidator(minVal, maxVal, 10, edit);
+        validator->setNotation(QDoubleValidator::ScientificNotation);
+        QLocale cLocale = QLocale::c();
+        cLocale.setNumberOptions(QLocale::RejectGroupSeparator);
+        validator->setLocale(cLocale);
+        edit->setValidator(validator);
+    };
+    auto installIntValidator = [](QLineEdit* edit, int minVal, int maxVal)
+    {
+        if (!edit)
+            return;
+        auto* validator = new QIntValidator(minVal, maxVal, edit);
+        validator->setLocale(QLocale::c());
+        edit->setValidator(validator);
+    };
+    installIntValidator(ui->line25Edit, 1, 1000);
+    installIntValidator(m_idayCaseEdit, 0, 100000);
+    installIntValidator(ui->line19Edit, 0, 10);
+    installDoubleValidator(ui->line20Edit, 0.0, 1.0e6);
+    installDoubleValidator(ui->line21Edit, 0.0, 1.0e6);
 
     m_accXEdit->setText(QStringLiteral("WAVE-AX.DAT"));
     m_accYEdit->setText(QStringLiteral("WAVE-AY.DAT"));
@@ -129,7 +167,8 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
     // 以下下拉框只负责生成求解器控制码，实际业务入口由本页的新设置区承载。
     m_ifSeepCombo->clear();
     m_ifSeepCombo->addItem(QStringLiteral("不考虑"), QStringLiteral("0"));
-    m_ifSeepCombo->addItem(QStringLiteral("考虑"), QStringLiteral("3"));
+    m_ifSeepCombo->addItem(QStringLiteral("恒定外水位"), QStringLiteral("2"));
+    m_ifSeepCombo->addItem(QStringLiteral("渗流节点孔压"), QStringLiteral("3"));
 
     m_dampingModeCombo->clear();
     m_dampingModeCombo->addItem(QStringLiteral("使用系统统一阻尼"), QStringLiteral("0"));
@@ -160,13 +199,44 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
 
     m_modalCountSpin->setToolTip(QStringLiteral("0 表示不进行模态分析；正整数表示计算的模态阶数。"));
     m_ifWaveCombo->clear();
-    m_ifWaveCombo->addItem(QStringLiteral("不进行时程分析"), QStringLiteral("0"));
-    m_ifWaveCombo->addItem(QStringLiteral("进行时程分析"), QStringLiteral("1"));
+    m_ifWaveCombo->addItem(QStringLiteral("不启用"), QStringLiteral("0"));
+    m_ifWaveCombo->addItem(QStringLiteral("启用地震时程分析"), QStringLiteral("1"));
+
+    auto bindTaskCheck = [this](QCheckBox* check, QComboBox* combo)
+    {
+        if (!check || !combo)
+            return;
+        connect(check, &QCheckBox::toggled, this,
+                [this, combo](bool checked)
+                {
+                    if (m_isUpdatingUi)
+                        return;
+                    const int idx = combo->findData(checked ? QStringLiteral("1")
+                                                            : QStringLiteral("0"));
+                    if (idx >= 0 && combo->currentIndex() != idx)
+                        combo->setCurrentIndex(idx);
+                });
+    };
+    bindTaskCheck(ui->chkIfEall, m_ifEallCombo);
+    bindTaskCheck(ui->chkIfJall, m_ifJallCombo);
+    bindTaskCheck(ui->chkIfE1toa, m_ifE1toaCombo);
+    bindTaskCheck(ui->chkIfJ1toa, m_ifJ1toaCombo);
+    connect(ui->checkCreepSchedule, &QCheckBox::toggled, this,
+            [this](bool)
+            {
+                if (!m_isUpdatingUi)
+                    updateStaticDependenciesUi();
+            });
 
     connect(m_iexcaMaxSpin, qOverload<int>(&QSpinBox::valueChanged), this,
             &CaveSupportComputationPage::onExcavationLevelCountChanged);
     connect(m_calculationTypeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            &CaveSupportComputationPage::updateAnalysisModeUi);
+            [this](int)
+            {
+                updateAnalysisModeUi();
+                if (!m_isUpdatingUi)
+                    emit liningEnabledChanged(liningEnabled());
+            });
     connect(m_ifWaveCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &CaveSupportComputationPage::updateDynamicDetailsUi);
     for (QComboBox* combo : {m_ifEallCombo, m_ifJallCombo, m_ifE1toaCombo,
@@ -238,6 +308,7 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
     m_caseData = CaseData();
     onExcavationLevelCountChanged(m_iexcaMaxSpin->value());
     loadCaseToUi();
+    refreshSeepageSources();
     refreshGroundwaterStatus();
     updateAnalysisModeUi();
 }
@@ -269,123 +340,183 @@ void CaveSupportComputationPage::setupBusinessUi()
                 enabled && (calculationTypeCode() == 2 || calculationTypeCode() == 3));
     });
 
-    m_liningGroundwaterGroup = new QGroupBox(QStringLiteral("衬砌与地下水"), this);
-    auto* form = new QFormLayout(m_liningGroundwaterGroup);
+    m_optionalFeaturesGroup = new QGroupBox(QStringLiteral("衬砌与吊车梁"), this);
+    auto* form = new QFormLayout(m_optionalFeaturesGroup);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
     m_liningEnabledCheck = new QCheckBox(QStringLiteral("计算衬砌内力"),
-                                         m_liningGroundwaterGroup);
-    form->addRow(QString(), m_liningEnabledCheck);
+                                         m_optionalFeaturesGroup);
+    form->addRow(m_liningEnabledCheck);
 
-    m_liningStatusLabel = new QLabel(m_liningGroundwaterGroup);
+    m_liningStatusLabel = new QLabel(m_optionalFeaturesGroup);
+    m_liningStatusLabel->setObjectName(QStringLiteral("liningStatusLabel"));
     m_liningStatusLabel->setWordWrap(true);
     form->addRow(m_liningStatusLabel);
 
-    m_liningNavRow = new QWidget(m_liningGroundwaterGroup);
-    auto* liningNavLayout = new QHBoxLayout(m_liningNavRow);
-    liningNavLayout->setContentsMargins(0, 0, 0, 0);
-    liningNavLayout->setSpacing(6);
-    m_btnLiningInner = new QPushButton(QStringLiteral("选择内边界 →"), m_liningNavRow);
-    m_btnLiningOuter = new QPushButton(QStringLiteral("选择外边界 →"), m_liningNavRow);
-    m_btnLiningInner->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    m_btnLiningOuter->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    liningNavLayout->addWidget(m_btnLiningInner);
-    liningNavLayout->addWidget(m_btnLiningOuter);
-    liningNavLayout->addStretch();
-    form->addRow(QString(), m_liningNavRow);
-    connect(m_btnLiningInner, &QPushButton::clicked, this,
-            [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningInnerBoundary")); });
-    connect(m_btnLiningOuter, &QPushButton::clicked, this,
-            [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningOuterBoundary")); });
+    m_outerWaterModeCombo = new QComboBox(m_optionalFeaturesGroup);
+    m_outerWaterModeCombo->setObjectName(QStringLiteral("comboLiningOuterWaterMode"));
+    m_outerWaterModeCombo->addItem(QStringLiteral("不考虑外水压"), 0);
+    m_outerWaterModeCombo->addItem(QStringLiteral("渗流节点孔压"), 3);
+    m_outerWaterModeCombo->addItem(QStringLiteral("恒定外水位"), 2);
+    m_outerWaterModeCombo->setToolTip(
+        QStringLiteral("仅在需要考虑衬砌外水压力时启用；启用后需在“衬砌外边界”选择受力面。"));
+    form->addRow(QStringLiteral("外水压力"), m_outerWaterModeCombo);
 
-    m_groundwaterCheck = new QCheckBox(QStringLiteral("考虑地下水影响"),
-                                       m_liningGroundwaterGroup);
-    form->addRow(QString(), m_groundwaterCheck);
+    m_seepageSourceCombo = new QComboBox(m_optionalFeaturesGroup);
+    m_seepageSourceCombo->setObjectName(QStringLiteral("comboLiningSeepageSource"));
+    m_seepageSourceCombo->setToolTip(
+        QStringLiteral("选择用于提供节点水头与孔压的已完成渗流工况。"));
+    form->addRow(QStringLiteral("渗流工况"), m_seepageSourceCombo);
 
-    m_groundwaterStatusLabel = new QLabel(m_liningGroundwaterGroup);
+    m_outerWaterHeadSpin = new CompactDoubleSpinBox(m_optionalFeaturesGroup);
+    m_outerWaterHeadSpin->setObjectName(QStringLiteral("spinLiningOuterWaterHead"));
+    m_outerWaterHeadSpin->setRange(-100000.0, 100000.0);
+    m_outerWaterHeadSpin->setDecimals(3);
+    m_outerWaterHeadSpin->setSingleStep(1.0);
+    m_outerWaterHeadSpin->setValue(0.0);
+    m_outerWaterHeadSpin->setSuffix(QStringLiteral(" m"));
+    m_outerWaterHeadSpin->setToolTip(
+        QStringLiteral("恒定外水位高程（对应求解器 HW_WAI），低于该高程的外边界将承受静水压力。"));
+    form->addRow(QStringLiteral("外水位高程"), m_outerWaterHeadSpin);
+
+    m_outerWaterFactorSpin = new CompactDoubleSpinBox(m_optionalFeaturesGroup);
+    m_outerWaterFactorSpin->setObjectName(QStringLiteral("spinLiningOuterWaterFactor"));
+    m_outerWaterFactorSpin->setRange(0.0, 1.0);
+    m_outerWaterFactorSpin->setDecimals(3);
+    m_outerWaterFactorSpin->setSingleStep(0.05);
+    m_outerWaterFactorSpin->setValue(1.0);
+    m_outerWaterFactorSpin->setToolTip(
+        QStringLiteral("外水压力折减系数 α（对应求解器 ALFA_SEEP），范围 0～1。"));
+    form->addRow(QStringLiteral("外水折减系数"), m_outerWaterFactorSpin);
+
+    m_groundwaterStatusLabel = new QLabel(m_optionalFeaturesGroup);
+    m_groundwaterStatusLabel->setObjectName(QStringLiteral("groundwaterStatusLabel"));
     m_groundwaterStatusLabel->setWordWrap(true);
     form->addRow(m_groundwaterStatusLabel);
 
-    ui->contentLayout->insertWidget(5, m_liningGroundwaterGroup);
+    m_btnLiningOuter = new QPushButton(QStringLiteral("选择衬砌外边界 →"), m_optionalFeaturesGroup);
+    m_btnLiningOuter->setObjectName(QStringLiteral("btnLiningOuterBoundary"));
+    form->addRow(m_btnLiningOuter);
+    connect(m_btnLiningOuter, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningOuterBoundary")); });
+
+    m_innerWaterCheck = new QCheckBox(QStringLiteral("考虑洞内水压"),
+                                      m_optionalFeaturesGroup);
+    m_innerWaterCheck->setObjectName(QStringLiteral("checkLiningInnerWater"));
+    m_innerWaterCheck->setToolTip(
+        QStringLiteral("仅在需要考虑洞内运行水压时启用；启用后需在“衬砌内边界”选择受力面。"));
+    form->addRow(m_innerWaterCheck);
+
+    m_innerWaterHeadSpin = new CompactDoubleSpinBox(m_optionalFeaturesGroup);
+    m_innerWaterHeadSpin->setObjectName(QStringLiteral("spinLiningInnerWaterHead"));
+    m_innerWaterHeadSpin->setRange(-100000.0, 100000.0);
+    m_innerWaterHeadSpin->setDecimals(3);
+    m_innerWaterHeadSpin->setSingleStep(1.0);
+    m_innerWaterHeadSpin->setValue(100.0);
+    m_innerWaterHeadSpin->setSuffix(QStringLiteral(" m"));
+    m_innerWaterHeadSpin->setToolTip(
+        QStringLiteral("洞内水位高程（对应求解器 HW_NEI，须非零；为 0 时求解器忽略洞内水压）。"));
+    form->addRow(QStringLiteral("洞内水位高程"), m_innerWaterHeadSpin);
+
+    m_btnLiningInner = new QPushButton(QStringLiteral("选择衬砌内边界 →"), m_optionalFeaturesGroup);
+    m_btnLiningInner->setObjectName(QStringLiteral("btnLiningInnerBoundary"));
+    form->addRow(m_btnLiningInner);
+    connect(m_btnLiningInner, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningInnerBoundary")); });
+
+    m_craneBeamEnabledCheck = new QCheckBox(QStringLiteral("考虑吊车梁施工"),
+                                            m_optionalFeaturesGroup);
+    form->addRow(m_craneBeamEnabledCheck);
+
+    m_craneBeamInstallStageCombo = new QComboBox(m_optionalFeaturesGroup);
+    m_craneBeamInstallStageCombo->setToolTip(
+        QStringLiteral("先完成前 N-1 级开挖，在第 N 级开挖过程中按释放系数分步浇筑吊车梁。"));
+    form->addRow(QStringLiteral("安装阶段"), m_craneBeamInstallStageCombo);
+
+    m_craneBeamReleaseSpin = new CompactDoubleSpinBox(m_optionalFeaturesGroup);
+    m_craneBeamReleaseSpin->setRange(0.0, 1.0);
+    m_craneBeamReleaseSpin->setDecimals(4);
+    m_craneBeamReleaseSpin->setSingleStep(0.05);
+    m_craneBeamReleaseSpin->setValue(1.0);
+    m_craneBeamReleaseSpin->setToolTip(
+        QStringLiteral("吊车梁浇筑前先释放的围岩荷载比例 α（剩余 1-α 由安装后的吊车梁与围岩共同承担），范围 0～1。"));
+    form->addRow(QStringLiteral("围岩荷载释放系数"), m_craneBeamReleaseSpin);
+
+    m_craneBeamStatusLabel = new QLabel(m_optionalFeaturesGroup);
+    m_craneBeamStatusLabel->setWordWrap(true);
+    form->addRow(m_craneBeamStatusLabel);
+
+    m_btnCraneBeamArea = new QPushButton(QStringLiteral("选择吊车梁区域 →"), m_optionalFeaturesGroup);
+    form->addRow(m_btnCraneBeamArea);
+    connect(m_btnCraneBeamArea, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveCraneBeamArea")); });
+
+    ui->contentLayout->insertWidget(3, m_optionalFeaturesGroup);
 
     connect(m_liningEnabledCheck, &QCheckBox::toggled, this,
             [this](bool enabled)
             {
                 if (m_isUpdatingUi)
                     return;
-                if (!enabled && m_groundwaterCheck)
+                if (!enabled)
                 {
-                    const QSignalBlocker blocker(m_groundwaterCheck);
-                    m_groundwaterCheck->setChecked(false);
+                    if (m_outerWaterModeCombo)
+                    {
+                        const QSignalBlocker blocker(m_outerWaterModeCombo);
+                        m_outerWaterModeCombo->setCurrentIndex(0);
+                    }
+                    if (m_innerWaterCheck)
+                    {
+                        const QSignalBlocker blocker(m_innerWaterCheck);
+                        m_innerWaterCheck->setChecked(false);
+                    }
                 }
-
-                // 求解器的衬砌任务以开挖结果作为基准。用户只决定是否计算衬砌，
-                // 必要的基准开挖工况由软件自动补齐。
-                if (enabled
-                    && m_ifEallCombo->currentData().toString() != QStringLiteral("1")
-                    && m_ifE1toaCombo->currentData().toString() != QStringLiteral("1"))
+                else
                 {
-                    QComboBox* target =
-                        m_ifJ1toaCombo->currentData().toString() == QStringLiteral("1")
-                            ? m_ifE1toaCombo : m_ifEallCombo;
-                    const QSignalBlocker blocker(target);
-                    const int index = target->findData(QStringLiteral("1"));
-                    if (index >= 0)
-                        target->setCurrentIndex(index);
+                    refreshSeepageSources();
                 }
                 refreshLiningStatus();
                 refreshGroundwaterStatus();
                 updateStaticDependenciesUi();
                 emit liningEnabledChanged(enabled);
             });
-    connect(m_groundwaterCheck, &QCheckBox::toggled, this,
+    connect(m_outerWaterModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int)
+            {
+                if (m_isUpdatingUi)
+                    return;
+                if (outerWaterModeCode() == 3)
+                    refreshSeepageSources();
+                refreshLiningStatus();
+                refreshGroundwaterStatus();
+                updateStaticDependenciesUi();
+                emit liningEnabledChanged(liningEnabled());
+            });
+    connect(m_seepageSourceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int)
+            {
+                if (m_isUpdatingUi)
+                    return;
+                m_selectedSeepageUuid =
+                    m_seepageSourceCombo->currentData().toString().trimmed();
+                refreshGroundwaterStatus();
+            });
+    connect(m_innerWaterCheck, &QCheckBox::toggled, this,
             [this](bool)
             {
                 if (m_isUpdatingUi)
                     return;
-                refreshGroundwaterStatus();
+                refreshLiningStatus();
                 updateStaticDependenciesUi();
+                emit liningEnabledChanged(liningEnabled());
             });
-
-    m_craneBeamGroup = new QGroupBox(QStringLiteral("吊车梁施工"), this);
-    auto* craneForm = new QFormLayout(m_craneBeamGroup);
-    craneForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    craneForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
-
-    m_craneBeamEnabledCheck = new QCheckBox(QStringLiteral("考虑吊车梁施工"),
-                                             m_craneBeamGroup);
-    craneForm->addRow(QString(), m_craneBeamEnabledCheck);
-
-    m_craneBeamInstallStageCombo = new QComboBox(m_craneBeamGroup);
-    craneForm->addRow(QStringLiteral("安装阶段"), m_craneBeamInstallStageCombo);
-
-    m_craneBeamReleaseSpin = new CompactDoubleSpinBox(m_craneBeamGroup);
-    m_craneBeamReleaseSpin->setRange(0.0, 1.0);
-    m_craneBeamReleaseSpin->setDecimals(4);
-    m_craneBeamReleaseSpin->setSingleStep(0.05);
-    m_craneBeamReleaseSpin->setValue(1.0);
-    m_craneBeamReleaseSpin->setToolTip(
-        QStringLiteral("吊车梁安装后承担的围岩剩余释放荷载比例，范围 0～1。"));
-    craneForm->addRow(QStringLiteral("围岩荷载释放系数"), m_craneBeamReleaseSpin);
-
-    m_craneBeamStatusLabel = new QLabel(m_craneBeamGroup);
-    m_craneBeamStatusLabel->setWordWrap(true);
-    craneForm->addRow(m_craneBeamStatusLabel);
-
-    m_btnCraneBeamArea = new QPushButton(QStringLiteral("选择吊车梁区域 →"), m_craneBeamGroup);
-    m_btnCraneBeamArea->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    craneForm->addRow(QString(), m_btnCraneBeamArea);
-    connect(m_btnCraneBeamArea, &QPushButton::clicked, this,
-            [this]() { emit navigateToChildRequested(QStringLiteral("CaveCraneBeamArea")); });
-
-    ui->contentLayout->insertWidget(6, m_craneBeamGroup);
-
     connect(m_craneBeamEnabledCheck, &QCheckBox::toggled, this,
             [this](bool enabled)
             {
                 if (m_isUpdatingUi)
                     return;
+                refreshLiningStatus();
                 refreshCraneBeamUi();
                 emit craneBeamEnabledChanged(enabled);
             });
@@ -410,21 +541,8 @@ void CaveSupportComputationPage::setupBusinessUi()
 
 void CaveSupportComputationPage::hideInternalControls()
 {
-    QWidget* const hiddenWidgets[] = {
-        ui->label3, ui->comboIfSeep,
-        ui->label5, ui->line5Edit,
-        ui->label7, ui->line7Edit,
-        ui->label10, ui->line10Edit,
-        ui->label11, ui->line11Edit,
-        ui->labelIexcaSta, ui->editIexcaSta,
-        ui->labelIexcaEnd, ui->editIexcaEnd,
-        ui->labelJaMethod, ui->comboJaMethod,
-        ui->labelIfChen, ui->comboIfChen};
-    for (QWidget* widget : hiddenWidgets)
-    {
-        if (widget)
-            widget->hide();
-    }
+    if (ui->internalControlsHost)
+        ui->internalControlsHost->hide();
 
     // 吊车梁业务设置会在计算前自动映射到内部控制字段。
     ui->line10Edit->setText(QStringLiteral("0"));
@@ -432,6 +550,26 @@ void CaveSupportComputationPage::hideInternalControls()
     // 当前地下水采用渗流节点场；洞内默认无水，外侧压力来自节点孔压。
     ui->line5Edit->setText(QStringLiteral("0.0"));
     ui->line7Edit->setText(QStringLiteral("0.0"));
+}
+
+void CaveSupportComputationPage::syncTaskCheckboxesFromCombos()
+{
+    auto syncOne = [](QCheckBox* check, QComboBox* combo)
+    {
+        if (!check || !combo)
+            return;
+        const QSignalBlocker blocker(check);
+        check->setChecked(combo->currentData().toString() == QStringLiteral("1"));
+    };
+    syncOne(ui->chkIfEall, m_ifEallCombo);
+    syncOne(ui->chkIfJall, m_ifJallCombo);
+    syncOne(ui->chkIfE1toa, m_ifE1toaCombo);
+    syncOne(ui->chkIfJ1toa, m_ifJ1toaCombo);
+}
+
+bool CaveSupportComputationPage::creepScheduleEnabled() const
+{
+    return ui->checkCreepSchedule && ui->checkCreepSchedule->isChecked();
 }
 
 CaveSupportComputationPage::~CaveSupportComputationPage()
@@ -442,6 +580,7 @@ CaveSupportComputationPage::~CaveSupportComputationPage()
 void CaveSupportComputationPage::beforeLoad()
 {
     updateCraneBeamInstallStages();
+    refreshSeepageSources();
     refreshLiningStatus();
     refreshGroundwaterStatus();
     refreshCraneBeamUi();
@@ -467,7 +606,7 @@ void CaveSupportComputationPage::updateCraneBeamInstallStages()
     for (int stage = minStage; stage <= stageCount; ++stage)
     {
         m_craneBeamInstallStageCombo->addItem(
-            QStringLiteral("第 %1 级开挖后").arg(stage), stage);
+            QStringLiteral("第 %1 级开挖时").arg(stage), stage);
     }
 
     const int targetIndex = m_craneBeamInstallStageCombo->findData(targetStage);
@@ -544,15 +683,59 @@ bool CaveSupportComputationPage::reinforcedTaskEnabled() const
                && m_ifJ1toaCombo->currentData().toString() == QStringLiteral("1"));
 }
 
-int CaveSupportComputationPage::groundwaterModeCode() const
+int CaveSupportComputationPage::boltDelayStep() const
 {
-    return m_groundwaterCheck && m_groundwaterCheck->isChecked() ? 3 : 0;
+    bool ok = false;
+    const int step = controlFieldValue(25).trimmed().toInt(&ok);
+    return ok ? step : 0;
 }
 
+int CaveSupportComputationPage::groundwaterModeCode() const
+{
+    return outerWaterModeCode();
+}
+
+int CaveSupportComputationPage::outerWaterModeCode() const
+{
+    if (!liningEnabled() || !m_outerWaterModeCombo)
+        return 0;
+    const int mode = m_outerWaterModeCombo->currentData().toInt();
+    return (mode == 2 || mode == 3) ? mode : 0;
+}
+
+double CaveSupportComputationPage::outerWaterHead() const
+{
+    return m_outerWaterHeadSpin ? m_outerWaterHeadSpin->value() : 0.0;
+}
+
+double CaveSupportComputationPage::outerWaterFactor() const
+{
+    return m_outerWaterFactorSpin ? m_outerWaterFactorSpin->value() : 1.0;
+}
+
+bool CaveSupportComputationPage::innerWaterEnabled() const
+{
+    return liningEnabled() && m_innerWaterCheck && m_innerWaterCheck->isChecked();
+}
+
+double CaveSupportComputationPage::innerWaterHead() const
+{
+    return m_innerWaterHeadSpin ? m_innerWaterHeadSpin->value() : 0.0;
+}
 
 bool CaveSupportComputationPage::liningEnabled() const
 {
     return m_liningEnabledCheck && m_liningEnabledCheck->isChecked();
+}
+
+bool CaveSupportComputationPage::liningOuterBoundaryRequired() const
+{
+    return liningEnabled() && outerWaterModeCode() != 0;
+}
+
+bool CaveSupportComputationPage::liningInnerBoundaryRequired() const
+{
+    return liningEnabled() && innerWaterEnabled();
 }
 
 bool CaveSupportComputationPage::craneBeamEnabled() const
@@ -602,16 +785,18 @@ void CaveSupportComputationPage::refreshCraneBeamUi()
     if (m_craneBeamReleaseSpin)
         m_craneBeamReleaseSpin->setEnabled(enabled);
 
-    if (auto* craneForm = m_craneBeamGroup ? qobject_cast<QFormLayout*>(m_craneBeamGroup->layout()) : nullptr)
+    if (auto* form = m_optionalFeaturesGroup
+                         ? qobject_cast<QFormLayout*>(m_optionalFeaturesGroup->layout())
+                         : nullptr)
     {
         if (m_craneBeamInstallStageCombo)
-            craneForm->setRowVisible(m_craneBeamInstallStageCombo, enabled);
+            form->setRowVisible(m_craneBeamInstallStageCombo, enabled);
         if (m_craneBeamReleaseSpin)
-            craneForm->setRowVisible(m_craneBeamReleaseSpin, enabled);
+            form->setRowVisible(m_craneBeamReleaseSpin, enabled);
         if (m_craneBeamStatusLabel)
-            craneForm->setRowVisible(m_craneBeamStatusLabel, enabled);
+            form->setRowVisible(m_craneBeamStatusLabel, enabled);
         if (m_btnCraneBeamArea)
-            craneForm->setRowVisible(m_btnCraneBeamArea, enabled);
+            form->setRowVisible(m_btnCraneBeamArea, enabled);
     }
 
     if (m_craneBeamStatusLabel)
@@ -641,6 +826,12 @@ void CaveSupportComputationPage::setCraneBeamSelectionCount(int count)
 {
     m_craneBeamCount = count;
     refreshCraneBeamUi();
+}
+
+void CaveSupportComputationPage::setCraneBeamMaterials(const QVector<int>& materials)
+{
+    m_craneBeamMaterials = materials;
+    refreshLiningStatus();
 }
 
 QVector<QVariantMap> CaveSupportComputationPage::availableSeepageResults() const
@@ -743,6 +934,38 @@ QVector<QVariantMap> CaveSupportComputationPage::availableSeepageResults() const
     return results;
 }
 
+void CaveSupportComputationPage::refreshSeepageSources()
+{
+    if (!m_seepageSourceCombo)
+        return;
+
+    const QVector<QVariantMap> results = availableSeepageResults();
+    const QSignalBlocker blocker(m_seepageSourceCombo);
+    m_seepageSourceCombo->clear();
+
+    if (results.isEmpty())
+    {
+        m_seepageSourceCombo->addItem(QStringLiteral("暂无可用渗流工况"), QString());
+        m_seepageSourceCombo->setEnabled(false);
+        return;
+    }
+
+    m_seepageSourceCombo->setEnabled(true);
+    int targetIndex = 0;
+    for (int i = 0; i < results.size(); ++i)
+    {
+        const QVariantMap& entry = results.at(i);
+        const QString uuid = entry.value(QStringLiteral("uuid")).toString().trimmed();
+        const QString rawName = entry.value(QStringLiteral("name")).toString().trimmed();
+        const QString name = rawName.isEmpty() ? QStringLiteral("渗流分析") : rawName;
+        m_seepageSourceCombo->addItem(name, uuid);
+        if (!m_selectedSeepageUuid.isEmpty() && uuid == m_selectedSeepageUuid)
+            targetIndex = i;
+    }
+    m_seepageSourceCombo->setCurrentIndex(targetIndex);
+    m_selectedSeepageUuid = m_seepageSourceCombo->currentData().toString().trimmed();
+}
+
 QString CaveSupportComputationPage::selectedSeepageResult(QString* analysisName) const
 {
     const QVector<QVariantMap> results = availableSeepageResults();
@@ -753,10 +976,24 @@ QString CaveSupportComputationPage::selectedSeepageResult(QString* analysisName)
         return {};
     }
 
-    const QVariantMap newest = results.first();
+    const QString desiredUuid = m_seepageSourceCombo && m_seepageSourceCombo->isEnabled()
+        ? m_seepageSourceCombo->currentData().toString().trimmed()
+        : m_selectedSeepageUuid.trimmed();
+    QVariantMap chosen = results.first();
+    if (!desiredUuid.isEmpty())
+    {
+        for (const QVariantMap& entry : results)
+        {
+            if (entry.value(QStringLiteral("uuid")).toString().trimmed() == desiredUuid)
+            {
+                chosen = entry;
+                break;
+            }
+        }
+    }
     if (analysisName)
-        *analysisName = newest.value(QStringLiteral("name")).toString();
-    return newest.value(QStringLiteral("path")).toString();
+        *analysisName = chosen.value(QStringLiteral("name")).toString();
+    return chosen.value(QStringLiteral("path")).toString();
 }
 
 bool CaveSupportComputationPage::validateSeepageResult(
@@ -849,27 +1086,120 @@ void CaveSupportComputationPage::refreshLiningStatus()
     if (!liningEnabled())
     {
         m_liningStatusLabel->setText(QStringLiteral("未启用。"));
+        m_liningStatusLabel->setToolTip(QString());
+        m_liningStatusLabel->setStyleSheet(QString());
         return;
     }
-    m_liningStatusLabel->setText(
-        QStringLiteral("内边界：已选 %1 个；外边界：已选 %2 个。")
-            .arg(m_liningInnerCount)
-            .arg(m_liningOuterCount));
+
+    QStringList lines;
+    QStringList fullRebornList;
+    bool hasWarning = false;
+
+    // 1) 识别参与衬砌再生的材料（开挖状态=1 且非当前吊车梁材料）
+    QSet<int> craneSet;
+    if (craneBeamEnabled())
+    {
+        for (int mid : m_craneBeamMaterials)
+            craneSet.insert(mid);
+    }
+    if (auto* materialSvc =
+            ServiceRegistry::instance().getService<MaterialManagerService>())
+    {
+        const QMap<int, RockMaterialInfo> infos = materialSvc->rockMaterialInfos();
+        for (auto it = infos.constBegin(); it != infos.constEnd(); ++it)
+        {
+            const RockMaterialInfo& info = it.value();
+            if (!info.hasExcavationState || info.excavationState != 1)
+                continue;
+            if (craneSet.contains(info.matype))
+                continue;
+            fullRebornList << (info.name.trimmed().isEmpty()
+                                   ? QStringLiteral("MAT %1").arg(info.matype)
+                                   : QStringLiteral("MAT %1（%2）").arg(info.matype).arg(info.name));
+        }
+        if (fullRebornList.isEmpty())
+        {
+            lines << QStringLiteral("参与再生材料：未检测到（请将衬砌材料设为“再生材料”并指定母岩）。");
+            hasWarning = true;
+        }
+        else
+        {
+            const QString preview = fullRebornList.size() <= 3
+                ? fullRebornList.join(QStringLiteral("、"))
+                : QStringLiteral("%1 等 %2 种")
+                      .arg(fullRebornList.mid(0, 3).join(QStringLiteral("、")))
+                      .arg(fullRebornList.size());
+            lines << QStringLiteral("参与再生材料：%1。").arg(preview);
+        }
+    }
+
+    // 2) 检查不加固基准开挖任务，不再静默篡改用户勾选项
+    const bool hasLiningBase =
+        (m_ifEallCombo && m_ifEallCombo->currentData().toString() == QStringLiteral("1"))
+        || (m_ifE1toaCombo && m_ifE1toaCombo->currentData().toString() == QStringLiteral("1"));
+    if (!hasLiningBase)
+    {
+        lines << QStringLiteral("提示：衬砌计算需至少勾选“一次成洞”或“逐级开挖”（不加固）作为基准工况。");
+        hasWarning = true;
+    }
+
+    // 3) 按水压需求说明边界选面状态
+    const bool needOuter = liningOuterBoundaryRequired();
+    const bool needInner = liningInnerBoundaryRequired();
+    if (!needOuter && !needInner)
+    {
+        lines << QStringLiteral("当前未启用内外水压，无需选择衬砌边界。");
+    }
+    else
+    {
+        QStringList boundaryParts;
+        bool hasAutoPending = false;
+        if (needOuter)
+        {
+            boundaryParts << (m_liningOuterCount > 0
+                                  ? QStringLiteral("外边界已选 %1 个").arg(m_liningOuterCount)
+                                  : QStringLiteral("外边界待自动识别"));
+            if (m_liningOuterCount <= 0)
+                hasAutoPending = true;
+        }
+        if (needInner)
+        {
+            boundaryParts << (m_liningInnerCount > 0
+                                  ? QStringLiteral("内边界已选 %1 个").arg(m_liningInnerCount)
+                                  : QStringLiteral("内边界待自动识别"));
+            if (m_liningInnerCount <= 0)
+                hasAutoPending = true;
+        }
+        lines << (hasAutoPending
+                      ? QStringLiteral("水压边界：%1（计算前自动按拓扑识别，也可手动微调）。")
+                            .arg(boundaryParts.join(QStringLiteral("；")))
+                      : QStringLiteral("水压边界：%1。").arg(boundaryParts.join(QStringLiteral("；"))));
+    }
+
+    m_liningStatusLabel->setText(lines.join(QLatin1Char('\n')));
+    m_liningStatusLabel->setToolTip(
+        fullRebornList.isEmpty()
+            ? QString()
+            : QStringLiteral("参与衬砌再生的材料：\n%1").arg(fullRebornList.join(QLatin1Char('\n'))));
+    m_liningStatusLabel->setStyleSheet(
+        hasWarning ? QStringLiteral("color: #c26400;") : QString());
+
     if (m_btnLiningInner)
-        m_btnLiningInner->setText(m_liningInnerCount > 0 ? QStringLiteral("编辑内边界 →")
-                                                         : QStringLiteral("选择内边界 →"));
+        m_btnLiningInner->setText(m_liningInnerCount > 0 ? QStringLiteral("编辑衬砌内边界 →")
+                                                         : QStringLiteral("选择衬砌内边界 →"));
     if (m_btnLiningOuter)
-        m_btnLiningOuter->setText(m_liningOuterCount > 0 ? QStringLiteral("编辑外边界 →")
-                                                         : QStringLiteral("选择外边界 →"));
+        m_btnLiningOuter->setText(m_liningOuterCount > 0 ? QStringLiteral("编辑衬砌外边界 →")
+                                                         : QStringLiteral("选择衬砌外边界 →"));
 }
 
 void CaveSupportComputationPage::refreshGroundwaterStatus()
 {
     if (!m_groundwaterStatusLabel)
         return;
-    if (!m_groundwaterCheck || !m_groundwaterCheck->isChecked())
+    if (outerWaterModeCode() != 3)
     {
-        m_groundwaterStatusLabel->setText(QStringLiteral("未启用。"));
+        m_groundwaterStatusLabel->setText(QString());
+        m_groundwaterStatusLabel->setStyleSheet(QString());
         return;
     }
 
@@ -880,16 +1210,19 @@ void CaveSupportComputationPage::refreshGroundwaterStatus()
     {
         m_groundwaterStatusLabel->setText(
             QStringLiteral("当前工程没有已完成且与当前网格一致的渗流分析。"));
+        m_groundwaterStatusLabel->setStyleSheet(QStringLiteral("color: #c26400;"));
         return;
     }
     if (!validateSeepageResult(path, &error))
     {
         m_groundwaterStatusLabel->setText(error);
+        m_groundwaterStatusLabel->setStyleSheet(QStringLiteral("color: #c26400;"));
         return;
     }
     m_groundwaterStatusLabel->setText(
-        QStringLiteral("将自动使用“%1”的节点水头和孔压结果。")
+        QStringLiteral("将使用“%1”的节点水头与孔压结果（网格一致）。")
             .arg(analysisName.isEmpty() ? QStringLiteral("渗流分析") : analysisName));
+    m_groundwaterStatusLabel->setStyleSheet(QString());
 }
 
 bool CaveSupportComputationPage::prepareAuxiliaryInputFiles(
@@ -911,7 +1244,7 @@ bool CaveSupportComputationPage::prepareAuxiliaryInputFiles(
     QFile::remove(directory.filePath(QStringLiteral("IISEEP.DAT")));
     // 吊车梁材料集合由独立的“吊车梁区域”页面生成。
 
-    if (groundwaterModeCode() == 0)
+    if (!liningEnabled() || outerWaterModeCode() != 3)
         return true;
 
     const QString sourcePath = selectedSeepageResult();
@@ -1022,22 +1355,16 @@ void CaveSupportComputationPage::updateAnalysisModeUi()
     const bool showStatic = (typeCode == 1 || typeCode == 3);
     const bool showDynamic = (typeCode == 2 || typeCode == 3);
 
-    for (QWidget* group : {ui->groupStaticControl, ui->groupExcavationTime,
-                           ui->groupParams})
+    if (ui->formLayoutAnalysisType && ui->widgetExcavationTasks)
+        ui->formLayoutAnalysisType->setRowVisible(ui->widgetExcavationTasks, showStatic);
+    if (ui->groupStaticControl)
     {
-        if (group)
-        {
-            group->setVisible(true);
-            group->setEnabled(showStatic);
-        }
+        ui->groupStaticControl->setVisible(showStatic);
+        ui->groupStaticControl->setEnabled(showStatic);
     }
-    if (m_liningGroundwaterGroup)
-        m_liningGroundwaterGroup->setVisible(showStatic);
-    if (m_craneBeamGroup)
-        m_craneBeamGroup->setVisible(showStatic);
+    if (m_optionalFeaturesGroup)
+        m_optionalFeaturesGroup->setVisible(showStatic);
 
-    if (ui->groupDynamicControl)
-        ui->groupDynamicControl->setVisible(showDynamic);
     if (ui->groupDyna)
         ui->groupDyna->setVisible(showDynamic);
     if (m_quietBoundaryStatus)
@@ -1059,14 +1386,16 @@ void CaveSupportComputationPage::updateDynamicDetailsUi()
     const bool dynamicVisible = (typeCode == 2 || typeCode == 3);
     const bool showTimeHistory = dynamicVisible && timeHistoryEnabled();
 
-    ui->labelDt->setVisible(showTimeHistory);
-    ui->widgetTimeParams->setVisible(showTimeHistory);
-    ui->labelTsta->setVisible(showTimeHistory);
-    ui->spinTsta->setVisible(showTimeHistory);
-    ui->labelTend->setVisible(showTimeHistory);
-    ui->spinTend->setVisible(showTimeHistory);
-    ui->labelWaveFiles->hide();
-    ui->widgetWaveFiles->hide();
+    if (ui->formLayoutDyna)
+    {
+        ui->formLayoutDyna->setRowVisible(ui->spinDt, showTimeHistory);
+        ui->formLayoutDyna->setRowVisible(ui->spinTsta, showTimeHistory);
+        ui->formLayoutDyna->setRowVisible(ui->spinTend, showTimeHistory);
+        ui->formLayoutDyna->setRowVisible(ui->comboDampingMode, showTimeHistory);
+        ui->formLayoutDyna->setRowVisible(ui->line19Edit, showTimeHistory);
+        ui->formLayoutDyna->setRowVisible(ui->line20Edit, showTimeHistory);
+        ui->formLayoutDyna->setRowVisible(ui->line21Edit, showTimeHistory);
+    }
 }
 
 void CaveSupportComputationPage::updateStaticDependenciesUi()
@@ -1075,6 +1404,13 @@ void CaveSupportComputationPage::updateStaticDependenciesUi()
 
     const bool showStatic = calculationTypeCode() == 1 || calculationTypeCode() == 3;
     const bool support = showStatic && reinforcedTaskEnabled();
+    if (ui->formLayoutStaticControl)
+    {
+        ui->formLayoutStaticControl->setRowVisible(ui->line25Edit, support);
+        // 洞室求解器 Z05_AUTOCAVE 未消费 MDATE/IDAY_CASE，隐藏界面入口避免误导，保留旧工程读写兼容。
+        ui->formLayoutStaticControl->setRowVisible(ui->checkCreepSchedule, false);
+        ui->formLayoutStaticControl->setRowVisible(ui->widgetCreepSchedule, false);
+    }
     if (m_reinforcementFieldPage)
     {
         m_reinforcementFieldPage->setVisible(support);
@@ -1082,29 +1418,46 @@ void CaveSupportComputationPage::updateStaticDependenciesUi()
     }
 
     const bool lining = showStatic && liningEnabled();
-    const bool groundwater = showStatic && groundwaterModeCode() != 0;
+    const int outerMode = lining ? outerWaterModeCode() : 0;
+    const bool innerWater = lining && innerWaterEnabled();
     if (m_liningEnabledCheck)
         m_liningEnabledCheck->setEnabled(showStatic);
-    if (auto* form = m_liningGroundwaterGroup ? qobject_cast<QFormLayout*>(m_liningGroundwaterGroup->layout()) : nullptr)
+    if (auto* form = m_optionalFeaturesGroup
+                         ? qobject_cast<QFormLayout*>(m_optionalFeaturesGroup->layout())
+                         : nullptr)
     {
         if (m_liningStatusLabel)
             form->setRowVisible(m_liningStatusLabel, lining);
-        if (m_liningNavRow)
-            form->setRowVisible(m_liningNavRow, lining);
-        if (m_groundwaterCheck)
-            form->setRowVisible(m_groundwaterCheck, lining);
+        if (m_outerWaterModeCombo)
+            form->setRowVisible(m_outerWaterModeCombo, lining);
+        if (m_seepageSourceCombo)
+            form->setRowVisible(m_seepageSourceCombo, lining && outerMode == 3);
+        if (m_outerWaterHeadSpin)
+            form->setRowVisible(m_outerWaterHeadSpin, lining && outerMode == 2);
+        // 求解器 FREEFTVECT 仅在 IFSEEP=2（恒定外水位）下乘以 ALFA_SEEP；IFSEEP=3 直接使用渗流孔压 R(JD)。
+        if (m_outerWaterFactorSpin)
+            form->setRowVisible(m_outerWaterFactorSpin, lining && outerMode == 2);
         if (m_groundwaterStatusLabel)
-            form->setRowVisible(m_groundwaterStatusLabel, lining && groundwater);
+            form->setRowVisible(m_groundwaterStatusLabel, lining && outerMode == 3);
+        if (m_btnLiningOuter)
+            form->setRowVisible(m_btnLiningOuter, lining && outerMode != 0);
+        if (m_innerWaterCheck)
+            form->setRowVisible(m_innerWaterCheck, lining);
+        if (m_innerWaterHeadSpin)
+            form->setRowVisible(m_innerWaterHeadSpin, innerWater);
+        if (m_btnLiningInner)
+            form->setRowVisible(m_btnLiningInner, innerWater);
     }
-    if (m_groundwaterCheck)
-        m_groundwaterCheck->setEnabled(showStatic && liningEnabled());
+    if (m_outerWaterModeCombo)
+        m_outerWaterModeCombo->setEnabled(lining);
+    if (m_innerWaterCheck)
+        m_innerWaterCheck->setEnabled(lining);
 
-    // 业务设置自动映射为求解器控制码。
+    // 业务设置自动映射为求解器控制码（不再将衬砌与普通加固 JA_METHOD 强绑定）。
     if (m_ifSeepCombo)
     {
         const QSignalBlocker blocker(m_ifSeepCombo);
-        const int index = m_ifSeepCombo->findData(
-            QString::number(showStatic ? groundwaterModeCode() : 0));
+        const int index = m_ifSeepCombo->findData(QString::number(outerMode));
         if (index >= 0)
             m_ifSeepCombo->setCurrentIndex(index);
     }
@@ -1115,14 +1468,6 @@ void CaveSupportComputationPage::updateStaticDependenciesUi()
                                                          : QStringLiteral("0"));
         if (index >= 0)
             m_ifChenCombo->setCurrentIndex(index);
-    }
-    if (m_jaMethodCombo)
-    {
-        const QSignalBlocker blocker(m_jaMethodCombo);
-        const int index = m_jaMethodCombo->findData(lining ? QStringLiteral("2")
-                                                           : QStringLiteral("1"));
-        if (index >= 0)
-            m_jaMethodCombo->setCurrentIndex(index);
     }
 
     refreshLiningStatus();
@@ -1164,18 +1509,27 @@ bool CaveSupportComputationPage::validateInputs(QString* errorMessage) const
                 || m_ifE1toaCombo->currentData().toString() == QStringLiteral("1");
             if (!hasLiningBase)
                 return fail(QStringLiteral("衬砌计算缺少基准开挖工况，请启用一种不加固开挖任务。"));
-        }
 
-        if (groundwaterModeCode() != 0)
-        {
-            if (!liningEnabled())
-                return fail(QStringLiteral("地下水影响当前用于衬砌内力计算，请先启用衬砌计算。"));
-            const QString path = selectedSeepageResult();
-            if (path.isEmpty())
-                return fail(QStringLiteral("当前工程没有可用的渗流结果，请先完成渗流分析。"));
-            QString seepageError;
-            if (!validateSeepageResult(path, &seepageError))
-                return fail(seepageError);
+            const int outerMode = outerWaterModeCode();
+            if (outerMode == 3)
+            {
+                const QString path = selectedSeepageResult();
+                if (path.isEmpty())
+                    return fail(QStringLiteral("当前工程没有可用的渗流结果，请先完成渗流分析。"));
+                QString seepageError;
+                if (!validateSeepageResult(path, &seepageError))
+                    return fail(seepageError);
+            }
+            if (outerMode != 0)
+            {
+                const double factor = outerWaterFactor();
+                if (factor < 0.0 || factor > 1.0)
+                    return fail(QStringLiteral("外水折减系数必须在 0～1 之间。"));
+            }
+            if (innerWaterEnabled() && std::abs(innerWaterHead()) <= 1e-6)
+            {
+                return fail(QStringLiteral("启用洞内水压时，洞内水位高程不能为 0（求解器约定 0 表示不考虑洞内水压）。"));
+            }
         }
 
         if (craneBeamEnabled())
@@ -1195,14 +1549,17 @@ bool CaveSupportComputationPage::validateInputs(QString* errorMessage) const
                 return fail(QStringLiteral("吊车梁围岩荷载释放系数必须在 0～1 之间。"));
         }
 
-        for (int row = 0; row < m_excavationDaysTable->rowCount(); ++row)
+        if (creepScheduleEnabled())
         {
-            const auto* item = m_excavationDaysTable->item(row, 1);
-            bool ok = false;
-            const int days = item ? item->text().trimmed().toInt(&ok) : -1;
-            if (!ok || days < 0)
-                return fail(QStringLiteral("第 %1 级开挖用时必须为非负整数。")
-                                .arg(row + 1));
+            for (int row = 0; row < m_excavationDaysTable->rowCount(); ++row)
+            {
+                const auto* item = m_excavationDaysTable->item(row, 1);
+                bool ok = false;
+                const int days = item ? item->text().trimmed().toInt(&ok) : -1;
+                if (!ok || days < 0)
+                    return fail(QStringLiteral("第 %1 级开挖用时必须为非负整数。")
+                                    .arg(row + 1));
+            }
         }
     }
 
@@ -1224,13 +1581,14 @@ QString CaveSupportComputationPage::sectionText()
     saveCurrentCase();
     QString text;
     const int iexcaMax = m_iexcaMaxSpin ? m_iexcaMaxSpin->value() : 1;
+    const bool useCreep = creepScheduleEnabled();
     text += QString("%1     IEXCA_MAX\n").arg(iexcaMax, 4);
     for (int i = 0; i < iexcaMax; ++i)
     {
         const QString dayValue =
-            m_excavationDaysTable && m_excavationDaysTable->item(i, 1)
+            useCreep && m_excavationDaysTable && m_excavationDaysTable->item(i, 1)
                 ? m_excavationDaysTable->item(i, 1)->text().trimmed()
-                : "0";
+                : QStringLiteral("0");
         text += QString("%1    %2    EXCA DATE  II \n").arg(dayValue.isEmpty() ? "0" : dayValue, 8).arg(i + 1, 8);
     }
     text += "0     NCHANGE\n";
@@ -1289,7 +1647,6 @@ bool CaveSupportComputationPage::exportICaveDatFile(
         {6, QStringLiteral("IIJX_CHEN.DAT")},
         {8, QStringLiteral("IIJX_WAI.DAT")},
         {9, QStringLiteral("MASET_DCL.DAT")},
-        {12, QStringLiteral("1")},
         {13, QStringLiteral("IISEEP.DAT")},
         {14, QDir::toNativeSeparators(wd.filePath(QStringLiteral("GEOSTR")))
                  + QDir::separator()},
@@ -1332,10 +1689,11 @@ QJsonObject CaveSupportComputationPage::saveJson()
     obj[QStringLiteral("iexca_max")] = excavationLevelCount();
 
     QJsonArray excavationDays;
+    const bool useCreep = creepScheduleEnabled();
     for (int i = 0; i < excavationLevelCount(); ++i)
     {
         const QString dayValue =
-            m_excavationDaysTable && m_excavationDaysTable->item(i, 1)
+            useCreep && m_excavationDaysTable && m_excavationDaysTable->item(i, 1)
                 ? m_excavationDaysTable->item(i, 1)->text().trimmed()
                 : QStringLiteral("0");
         excavationDays.append(dayValue.isEmpty() ? QStringLiteral("0") : dayValue);
@@ -1365,7 +1723,7 @@ QJsonObject CaveSupportComputationPage::saveJson()
 
     const QStringList fixed = {QStringLiteral("1"), QStringLiteral("2"),
         QStringLiteral("4"), QStringLiteral("6"), QStringLiteral("8"),
-        QStringLiteral("9"), QStringLiteral("12"), QStringLiteral("13"),
+        QStringLiteral("9"), QStringLiteral("13"),
         QStringLiteral("14"), QStringLiteral("15"), QStringLiteral("16"),
         QStringLiteral("17")};
     for (int i = 1; i <= 30; ++i)
@@ -1375,7 +1733,13 @@ QJsonObject CaveSupportComputationPage::saveJson()
     }
 
     obj[QStringLiteral("lining_enabled")] = liningEnabled();
-    obj[QStringLiteral("groundwater_enabled")] = groundwaterModeCode() != 0;
+    obj[QStringLiteral("outer_water_mode")] = outerWaterModeCode();
+    obj[QStringLiteral("groundwater_enabled")] = outerWaterModeCode() == 3;
+    obj[QStringLiteral("seepage_analysis_uuid")] = m_selectedSeepageUuid;
+    obj[QStringLiteral("outer_water_head")] = outerWaterHead();
+    obj[QStringLiteral("outer_water_factor")] = outerWaterFactor();
+    obj[QStringLiteral("inner_water_enabled")] = innerWaterEnabled();
+    obj[QStringLiteral("inner_water_head")] = innerWaterHead();
     obj[QStringLiteral("crane_beam_enabled")] = craneBeamEnabled();
     obj[QStringLiteral("crane_beam_install_stage")] = craneBeamInstallStage();
     obj[QStringLiteral("crane_beam_release_factor")] = craneBeamReleaseFactor();
@@ -1403,12 +1767,15 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
     onExcavationLevelCountChanged(iexcaMax);
     const QJsonArray excavationDays =
         obj.value(QStringLiteral("excavation_days")).toArray();
+    bool hasNonZeroCreep = false;
     for (int i = 0; i < excavationDays.size() && i < iexcaMax; ++i)
     {
+        const QString text = excavationDays.at(i).toString(QStringLiteral("0")).trimmed();
         if (!m_excavationDaysTable->item(i, 1))
             m_excavationDaysTable->setItem(i, 1, new QTableWidgetItem(QStringLiteral("0")));
-        m_excavationDaysTable->item(i, 1)->setText(
-            excavationDays.at(i).toString(QStringLiteral("0")));
+        m_excavationDaysTable->item(i, 1)->setText(text.isEmpty() ? QStringLiteral("0") : text);
+        if (text.toInt() > 0)
+            hasNonZeroCreep = true;
     }
 
     auto setCombo = [](QComboBox* combo, const QJsonObject& source,
@@ -1460,19 +1827,81 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
 
     const bool legacyLining = m_caseData.ifChen == QStringLiteral("1");
     const QString legacySeepCode =
-        obj.value(QStringLiteral("line_3")).toString(controlFieldValue(3));
-    const bool legacyGroundwater = !legacySeepCode.trimmed().isEmpty()
-        && legacySeepCode.trimmed() != QStringLiteral("0");
-    const bool lining = obj.value(QStringLiteral("lining_enabled")).toBool(legacyLining);
-    const bool groundwater =
-        obj.value(QStringLiteral("groundwater_enabled")).toBool(legacyGroundwater);
+        obj.value(QStringLiteral("line_3")).toString(controlFieldValue(3)).trimmed();
+    int outerMode = 0;
+    if (obj.contains(QStringLiteral("outer_water_mode")))
+    {
+        const int parsed = obj.value(QStringLiteral("outer_water_mode")).toInt(0);
+        outerMode = (parsed == 2 || parsed == 3) ? parsed : 0;
+    }
+    else if (obj.contains(QStringLiteral("groundwater_enabled")))
+    {
+        outerMode = obj.value(QStringLiteral("groundwater_enabled")).toBool(false) ? 3 : 0;
+    }
+    else if (legacySeepCode == QStringLiteral("2"))
+    {
+        outerMode = 2;
+    }
+    else if (!legacySeepCode.isEmpty() && legacySeepCode != QStringLiteral("0"))
+    {
+        outerMode = 3;
+    }
+
+    bool legacyHwNeiOk = false;
+    const double legacyHwNei =
+        obj.value(QStringLiteral("line_5")).toString(QStringLiteral("0.0")).trimmed().toDouble(&legacyHwNeiOk);
+    bool legacyHwWaiOk = false;
+    const double legacyHwWai =
+        obj.value(QStringLiteral("line_7")).toString(QStringLiteral("0.0")).trimmed().toDouble(&legacyHwWaiOk);
+    bool legacyFactorOk = false;
+    const double legacyFactor =
+        obj.value(QStringLiteral("line_12")).toString(QStringLiteral("1.0")).trimmed().toDouble(&legacyFactorOk);
+
+    const bool innerWater = obj.contains(QStringLiteral("inner_water_enabled"))
+        ? obj.value(QStringLiteral("inner_water_enabled")).toBool(false)
+        : (legacyHwNeiOk && std::abs(legacyHwNei) > 1e-6);
+    const double innerHead = obj.contains(QStringLiteral("inner_water_head"))
+        ? obj.value(QStringLiteral("inner_water_head")).toDouble(100.0)
+        : (legacyHwNeiOk && std::abs(legacyHwNei) > 1e-6 ? legacyHwNei : 100.0);
+    const double outerHead = obj.contains(QStringLiteral("outer_water_head"))
+        ? obj.value(QStringLiteral("outer_water_head")).toDouble(0.0)
+        : (legacyHwWaiOk ? legacyHwWai : 0.0);
+    const double outerFactor = obj.contains(QStringLiteral("outer_water_factor"))
+        ? obj.value(QStringLiteral("outer_water_factor")).toDouble(1.0)
+        : (legacyFactorOk ? legacyFactor : 1.0);
+    m_selectedSeepageUuid = obj.value(QStringLiteral("seepage_analysis_uuid")).toString().trimmed();
+
+    const bool lining = obj.value(QStringLiteral("lining_enabled")).toBool(legacyLining)
+        || (outerMode != 0) || innerWater;
     {
         const QSignalBlocker blocker(m_liningEnabledCheck);
-        m_liningEnabledCheck->setChecked(lining || groundwater);
+        m_liningEnabledCheck->setChecked(lining);
     }
+    if (m_outerWaterModeCombo)
     {
-        const QSignalBlocker blocker(m_groundwaterCheck);
-        m_groundwaterCheck->setChecked(groundwater);
+        const QSignalBlocker blocker(m_outerWaterModeCombo);
+        const int idx = m_outerWaterModeCombo->findData(lining ? outerMode : 0);
+        m_outerWaterModeCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    if (m_outerWaterHeadSpin)
+    {
+        const QSignalBlocker blocker(m_outerWaterHeadSpin);
+        m_outerWaterHeadSpin->setValue(outerHead);
+    }
+    if (m_outerWaterFactorSpin)
+    {
+        const QSignalBlocker blocker(m_outerWaterFactorSpin);
+        m_outerWaterFactorSpin->setValue(qBound(0.0, outerFactor, 1.0));
+    }
+    if (m_innerWaterCheck)
+    {
+        const QSignalBlocker blocker(m_innerWaterCheck);
+        m_innerWaterCheck->setChecked(lining && innerWater);
+    }
+    if (m_innerWaterHeadSpin)
+    {
+        const QSignalBlocker blocker(m_innerWaterHeadSpin);
+        m_innerWaterHeadSpin->setValue(innerHead);
     }
 
     m_legacyCraneBeamAreaState = QJsonObject();
@@ -1521,11 +1950,20 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
             m_reinforcementFieldPage->loadJson(field);
     }
 
+    if (m_caseData.idayCase.trimmed().toInt() > 0)
+        hasNonZeroCreep = true;
+    if (ui->checkCreepSchedule)
+    {
+        const QSignalBlocker blocker(ui->checkCreepSchedule);
+        ui->checkCreepSchedule->setChecked(hasNonZeroCreep);
+    }
+
     if (m_excavationDaysTable)
         m_excavationDaysTable->setUpdatesEnabled(true);
     m_isUpdatingUi = false;
 
     loadCaseToUi();
+    refreshSeepageSources();
     refreshLiningStatus();
     refreshGroundwaterStatus();
     refreshCraneBeamUi();
@@ -1535,7 +1973,7 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
 
 void CaveSupportComputationPage::loadLegacyCaveJson(const QJsonObject& obj)
 {
-    const QStringList fixed = {"1", "2", "4", "6", "8", "9", "12", "13", "14", "15", "16", "17"};
+    const QStringList fixed = {"1", "2", "4", "6", "8", "9", "13", "14", "15", "16", "17"};
     for (int i = 1; i <= 30; ++i)
     {
         if (fixed.contains(QString::number(i)))
@@ -1598,7 +2036,33 @@ QString CaveSupportComputationPage::controlFieldValue(int fieldNo) const
     switch (fieldNo)
     {
     case 3:
-        return comboValue(m_ifSeepCombo, QStringLiteral("0"));
+    {
+        const bool staticActive = (calculationTypeCode() != 2);
+        return (staticActive && liningEnabled())
+            ? QString::number(outerWaterModeCode())
+            : QStringLiteral("0");
+    }
+    case 5:
+    {
+        const bool staticActive = (calculationTypeCode() != 2);
+        return (staticActive && liningInnerBoundaryRequired())
+            ? QString::number(innerWaterHead(), 'g', 12)
+            : QStringLiteral("0.0");
+    }
+    case 7:
+    {
+        const bool staticActive = (calculationTypeCode() != 2);
+        return (staticActive && liningEnabled() && outerWaterModeCode() == 2)
+            ? QString::number(outerWaterHead(), 'g', 12)
+            : QStringLiteral("0.0");
+    }
+    case 12:
+    {
+        const bool staticActive = (calculationTypeCode() != 2);
+        return (staticActive && liningEnabled() && outerWaterModeCode() == 2)
+            ? QString::number(outerWaterFactor(), 'g', 12)
+            : QStringLiteral("1");
+    }
     case 18:
         return comboValue(m_dampingModeCombo, QStringLiteral("0"));
     case 22:
@@ -1636,10 +2100,22 @@ void CaveSupportComputationPage::setControlFieldValue(int fieldNo, const QString
     switch (fieldNo)
     {
     case 3:
-        setCombo(m_ifSeepCombo,
-                 value.trimmed() == QStringLiteral("0")
-                     ? QStringLiteral("0") : QStringLiteral("3"));
+    {
+        const QString code = value.trimmed();
+        const QString mapped = (code == QStringLiteral("0") || code.isEmpty())
+            ? QStringLiteral("0")
+            : (code == QStringLiteral("2") ? QStringLiteral("2") : QStringLiteral("3"));
+        setCombo(m_ifSeepCombo, mapped);
         return;
+    }
+    case 12:
+    {
+        bool ok = false;
+        const double factor = value.trimmed().toDouble(&ok);
+        if (ok && m_outerWaterFactorSpin)
+            m_outerWaterFactorSpin->setValue(qBound(0.0, factor, 1.0));
+        return;
+    }
     case 18:
         setCombo(m_dampingModeCombo, value);
         return;
@@ -1682,9 +2158,12 @@ void CaveSupportComputationPage::saveCurrentCase()
     c.ifE1toa = m_ifE1toaCombo->currentData().toString().trimmed();
     c.ifJ1toa = m_ifJ1toaCombo->currentData().toString().trimmed();
     const bool staticActive = (calculationTypeCode() != 2);
-    c.jaMethod = (staticActive && liningEnabled()) ? QStringLiteral("2") : QStringLiteral("1");
+    const QString jaMethod = m_jaMethodCombo
+        ? m_jaMethodCombo->currentData().toString().trimmed()
+        : c.jaMethod.trimmed();
+    c.jaMethod = jaMethod.isEmpty() ? QStringLiteral("1") : jaMethod;
     c.ifChen = (staticActive && liningEnabled()) ? QStringLiteral("1") : QStringLiteral("0");
-    c.idayCase = m_idayCaseEdit->text().trimmed();
+    c.idayCase = creepScheduleEnabled() ? m_idayCaseEdit->text().trimmed() : QStringLiteral("0");
     if (c.idayCase.isEmpty())
         c.idayCase = QStringLiteral("0");
 
@@ -1694,8 +2173,8 @@ void CaveSupportComputationPage::saveCurrentCase()
         (staticActive && craneBeamEnabled()) ? QString::number(-craneBeamInstallStage())
                                              : QStringLiteral("0"));
     ui->line11Edit->setText(QString::number(craneBeamReleaseFactor(), 'g', 12));
-    ui->line5Edit->setText(QStringLiteral("0.0"));
-    ui->line7Edit->setText(QStringLiteral("0.0"));
+    ui->line5Edit->setText(controlFieldValue(5));
+    ui->line7Edit->setText(controlFieldValue(7));
 }
 
 
@@ -1715,8 +2194,9 @@ void CaveSupportComputationPage::loadCaseToUi()
     select(m_ifJallCombo, c.ifJall);
     select(m_ifE1toaCombo, c.ifE1toa);
     select(m_ifJ1toaCombo, c.ifJ1toa);
+    syncTaskCheckboxesFromCombos();
     select(m_ifChenCombo, liningEnabled() ? QStringLiteral("1") : QStringLiteral("0"));
-    select(m_jaMethodCombo, liningEnabled() ? QStringLiteral("2") : QStringLiteral("1"));
+    select(m_jaMethodCombo, c.jaMethod.isEmpty() ? QStringLiteral("1") : c.jaMethod);
     m_idayCaseEdit->setText(c.idayCase);
 
     m_isUpdatingUi = false;
@@ -1745,5 +2225,5 @@ void CaveSupportComputationPage::setComputing(bool computing)
 {
     ui->btnCompute->setProperty("computing", computing);
     ui->btnCompute->setText(computing ? QStringLiteral("停止计算")
-                                      : QStringLiteral("数值法计算"));
+                                      : QStringLiteral("开始计算"));
 }

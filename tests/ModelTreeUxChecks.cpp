@@ -48,6 +48,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QTabBar>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextEdit>
 #include <QTimer>
@@ -462,7 +463,7 @@ int main(int argc, char** argv)
         check(iceNode->isHidden(), QStringLiteral("DamIceRegion should hide when unchecked"));
         check(tree->currentItem() == damNode, QStringLiteral("Focus should return to parent when active child is hidden"));
 
-        // 7. 验证洞室开挖与加固：衬砌/吊车梁默认隐藏，勾选后显现 + 直达按钮可用
+        // 7. 验证洞室开挖与加固：衬砌内外边界按水压需求显隐，吊车梁默认隐藏
         EventManager::instance().sendEvent(PublicConstants::kActionCaveExcavationKey);
         app.processEvents();
         ProjectNode* caveNode = findNodeByKind(tree, QStringLiteral("CaveExcavationAnalysis"));
@@ -470,8 +471,10 @@ int main(int argc, char** argv)
         ProjectNode* supportNode = findChildByPageType(caveNode, QStringLiteral("CaveSupportComputation"));
         check(supportNode != nullptr, QStringLiteral("CaveSupportComputation not created"));
         ProjectNode* liningInner = findChildByPageType(supportNode, QStringLiteral("CaveLiningInnerBoundary"));
+        ProjectNode* liningOuter = findChildByPageType(supportNode, QStringLiteral("CaveLiningOuterBoundary"));
         ProjectNode* craneNode = findChildByPageType(supportNode, QStringLiteral("CaveCraneBeamArea"));
         check(liningInner && liningInner->isHidden(), QStringLiteral("CaveLiningInnerBoundary should hide by default"));
+        check(liningOuter && liningOuter->isHidden(), QStringLiteral("CaveLiningOuterBoundary should hide by default"));
         check(craneNode && craneNode->isHidden(), QStringLiteral("CaveCraneBeamArea should hide by default"));
 
         QCheckBox* liningCheck = nullptr;
@@ -483,12 +486,67 @@ int main(int argc, char** argv)
         check(liningCheck != nullptr, QStringLiteral("Lining checkbox not found"));
         liningCheck->setChecked(true);
         app.processEvents();
-        check(!liningInner->isHidden(), QStringLiteral("CaveLiningInnerBoundary should show when lining enabled"));
-        auto* btnInner = findButtonWithText(supportNode->getPage(), QStringLiteral("内边界"));
-        check(btnInner != nullptr, QStringLiteral("Lining inner navigate button not found"));
+        // 仅勾选“计算衬砌内力”且不考虑内外水压时，内外边界节点均应保持隐藏
+        check(liningInner->isHidden(), QStringLiteral("CaveLiningInnerBoundary should stay hidden without inner water"));
+        check(liningOuter->isHidden(), QStringLiteral("CaveLiningOuterBoundary should stay hidden without outer water"));
+
+        auto* outerModeCombo = supportNode->getPage()->findChild<QComboBox*>(QStringLiteral("comboLiningOuterWaterMode"));
+        auto* innerWaterCheck = supportNode->getPage()->findChild<QCheckBox*>(QStringLiteral("checkLiningInnerWater"));
+        check(outerModeCombo != nullptr && innerWaterCheck != nullptr,
+              QStringLiteral("Lining water pressure controls not found"));
+
+        // 启用恒定外水位 -> 仅显示外边界、外水折减系数可见，直达外边界可用且含“自动识别”按钮
+        const int constHeadIdx = outerModeCombo->findData(2);
+        const int seepIdx = outerModeCombo->findData(3);
+        check(constHeadIdx >= 0 && seepIdx >= 0, QStringLiteral("Outer water mode options missing"));
+        auto* outerFactorSpin = supportNode->getPage()->findChild<QDoubleSpinBox*>(QStringLiteral("spinLiningOuterWaterFactor"));
+        check(outerFactorSpin != nullptr, QStringLiteral("spinLiningOuterWaterFactor not found"));
+
+        outerModeCombo->setCurrentIndex(seepIdx);
+        app.processEvents();
+        check(!outerFactorSpin->isVisibleTo(supportNode->getPage()),
+              QStringLiteral("ALFA_SEEP factor must stay hidden under seepage pore-pressure mode (IFSEEP=3)"));
+
+        outerModeCombo->setCurrentIndex(constHeadIdx);
+        app.processEvents();
+        check(outerFactorSpin->isVisibleTo(supportNode->getPage()),
+              QStringLiteral("ALFA_SEEP factor must be visible under constant outer head mode (IFSEEP=2)"));
+        check(!liningOuter->isHidden(), QStringLiteral("CaveLiningOuterBoundary should show when outer water enabled"));
+        check(liningInner->isHidden(), QStringLiteral("CaveLiningInnerBoundary should stay hidden when inner water off"));
+        auto* btnOuter = supportNode->getPage()->findChild<QPushButton*>(QStringLiteral("btnLiningOuterBoundary"));
+        check(btnOuter != nullptr && btnOuter->isVisibleTo(supportNode->getPage()),
+              QStringLiteral("Lining outer navigate button not visible"));
+        btnOuter->click();
+        app.processEvents();
+        check(tree->currentItem() == liningOuter, QStringLiteral("Clicking outer navigate button must select outer boundary"));
+        auto* btnAutoOuter = liningOuter->getPage()->findChild<QPushButton*>(QStringLiteral("btnAutoDetectBoundary"));
+        check(btnAutoOuter != nullptr && btnAutoOuter->isVisibleTo(liningOuter->getPage()),
+              QStringLiteral("Auto-detect button missing on CaveLiningOuterBoundary"));
+
+        // 启用洞内水压 -> 显示内边界，直达内边界可用且含“自动识别”按钮
+        tree->setCurrentItem(supportNode);
+        app.processEvents();
+        innerWaterCheck->setChecked(true);
+        app.processEvents();
+        check(!liningInner->isHidden(), QStringLiteral("CaveLiningInnerBoundary should show when inner water enabled"));
+        auto* btnInner = supportNode->getPage()->findChild<QPushButton*>(QStringLiteral("btnLiningInnerBoundary"));
+        check(btnInner != nullptr && btnInner->isVisibleTo(supportNode->getPage()),
+              QStringLiteral("Lining inner navigate button not visible"));
         btnInner->click();
         app.processEvents();
         check(tree->currentItem() == liningInner, QStringLiteral("Clicking inner navigate button must select inner boundary"));
+        auto* btnAutoInner = liningInner->getPage()->findChild<QPushButton*>(QStringLiteral("btnAutoDetectBoundary"));
+        check(btnAutoInner != nullptr && btnAutoInner->isVisibleTo(liningInner->getPage()),
+              QStringLiteral("Auto-detect button missing on CaveLiningInnerBoundary"));
+
+        // 关闭内外水压后两个边界节点均自动隐藏
+        tree->setCurrentItem(supportNode);
+        app.processEvents();
+        outerModeCombo->setCurrentIndex(outerModeCombo->findData(0));
+        innerWaterCheck->setChecked(false);
+        app.processEvents();
+        check(liningOuter->isHidden() && liningInner->isHidden(),
+              QStringLiteral("Lining boundaries should hide when water pressures disabled"));
 
         // 7b. 验证地应力分析模式切换：自重模式下隐藏侧立面与实测点，保留地表/外面力；回归模式下显现侧立面并可直达
         ProjectNode* geoNode = findChildByPageType(caveNode, QStringLiteral("GeoStressRegressionAnalysis"));
@@ -662,7 +720,7 @@ int main(int argc, char** argv)
         }
 
         // 15. 验证节点绑定架构：顶层“约束与荷载”仅保留全局公用项；6 类静力荷载自动绑定到“通用静力分析”节点，
-        //     且专有页签子项快捷入口直接定位到对应分析子节点，保存/重新加载后绑定关系完整保持。
+        //     分分析类型页签不再放有歧义的边界/子项快捷按钮，保存/重新加载后绑定关系完整保持。
         {
             ProjectNode* pfRoot = findNodeByKind(tree, QStringLiteral("PhysicalFieldRoot"));
             check(pfRoot != nullptr, QStringLiteral("PhysicalFieldRoot not found"));
@@ -697,14 +755,24 @@ int main(int argc, char** argv)
                       findChildByPageType(genStatic, QStringLiteral("PointForcePage")) != nullptr,
                   QStringLiteral("Static load children missing under GeneralStaticAnalysis"));
 
-            EventManager::instance().sendEvent(PublicConstants::kActionSeepageUpstreamBoundary);
-            app.processEvents();
-            ProjectNode* seepageNode = findNodeByKind(tree, QStringLiteral("SeepageAnalysis"));
-            check(seepageNode != nullptr, QStringLiteral("SeepageAnalysis shortcut did not create/locate analysis"));
-            ProjectNode* upstreamNode =
-                findChildByPageType(seepageNode, QStringLiteral("SeepageBoundaryUpstreamWater"));
-            check(upstreamNode != nullptr && tree->currentItem() == upstreamNode,
-                  QStringLiteral("Seepage upstream shortcut did not select upstream boundary"));
+            if (auto* ribbon = mainWin->findChild<QWidget*>(QStringLiteral("geoCaeRibbonBar")))
+            {
+                const QStringList removedAmbiguousLabels = {
+                    QStringLiteral("上游边界"),
+                    QStringLiteral("下游边界"),
+                    QStringLiteral("上游水压力面"),
+                    QStringLiteral("坝基扬压力面"),
+                    QStringLiteral("粘弹性边界"),
+                };
+                for (QAction* act : ribbon->findChildren<QAction*>())
+                {
+                    if (!act)
+                        continue;
+                    check(!removedAmbiguousLabels.contains(act->text()),
+                          QStringLiteral("Ambiguous domain Ribbon boundary action still present: %1")
+                              .arg(act->text()));
+                }
+            }
 
             const QString projDir =
                 PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
@@ -749,6 +817,166 @@ int main(int argc, char** argv)
                       QStringLiteral("Legacy BodyForcePage was not migrated under GeneralStaticAnalysis"));
             }
             damNode = findNodeByKind(tree, QStringLiteral("DamAnalysis"));
+        }
+
+        // 验证围岩开挖材料“原岩 -> 派生（开挖/再生）”视图投影父子关系、母岩下拉框、汇总表与洞室施工阶段总览表
+        {
+            auto* matSvc = ServiceRegistry::instance().getService<MaterialManagerService>();
+            check(matSvc != nullptr, "MaterialManagerService required for rock hierarchy check");
+            QSet<QString> beforeIds;
+            for (const auto& pair : matSvc->assignableMaterialEntries())
+                beforeIds.insert(pair.first);
+            matSvc->addMaterialFromMenu(QStringLiteral("huangjinping_underground_plant"));
+            QString motherId;
+            for (const auto& pair : matSvc->assignableMaterialEntries())
+                if (!beforeIds.contains(pair.first))
+                    motherId = pair.first;
+            check(!motherId.isEmpty(), "Added mother rock entry");
+            beforeIds.insert(motherId);
+            matSvc->addMaterialFromMenu(QStringLiteral("huangjinping_underground_plant"));
+            QString derivedId;
+            for (const auto& pair : matSvc->assignableMaterialEntries())
+                if (!beforeIds.contains(pair.first))
+                    derivedId = pair.first;
+            check(!derivedId.isEmpty(), "Added derived rock entry");
+
+            QString assignDiag;
+            check(matSvc->assignMatypesToMaterial(motherId, {11}, &assignDiag),
+                  QStringLiteral("Assign MATYPE 11 to mother rock failed: %1").arg(assignDiag));
+            check(matSvc->assignMatypesToMaterial(derivedId, {21}, &assignDiag),
+                  QStringLiteral("Assign MATYPE 21 to derived rock failed: %1").arg(assignDiag));
+            app.processEvents();
+
+            auto findNodeByUuid = [&](const QString& targetUuid) -> ProjectNode*
+            {
+                for (QTreeWidgetItemIterator it(tree); *it; ++it)
+                {
+                    if (auto* n = dynamic_cast<ProjectNode*>(*it);
+                        n && n->data(0, ProjectNode::RoleUuid).toString() == targetUuid)
+                        return n;
+                }
+                return nullptr;
+            };
+
+            ProjectNode* motherNode = findNodeByUuid(motherId);
+            ProjectNode* derivedNode = findNodeByUuid(derivedId);
+            check(motherNode && derivedNode && motherNode->parent() == derivedNode->parent(),
+                  "Both ordinary rock nodes start as siblings under rock model");
+            auto* modelNode = dynamic_cast<ProjectNode*>(motherNode->parent());
+            check(modelNode && modelNode->getPage(), "Rock model parent node exists");
+
+            // 选中派生材料，检查基本参数中的“开挖状态”和“母岩材料”下拉框
+            tree->setCurrentItem(derivedNode);
+            app.processEvents();
+            QWidget* derivedPage = derivedNode->getPage()->getWidget();
+            auto* stateCombo = derivedPage->findChild<QComboBox*>(QStringLiteral("excavationStateCombo"));
+            auto* motherCombo = derivedPage->findChild<QComboBox*>(QStringLiteral("motherRockCombo"));
+            check(stateCombo && motherCombo, "excavationStateCombo and motherRockCombo exist");
+            check(!motherCombo->isVisibleTo(derivedPage),
+                  "motherRockCombo hidden when excavation state is ordinary rock");
+
+            // 切换为开挖岩类（-1），选择母岩 11 -> 树节点自动挂到 motherNode 之下并带（开挖）后缀
+            const int excIdx = stateCombo->findData(QStringLiteral("-1"));
+            check(excIdx >= 0, "Excavation state -1 option present");
+            stateCombo->setCurrentIndex(excIdx);
+            app.processEvents();
+            check(motherCombo->isVisibleTo(derivedPage),
+                  "motherRockCombo visible when excavation state is -1");
+            const int motherOptIdx = motherCombo->findData(QStringLiteral("11"));
+            check(motherOptIdx >= 0, "Mother rock MATYPE 11 listed in dropdown");
+            motherCombo->setCurrentIndex(motherOptIdx);
+            app.processEvents();
+            check(derivedNode->parent() == motherNode,
+                  "Derived excavation rock reparented under mother rock node");
+            check(derivedNode->text(0).endsWith(QStringLiteral("（开挖）")),
+                  QStringLiteral("Expected （开挖） suffix, got: %1").arg(derivedNode->text(0)));
+
+            // 切换为再生材料（1）-> 仍挂在 motherNode 下，后缀变为（再生）
+            const int rebornIdx = stateCombo->findData(QStringLiteral("1"));
+            check(rebornIdx >= 0, "Reborn state 1 option present");
+            stateCombo->setCurrentIndex(rebornIdx);
+            app.processEvents();
+            check(derivedNode->parent() == motherNode,
+                  "Reborn rock stays under mother rock node");
+            check(derivedNode->text(0).endsWith(QStringLiteral("（再生）")),
+                  QStringLiteral("Expected （再生） suffix, got: %1").arg(derivedNode->text(0)));
+
+            // 汇总表（围岩开挖模型父节点）应显示分组两行
+            tree->setCurrentItem(modelNode);
+            app.processEvents();
+            auto* modelTable = modelNode->getPage()->getWidget()->findChild<QTableWidget*>(
+                QStringLiteral("materialModelSummaryTable"));
+            check(modelTable && modelTable->rowCount() >= 2 && modelTable->columnCount() == 5,
+                  "MaterialModelWidget summary table populated with 5 columns");
+
+            // 洞室开挖总览页：设置栏显示紧凑概览，底部日志区标签页显示施工阶段总览表并支持行高亮/自动收起
+            ProjectNode* caveNode = findNodeByKind(tree, QStringLiteral("CaveExcavationAnalysis"));
+            if (!caveNode)
+            {
+                EventManager::instance().sendEvent(PublicConstants::kActionCaveExcavationKey);
+                app.processEvents();
+                caveNode = findNodeByKind(tree, QStringLiteral("CaveExcavationAnalysis"));
+            }
+            check(caveNode && caveNode->getPage(), "CaveExcavationAnalysis node created");
+            tree->setCurrentItem(caveNode);
+            app.processEvents();
+            QWidget* cavePage = caveNode->getPage()->getWidget();
+            auto* geoStatus = cavePage->findChild<QLabel*>(QStringLiteral("geoStressStatusLabel"));
+            auto* stageSummary = cavePage->findChild<QLabel*>(QStringLiteral("stageSummaryLabel"));
+            auto* openTabBtn = cavePage->findChild<QPushButton*>(QStringLiteral("openOverviewTabButton"));
+            check(geoStatus && !geoStatus->text().trimmed().isEmpty(),
+                  "CaveExcavationWidget geostress status label populated");
+            check(stageSummary && !stageSummary->text().trimmed().isEmpty(),
+                  "CaveExcavationWidget stage summary label populated");
+            check(openTabBtn != nullptr, "CaveExcavationWidget open overview tab button present");
+
+            QTableWidget* overviewTable = nullptr;
+            QWidget* overviewPanel = nullptr;
+            for (QWidget* top : QApplication::topLevelWidgets())
+            {
+                for (QWidget* p : top->findChildren<QWidget*>(QStringLiteral("caveStageOverviewPanel")))
+                {
+                    auto* stack = qobject_cast<QStackedWidget*>(p->parentWidget());
+                    if (!stack || stack->currentWidget() == p)
+                    {
+                        overviewPanel = p;
+                        overviewTable = p->findChild<QTableWidget*>(QStringLiteral("caveStageOverviewTable"));
+                        break;
+                    }
+                }
+                if (overviewPanel)
+                    break;
+            }
+            auto* uiFrame = reg.getService<UiFrameService>();
+            check(overviewPanel != nullptr && uiFrame && uiFrame->isWidgetVisible(overviewPanel),
+                  "Bottom log-tab caveStageOverviewPanel shown when CaveExcavationAnalysis is selected");
+            check(overviewTable && overviewTable->columnCount() == 5 && overviewTable->rowCount() >= 1,
+                  "Bottom log-tab caveStageOverviewTable populated with 5 columns");
+            // 单击首行触发高亮，并可用“清除高亮”复位
+            const int beforeRow = overviewTable->currentRow();
+            overviewTable->setCurrentCell(0, 0);
+            app.processEvents();
+            auto* clearBtn = overviewPanel->findChild<QPushButton*>(QStringLiteral("btnClearCaveHighlight"));
+            check(clearBtn && clearBtn->isEnabled(),
+                  QStringLiteral("Selecting a stage row enables clear highlight button (beforeRow=%1 afterRow=%2 rows=%3)")
+                      .arg(beforeRow)
+                      .arg(overviewTable->currentRow())
+                      .arg(overviewTable->rowCount()));
+            clearBtn->click();
+            app.processEvents();
+            check(!clearBtn->isEnabled(), "Clearing highlight disables clear highlight button");
+
+            // 切回原岩（0）-> 节点退回模型顶层且母岩下拉框重新隐藏，同时离开洞室分析时底部总览自动隐藏
+            tree->setCurrentItem(derivedNode);
+            app.processEvents();
+            check(!uiFrame->isWidgetVisible(overviewPanel),
+                  "Bottom log-tab caveStageOverviewPanel hides when leaving CaveExcavationAnalysis");
+            stateCombo->setCurrentIndex(stateCombo->findData(QStringLiteral("0")));
+            app.processEvents();
+            check(derivedNode->parent() == modelNode,
+                  "Resetting to ordinary rock moves node back to model top level");
+            check(!motherCombo->isVisibleTo(derivedPage),
+                  "motherRockCombo hidden again for ordinary rock");
         }
 
         // 可选：输出三主题全套图标总览表与真实主界面截图供目视质检

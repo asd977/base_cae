@@ -103,18 +103,6 @@ SlopeStabilityWidget::SlopeStabilityWidget(QWidget* parent)
     SolverUiLayoutHelper::polishPage(this);
     SolverUiLayoutHelper::setupComputeControls(this);
 
-    if (auto* standardButton =
-            findChild<QPushButton*>(QStringLiteral("btnStandardCompute")))
-    {
-        // 极限平衡是独立分析节点，不再嵌入数值边坡分析页面。
-        QObject::disconnect(standardButton, nullptr, this, nullptr);
-        standardButton->setText(QStringLiteral("新建极限平衡分析"));
-        standardButton->setToolTip(
-            QStringLiteral("新建独立的边坡极限平衡分析节点，不会覆盖当前数值法边坡分析。"));
-        connect(standardButton, &QPushButton::clicked,
-                this, &SlopeStabilityWidget::onStandardComputeClicked);
-    }
-
     m_lineEditors[1] = nullptr;
     m_lineEditors[3] = ui->line3Combo;
     m_lineEditors[4] = nullptr;
@@ -980,7 +968,7 @@ void SlopeStabilityWidget::setComputing(bool computing)
 {
     ui->btnCompute->setProperty("computing", computing);
     ui->btnCompute->setText(computing ? QStringLiteral("停止计算")
-                                      : QStringLiteral("数值法计算"));
+                                      : QStringLiteral("开始计算"));
 }
 
 bool SlopeStabilityWidget::excavationEnabled() const { return m_excavation && m_excavation->enabled(); }

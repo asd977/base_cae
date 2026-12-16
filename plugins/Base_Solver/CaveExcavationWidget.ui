@@ -6,8 +6,8 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>760</width>
-    <height>560</height>
+    <width>420</width>
+    <height>460</height>
    </rect>
   </property>
   <property name="windowTitle">
@@ -15,19 +15,19 @@
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
    <property name="leftMargin">
-    <number>18</number>
+    <number>12</number>
    </property>
    <property name="topMargin">
-    <number>16</number>
+    <number>12</number>
    </property>
    <property name="rightMargin">
-    <number>18</number>
+    <number>12</number>
    </property>
    <property name="bottomMargin">
-    <number>16</number>
+    <number>12</number>
    </property>
    <property name="spacing">
-    <number>12</number>
+    <number>10</number>
    </property>
    <item>
     <widget class="QLabel" name="pageHeaderLabel">
@@ -50,12 +50,12 @@
       </property>
       <item row="0" column="0">
        <widget class="QLabel" name="geoStressIndexLabel">
- <property name="sizePolicy">
-  <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
-   <horstretch>0</horstretch>
-   <verstretch>0</verstretch>
-  </sizepolicy>
- </property>
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
         <property name="text">
          <string>1</string>
         </property>
@@ -63,9 +63,9 @@
          <set>Qt::AlignCenter</set>
         </property>
         <property name="wordWrap">
-  <bool>false</bool>
- </property>
-</widget>
+         <bool>false</bool>
+        </property>
+       </widget>
       </item>
       <item row="0" column="1">
        <widget class="QPushButton" name="geoStressButton">
@@ -92,12 +92,12 @@
       </item>
       <item row="2" column="0">
        <widget class="QLabel" name="supportIndexLabel">
- <property name="sizePolicy">
-  <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
-   <horstretch>0</horstretch>
-   <verstretch>0</verstretch>
-  </sizepolicy>
- </property>
+        <property name="sizePolicy">
+         <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
+          <horstretch>0</horstretch>
+          <verstretch>0</verstretch>
+         </sizepolicy>
+        </property>
         <property name="text">
          <string>2</string>
         </property>
@@ -105,9 +105,9 @@
          <set>Qt::AlignCenter</set>
         </property>
         <property name="wordWrap">
-  <bool>false</bool>
- </property>
-</widget>
+         <bool>false</bool>
+        </property>
+       </widget>
       </item>
       <item row="2" column="1">
        <widget class="QPushButton" name="caveSupportButton">
@@ -136,14 +136,66 @@
     </widget>
    </item>
    <item>
-    <spacer name="verticalSpacer">
+    <widget class="QGroupBox" name="overviewGroup">
+     <property name="title">
+      <string>施工概览</string>
+     </property>
+     <layout class="QVBoxLayout" name="overviewLayout">
+      <property name="spacing">
+       <number>8</number>
+      </property>
+      <item>
+       <widget class="QLabel" name="geoStressStatusLabel">
+        <property name="text">
+         <string>地应力：未计算</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="stageSummaryLabel">
+        <property name="text">
+         <string>施工阶段：待统计</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="caveOverviewFooterLabel">
+        <property name="text">
+         <string/>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="openOverviewTabButton">
+        <property name="text">
+         <string>查看施工阶段总览（下方窗口）</string>
+        </property>
+        <property name="minimumHeight">
+         <number>32</number>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <spacer name="bottomSpacer">
      <property name="orientation">
       <enum>Qt::Vertical</enum>
      </property>
      <property name="sizeHint" stdset="0">
       <size>
        <width>20</width>
-       <height>40</height>
+       <height>20</height>
       </size>
      </property>
     </spacer>

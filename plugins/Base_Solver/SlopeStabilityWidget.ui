@@ -124,7 +124,7 @@
   </sizepolicy>
  </property>
                     <property name="text">
-                      <string>重力加速度 X</string>
+                      <string>重力加速度 X (m/s²)</string>
                     </property>
                     <property name="wordWrap">
                       <bool>false</bool>
@@ -503,7 +503,7 @@
   </sizepolicy>
  </property>
                     <property name="text">
-                      <string>重力加速度 Y</string>
+                      <string>重力加速度 Y (m/s²)</string>
                     </property>
                    <property name="wordWrap">
   <bool>false</bool>
@@ -532,7 +532,7 @@
   </sizepolicy>
  </property>
                     <property name="text">
-                      <string>重力加速度 Z</string>
+                      <string>重力加速度 Z (m/s²)</string>
                     </property>
                    <property name="wordWrap">
   <bool>false</bool>
@@ -570,7 +570,7 @@
   </sizepolicy>
  </property>
                     <property name="text">
-                      <string>时程计算步长</string>
+                      <string>时程计算步长 (s)</string>
                     </property>
                     <property name="wordWrap">
                       <bool>false</bool>
@@ -599,7 +599,7 @@
   </sizepolicy>
  </property>
                     <property name="text">
-                      <string>计算起始时刻</string>
+                      <string>计算起始时刻 (s)</string>
                     </property>
                     <property name="wordWrap">
                       <bool>false</bool>
@@ -628,7 +628,7 @@
   </sizepolicy>
  </property>
                     <property name="text">
-                      <string>计算终止时刻</string>
+                      <string>计算终止时刻 (s)</string>
                     </property>
                     <property name="wordWrap">
                       <bool>false</bool>

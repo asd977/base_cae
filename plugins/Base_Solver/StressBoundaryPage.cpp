@@ -22,6 +22,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QLabel>
 #include <QPushButton>
 #include <QSet>
 #include <QSignalBlocker>
@@ -324,14 +325,73 @@ QVector<StressBoundaryPage::EdgeRow> collectRowsFromFaces(GridKind kind, const Q
         row.ke1 = elemIdArr ? int(elemIdArr->GetTuple1(cellId)) : int(cellId + 1);
         row.ke2 = 0;
         const int cornerCount = std::min<int>(ids->GetNumberOfIds(), 4);
+        vtkIdType cornerPids[4] = {-1, -1, -1, -1};
+        for (int k = 0; k < cornerCount; ++k)
+            cornerPids[k] = ids->GetId(k);
+
+        // 保证三维实体面的节点绕序满足 (P2-P1)x(P3-P1) 指向单元外部，
+        // 以便求解器 FREEFTVECT 施加 PL(1)=-PCON 时水压始终压向单元内部。
+        if (cell->GetCellDimension() == 3 && cornerCount >= 3)
+        {
+            double cellCenter[3] = {0.0, 0.0, 0.0};
+            const vtkIdType nCellPts = cell->GetNumberOfPoints();
+            for (vtkIdType pi = 0; pi < nCellPts; ++pi)
+            {
+                double pt[3] = {0.0, 0.0, 0.0};
+                grid->GetPoint(cell->GetPointId(pi), pt);
+                cellCenter[0] += pt[0];
+                cellCenter[1] += pt[1];
+                cellCenter[2] += pt[2];
+            }
+            if (nCellPts > 0)
+            {
+                cellCenter[0] /= double(nCellPts);
+                cellCenter[1] /= double(nCellPts);
+                cellCenter[2] /= double(nCellPts);
+            }
+
+            double p0[3], p1[3], p2[3];
+            grid->GetPoint(cornerPids[0], p0);
+            grid->GetPoint(cornerPids[1], p1);
+            grid->GetPoint(cornerPids[2], p2);
+            double faceCenter[3] = {0.0, 0.0, 0.0};
+            for (int k = 0; k < cornerCount; ++k)
+            {
+                double pt[3] = {0.0, 0.0, 0.0};
+                grid->GetPoint(cornerPids[k], pt);
+                faceCenter[0] += pt[0];
+                faceCenter[1] += pt[1];
+                faceCenter[2] += pt[2];
+            }
+            faceCenter[0] /= double(cornerCount);
+            faceCenter[1] /= double(cornerCount);
+            faceCenter[2] /= double(cornerCount);
+
+            const double sx = p1[0] - p0[0], sy = p1[1] - p0[1], sz = p1[2] - p0[2];
+            const double tx = p2[0] - p0[0], ty = p2[1] - p0[1], tz = p2[2] - p0[2];
+            const double nx = sy * tz - sz * ty;
+            const double ny = sz * tx - sx * tz;
+            const double nz = sx * ty - sy * tx;
+            const double dot = nx * (faceCenter[0] - cellCenter[0])
+                             + ny * (faceCenter[1] - cellCenter[1])
+                             + nz * (faceCenter[2] - cellCenter[2]);
+            if (dot < 0.0)
+            {
+                if (cornerCount == 4)
+                    std::swap(cornerPids[1], cornerPids[3]);
+                else
+                    std::swap(cornerPids[1], cornerPids[2]);
+            }
+        }
+
         if (cornerCount >= 1)
-            row.jd1 = int(nodeIdArr->GetTuple1(ids->GetId(0)));
+            row.jd1 = int(nodeIdArr->GetTuple1(cornerPids[0]));
         if (cornerCount >= 2)
-            row.jd2 = int(nodeIdArr->GetTuple1(ids->GetId(1)));
+            row.jd2 = int(nodeIdArr->GetTuple1(cornerPids[1]));
         if (cornerCount >= 3)
-            row.jd3 = int(nodeIdArr->GetTuple1(ids->GetId(2)));
+            row.jd3 = int(nodeIdArr->GetTuple1(cornerPids[2]));
         if (cornerCount >= 4)
-            row.jd4 = int(nodeIdArr->GetTuple1(ids->GetId(3)));
+            row.jd4 = int(nodeIdArr->GetTuple1(cornerPids[3]));
         else if (cornerCount == 3)
             row.jd4 = row.jd3;
         rows.push_back(row);
@@ -478,6 +538,108 @@ bool StressBoundaryPage::isFacePickMode() const
     return currentPickMode() == PickMode::Face;
 }
 
+void StressBoundaryPage::setAutoDetectAction(const QString& buttonText,
+                                             AutoDetectCallback callback)
+{
+    m_autoDetectCallback = std::move(callback);
+    if (!m_autoDetectCallback)
+    {
+        if (m_btnAutoDetect)
+            m_btnAutoDetect->hide();
+        if (m_autoDetectStatusLabel)
+            m_autoDetectStatusLabel->hide();
+        return;
+    }
+
+    if (!m_btnAutoDetect)
+    {
+        m_btnAutoDetect = new QPushButton(buttonText, this);
+        m_btnAutoDetect->setObjectName(QStringLiteral("btnAutoDetectBoundary"));
+        m_btnAutoDetect->setToolTip(
+            QStringLiteral("根据衬砌再生材料、开挖体与围岩的网格接触面自动提取受水边界，提取后可在三维视图中核对或局部微调。"));
+        m_autoDetectStatusLabel = new QLabel(this);
+        m_autoDetectStatusLabel->setObjectName(QStringLiteral("labelAutoDetectStatus"));
+        m_autoDetectStatusLabel->setWordWrap(true);
+        m_autoDetectStatusLabel->hide();
+
+        if (ui && ui->contentLayout)
+        {
+            const int infoIdx = ui->contentLayout->indexOf(ui->groupBoxInfo);
+            const int insertAt = infoIdx >= 0 ? infoIdx : ui->contentLayout->count();
+            ui->contentLayout->insertWidget(insertAt, m_btnAutoDetect);
+            ui->contentLayout->insertWidget(insertAt + 1, m_autoDetectStatusLabel);
+        }
+        connect(m_btnAutoDetect, &QPushButton::clicked, this,
+                [this]()
+                {
+                    QString msg;
+                    const bool ok = runAutoDetect(&msg);
+                    if (m_autoDetectStatusLabel)
+                    {
+                        m_autoDetectStatusLabel->setText(msg);
+                        m_autoDetectStatusLabel->setVisible(!msg.trimmed().isEmpty());
+                        m_autoDetectStatusLabel->setStyleSheet(
+                            ok ? QStringLiteral("color: #1f7a3e;")
+                               : QStringLiteral("color: #c26400;"));
+                    }
+                });
+    }
+    else
+    {
+        m_btnAutoDetect->setText(buttonText);
+        m_btnAutoDetect->show();
+    }
+}
+
+void StressBoundaryPage::replaceSelectedKeys(const QVector<vtkIdType>& keys)
+{
+    PickManager& pm = PickManager::instance();
+    pm.updateStructure();
+    const PickMode mode = currentPickMode();
+    pm.clearPreviewSelection(pickDomain(), m_uuid, mode);
+    if (mode == PickMode::Face)
+    {
+        pm.setSelectedFaceKeys(pickDomain(), m_uuid, GridKind::Line, {}, true);
+        pm.setSelectedFaceKeys(pickDomain(), m_uuid, GridKind::Solid, keys, true);
+    }
+    else
+    {
+        pm.setSelectedEdgeKeys(pickDomain(), m_uuid, GridKind::Line, {}, true);
+        pm.setSelectedEdgeKeys(pickDomain(), m_uuid, GridKind::Solid, keys, true);
+    }
+    updateSelectionSummary();
+}
+
+bool StressBoundaryPage::runAutoDetect(QString* message)
+{
+    if (!m_autoDetectCallback)
+    {
+        if (message)
+            *message = QStringLiteral("当前边界不支持自动识别。");
+        return false;
+    }
+
+    QVector<vtkIdType> keys;
+    QString msg;
+    const bool ok = m_autoDetectCallback(keys, &msg);
+    if (ok && !keys.isEmpty())
+    {
+        replaceSelectedKeys(keys);
+        if (m_autoDetectStatusLabel)
+        {
+            m_autoDetectStatusLabel->setText(msg);
+            m_autoDetectStatusLabel->setVisible(!msg.trimmed().isEmpty());
+            m_autoDetectStatusLabel->setStyleSheet(QStringLiteral("color: #1f7a3e;"));
+        }
+        if (message)
+            *message = msg;
+        return true;
+    }
+    if (message)
+        *message = msg;
+    return false;
+}
+
 void StressBoundaryPage::updateSelectionSummary()
 {
     const int count = selectionCount();
@@ -594,6 +756,11 @@ void StressBoundaryPage::onClearClicked()
 {
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
     PickManager::instance().clearSelection(pickDomain(), m_uuid, currentPickMode());
+    if (m_autoDetectStatusLabel)
+    {
+        m_autoDetectStatusLabel->clear();
+        m_autoDetectStatusLabel->hide();
+    }
     updateSelectionSummary();
 }
 
@@ -609,7 +776,7 @@ void StressBoundaryPage::setupBatchGroupCombo()
             : QStringLiteral("勾选“开启点选”后单击选边，或 Shift 拖拽框选、Ctrl 拖拽取消；也可按边界分组添加。"));
     ui->labelPickHint->setWordWrap(true);
     ui->labelPickHint->setProperty("secondary", true);
-    ui->btnClear->setText(selectFaces ? QStringLiteral("清空选面") : QStringLiteral("清空选边"));
+    ui->btnClear->setText(QStringLiteral("清空选区"));
 
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshSvc)

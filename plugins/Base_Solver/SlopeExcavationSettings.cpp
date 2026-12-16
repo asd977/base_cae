@@ -36,15 +36,6 @@ SlopeExcavationSettings::SlopeExcavationSettings(QWidget* parent) : QWidget(pare
     content->setContentsMargins(0, 2, 0, 0);
     content->setSpacing(6);
 
-    auto* hint = new QLabel(
-        QStringLiteral("施工流程：1. 先在“地应力回归分析”中计算初始地应力 → "
-                       "2. 在左侧工程树中依次设置各“开挖级”选区 → "
-                       "3. 如需加固则配置“开挖面加固” → 4. 点击下方“数值法计算”。"),
-        m_content);
-    hint->setWordWrap(true);
-    hint->setProperty("secondary", true);
-    content->addWidget(hint);
-
     auto* form = new QFormLayout();
     form->setContentsMargins(0, 0, 0, 0);
     form->setHorizontalSpacing(8);
@@ -274,12 +265,10 @@ void SlopeExcavationSettings::refreshSummary()
 
     if (count == 0)
     {
-        m_summaryLabel->setText(QStringLiteral("尚未添加开挖级，请点击“新增开挖级”。"));
+        m_summaryLabel->setText(QStringLiteral("尚未添加开挖级"));
         return;
     }
-    m_summaryLabel->setText(
-        QStringLiteral("已配置 %1 个开挖级（请在左侧工程树中点击对应“开挖级”节点选择开挖区域）。")
-            .arg(count));
+    m_summaryLabel->setText(QStringLiteral("已配置 %1 个开挖级").arg(count));
 }
 
 void SlopeExcavationSettings::updateState()

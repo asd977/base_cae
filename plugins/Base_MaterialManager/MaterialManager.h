@@ -54,6 +54,13 @@ class MaterialManager : public QObject, public MaterialManagerService
     bool assignGroupToMaterial(const QString& entryId, const DomainKey& groupKey,
                                QString* message = nullptr) override;
     QString assignedMaterialLabelForGroup(const DomainKey& groupKey) const override;
+    QMap<int, RockMaterialInfo> rockMaterialInfos() const override;
+    void focusMaterialEntry(const QString& entryId) override;
+    QVector<QPair<int, QString>> motherRockOptions(const QString& excludeEntryId = QString()) const;
+    QVector<const MaterialEntry*> projectEntriesForModel(const QString& modelKey) const;
+    QString deriveRockMaterial(const QString& sourceEntryId, int excavationState);
+    QStringList dependentMaterialNamesForMother(const QString& motherEntryId) const;
+    void syncUndergroundRockHierarchy();
     bool compileMaterialGroupsToMesh(QString* conflictSummary = nullptr);
     bool promoteGroupPriority(const QString& entryId, const DomainKey& groupKey,
                               QString* message = nullptr);
@@ -143,6 +150,8 @@ class MaterialManager : public QObject, public MaterialManagerService
     void ensureEntryIds();
     void normalizeMaterialNames();
     void rebuildProjectTree();
+    void reparentUndergroundRockTreeItems();
+    QString formatEntryTreeLabel(const MaterialModel* model, const MaterialEntry* entry) const;
     void clearProjectTree();
     void clearEntryProjectState(const QString& entryId);
     // 原 highlightMatypes 扩展为 3 态输入（Selected / Preview / PreDelete）

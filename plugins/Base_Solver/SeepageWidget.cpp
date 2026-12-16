@@ -754,5 +754,5 @@ void SeepageWidget::setComputing(bool computing)
 {
     ui->btnCompute->setProperty("computing", computing);
     ui->btnCompute->setText(computing ? QStringLiteral("停止计算")
-                                      : QStringLiteral("数值法计算"));
+                                      : QStringLiteral("开始计算"));
 }

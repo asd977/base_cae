@@ -9,10 +9,12 @@
 #include <QPointer>
 #include <QPair>
 #include <QMap>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 #include <functional>
+#include <vtkType.h>
 
 class CaveSupportComputationPage;
 class CaveExcavationBodyPage;
@@ -25,6 +27,9 @@ class DamDynamicAnalysisPage;
 class FillStorageCyclePage;
 class GeneralStaticWidget;
 class SlopeStabilityWidget;
+class StressBoundaryPage;
+class QTreeWidget;
+class QTreeWidgetItem;
 class QWidget;
 
 class Solver : public QObject, public SolverService
@@ -66,6 +71,11 @@ class Solver : public QObject, public SolverService
     void initTreeMenu();
     void setupNodeRole(ProjectNode* node, const QString& kind) const;
     void connectCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const;
+    void refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const;
+    void highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const;
+    void clearCaveStageHighlight(bool renderNow = true) const;
+    void ensureTreeSelectionObserver() const;
+    void onTreeCurrentItemChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
     ProjectNode* findChildByPageType(ProjectNode* parent, const QString& pageType) const;
     bool canDeleteNode(ProjectNode* node) const;
     void moveNodeByUuid(const QString& uuid, int direction);
@@ -90,6 +100,11 @@ class Solver : public QObject, public SolverService
     bool prepareDamSeepageFiles(FillStorageCyclePage* cyclePage, int cycleIndex,
                                 const QString& projectDir, QString* errorMessage) const;
     void syncCaveSupportConditionalNodes(ProjectNode* supportNode) const;
+    void bindCaveLiningAutoDetect(ProjectNode* supportNode, StressBoundaryPage* page,
+                                  bool innerBoundary) const;
+    bool detectCaveLiningBoundaryKeys(ProjectNode* supportNode, bool innerBoundary,
+                                      QVector<vtkIdType>& outKeys, QString* message) const;
+    void autoDetectEmptyLiningBoundaries(ProjectNode* supportNode) const;
     void updateBoundaryNodeStatus(ProjectNode* node, int selectionCount, bool enabled = true,
                                   const QString& disabledReason = {}) const;
     int countFillStorageCycles(ProjectNode* analysisNode) const;
@@ -151,10 +166,6 @@ class Solver : public QObject, public SolverService
     void setConditionalNodeVisibility(ProjectNode* node, bool enabled) const;
     ProjectNode* resolveOrCreateAnalysisNode(const QString& kind,
                                              const std::function<void()>& createAction);
-    void openAnalysisChildByShortcut(const QString& analysisKind,
-                                     const std::function<void()>& createAction,
-                                     const QString& childPageType,
-                                     const QString& hiddenHint);
     void addStaticLoadNode(ProjectNode* analysisNode, const QString& kind, bool setCurrent);
     void syncGeneralStaticLoadSummary(ProjectNode* analysisNode) const;
 
@@ -181,7 +192,10 @@ class Solver : public QObject, public SolverService
     int m_batchFailed{0};
     bool m_batchActive{false};
     bool m_batchDispatching{false};
-    bool exportInouseDatFile();
+    mutable QPointer<CaveExcavationWidget> m_activeCaveOverviewPage;
+    mutable QString m_activeCaveOverviewUuid;
+    mutable QPointer<QTreeWidget> m_observedTree;
+    bool exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells = {});
     bool exportMaMaskDatFile();
     bool exportKetraceDatFile();
     bool exportJdtraceDatFile();

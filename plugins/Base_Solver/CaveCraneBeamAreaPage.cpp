@@ -401,10 +401,12 @@ QVector<int> CaveCraneBeamAreaPage::availableGroupIds()
         return ids;
     const QString category = selectionGroupCategory();
     const int dim = domainDimension();
+    const bool isMatype = category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0;
     for (const MeshTagSet& set : meshService->domainTagSets())
     {
         if (set.key.category.compare(category, Qt::CaseInsensitive) == 0
             && set.key.dim == dim && set.key.id != 0
+            && !(isMatype && set.key.id == 1)
             && !meshService->cellIdsOfTag(set.key).isEmpty())
             ids.push_back(set.key.id);
     }
@@ -495,10 +497,55 @@ void CaveCraneBeamAreaPage::refreshSelectedGroupList()
     m_groupList->clear();
     QList<int> ids = selectedGroups().values();
     std::sort(ids.begin(), ids.end());
+
+    const bool isMatype =
+        selectionGroupCategory().compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0;
+    QMap<int, RockMaterialInfo> rockInfos;
+    if (isMatype)
+    {
+        if (auto* materialService =
+                ServiceRegistry::instance().getService<MaterialManagerService>())
+        {
+            rockInfos = materialService->rockMaterialInfos();
+        }
+    }
+
     for (int id : ids)
     {
-        auto* item = new QListWidgetItem(groupDisplayText(id), m_groupList);
+        QString text = groupDisplayText(id);
+        bool warning = false;
+        if (isMatype && rockInfos.contains(id))
+        {
+            const RockMaterialInfo& info = rockInfos[id];
+            if (info.hasExcavationState)
+            {
+                if (info.excavationState == 1)
+                {
+                    text += QStringLiteral("（再生材料）");
+                }
+                else if (info.excavationState == 0)
+                {
+                    text += QStringLiteral("（当前：普通围岩，需改为再生材料）");
+                    warning = true;
+                }
+                else if (info.excavationState == -1)
+                {
+                    text += QStringLiteral("（当前：开挖岩类，需改为再生材料）");
+                    warning = true;
+                }
+                else
+                {
+                    text += QStringLiteral("（当前：状态 %1，需改为再生材料）")
+                                .arg(info.excavationState);
+                    warning = true;
+                }
+            }
+        }
+        auto* item = new QListWidgetItem(text, m_groupList);
         item->setData(Qt::UserRole, id);
+        item->setToolTip(text);
+        if (warning)
+            item->setForeground(QColor(QStringLiteral("#c26400")));
     }
 }
 
@@ -548,6 +595,18 @@ QString CaveCraneBeamAreaPage::selectionGroupCategory()
     auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!meshService)
         return QStringLiteral("MATYPE");
+    // MASET_DCL.DAT 按材料分区编号（MATYPE）控制吊车梁，优先提供材料分区列表；
+    // 即使导入的 IIIN.DAT 网格带有 LAYER 分层标签，也不能强制按 LAYER 选吊车梁。
+    const int dim = domainDimension();
+    for (const MeshTagSet& set : meshService->domainTagSets())
+    {
+        if (set.key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0
+            && set.key.dim == dim && set.key.id > 1
+            && !meshService->cellIdsOfTag(set.key).isEmpty())
+        {
+            return QStringLiteral("MATYPE");
+        }
+    }
     const QString category = meshService->domainCategoryForUse(MeshDomainUse::ExcavationRegion);
     return category.isEmpty() ? QStringLiteral("MATYPE") : category;
 }

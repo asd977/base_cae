@@ -545,7 +545,7 @@
        <item>
         <widget class="QPushButton" name="btnClear">
          <property name="text">
-          <string>清除选择</string>
+          <string>清空选区</string>
          </property>
         </widget>
        </item>

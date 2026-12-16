@@ -9,6 +9,18 @@
 #include <services/MeshModuleControllerService.h>
 class BasePage;
 
+struct RockMaterialInfo
+{
+    int matype = 0;
+    QString entryId;
+    QString name;
+    QString modelKey;
+    int excavationState = 0; // CONMAT(:,100): 0 原岩, -1 开挖, 1 再生
+    bool hasExcavationState = false;
+    int motherMatype = 0;    // CONMAT(:,84)
+    double modulusGpa = 0.0;
+};
+
 struct MaterialManagerService
 {
     virtual ~MaterialManagerService()
@@ -57,6 +69,8 @@ struct MaterialManagerService
         Q_UNUSED(groupKey);
         return QString();
     }
+    virtual QMap<int, RockMaterialInfo> rockMaterialInfos() const { return {}; }
+    virtual void focusMaterialEntry(const QString& entryId) { Q_UNUSED(entryId); }
 };
 
 #endif // MATERIALMANAGERSERVICE_H

@@ -190,8 +190,7 @@ void GeneralStaticWidget::setLoadSummary(const QStringList& loadTitles)
         return;
     if (loadTitles.isEmpty())
     {
-        m_loadSummaryLabel->setText(
-            QStringLiteral("当前工况尚未添加荷载；位移约束与模型树顶层共用，外部荷载请从下方或右键本节点添加。"));
+        m_loadSummaryLabel->setText(QStringLiteral("当前工况尚未添加荷载"));
         return;
     }
     QStringList preview = loadTitles.mid(0, 6);

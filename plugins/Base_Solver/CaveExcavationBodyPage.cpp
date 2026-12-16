@@ -84,7 +84,7 @@ CaveExcavationBodyPage::CaveExcavationBodyPage(QWidget* parent)
     m_viewPickCheck->setChecked(m_viewPickEnabled);
     m_viewPickCheck->setToolTip(QStringLiteral("勾选后点击视图中的开挖区域可定位对应分组；"
         "点击“添加到当前”后才正式加入开挖范围，按 Esc 暂停点选。"));
-    ui->gridLayout->addWidget(m_viewPickCheck, 1, 0, 1, 4);
+    ui->gridLayout->addWidget(m_viewPickCheck, 2, 0, 1, 3);
     connect(m_viewPickCheck, &QCheckBox::toggled, this, [this](bool enabled)
     {
         m_viewPickEnabled = enabled;
@@ -376,6 +376,14 @@ void CaveExcavationBodyPage::setEarlierStageElementOwners(
     if (m_earlierStageByElem == earlierStageByElem)
         return;
     m_earlierStageByElem = earlierStageByElem;
+    refreshSelectedGroupList();
+}
+
+void CaveExcavationBodyPage::setCraneBeamElementIds(const QSet<int>& craneBeamElemIds)
+{
+    if (m_craneBeamElementIds == craneBeamElemIds)
+        return;
+    m_craneBeamElementIds = craneBeamElemIds;
     refreshSelectedGroupList();
 }
 
@@ -988,6 +996,29 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
         return a.id < b.id;
     });
 
+    QMap<int, RockMaterialInfo> rockInfos;
+    if (auto* materialService =
+            ServiceRegistry::instance().getService<MaterialManagerService>())
+    {
+        rockInfos = materialService->rockMaterialInfos();
+    }
+    vtkUnstructuredGrid* matGrid = nullptr;
+    vtkDataArray* matArr = nullptr;
+    vtkDataArray* elemIdArr = nullptr;
+    if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+    {
+        matGrid = meshSvc->getVtkUnstructuredGrid();
+        if (!matGrid)
+            matGrid = meshSvc->getVtkUnstructuredGridSolid();
+    }
+    if (!matGrid)
+        matGrid = PickManager::instance().solidGrid();
+    if (matGrid && matGrid->GetCellData())
+    {
+        matArr = matGrid->GetCellData()->GetArray("MATYPE");
+        elemIdArr = matGrid->GetCellData()->GetArray("elem_id");
+    }
+
     for (const DomainKey& key : keys)
     {
         QString text = domainKeyDisplayText(key).trimmed();
@@ -1001,17 +1032,32 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
                 text = m_groupCombo->itemText(index);
         }
 
+        bool materialWarning = false;
         if (key.category.compare(QStringLiteral("Selection"), Qt::CaseInsensitive) == 0 &&
             staleSelectionIds.contains(key.id))
         {
             text += QStringLiteral("（⚠️ 网格重划后已失效，请重新圈选）");
+            materialWarning = true;
         }
         else
         {
-            QVector<int> elemIds = elementIdsFromCells(domainKeyCellIds(key));
-            std::sort(elemIds.begin(), elemIds.end());
-            elemIds.erase(std::unique(elemIds.begin(), elemIds.end()), elemIds.end());
-            if (!elemIds.isEmpty())
+            const QVector<vtkIdType> cells = domainKeyCellIds(key);
+            QVector<int> allElemIds = elementIdsFromCells(cells);
+            std::sort(allElemIds.begin(), allElemIds.end());
+            allElemIds.erase(std::unique(allElemIds.begin(), allElemIds.end()), allElemIds.end());
+
+            QVector<int> elemIds;
+            elemIds.reserve(allElemIds.size());
+            int craneOverlapCount = 0;
+            for (int eid : allElemIds)
+            {
+                if (m_craneBeamElementIds.contains(eid))
+                    ++craneOverlapCount;
+                else
+                    elemIds.push_back(eid);
+            }
+
+            if (!allElemIds.isEmpty())
             {
                 int earlierCount = 0;
                 QSet<QString> earlierStages;
@@ -1024,7 +1070,13 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
                         earlierStages.insert(owner);
                     }
                 }
-                if (earlierCount > 0)
+                if (elemIds.isEmpty() && craneOverlapCount > 0)
+                {
+                    text += QStringLiteral("（%1 单元，全部属于吊车梁区域，本级无有效开挖单元）")
+                                .arg(allElemIds.size());
+                    materialWarning = true;
+                }
+                else if (earlierCount > 0)
                 {
                     QStringList owners = earlierStages.values();
                     std::sort(owners.begin(), owners.end());
@@ -1034,9 +1086,77 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
                                 .arg(earlierCount)
                                 .arg(owners.join(QStringLiteral("、")));
                 }
+                else if (craneOverlapCount > 0)
+                {
+                    text += QStringLiteral("（有效开挖 %1 单元，另含吊车梁 %2 单元计算时自动排除）")
+                                .arg(elemIds.size())
+                                .arg(craneOverlapCount);
+                }
                 else
                 {
                     text += QStringLiteral("（%1 单元）").arg(elemIds.size());
+                }
+            }
+
+            // 仅检查实际参与开挖的单元（自动跳过已划入吊车梁区域的单元），避免对吊车梁再生材料误报“不可开挖”
+            if (!rockInfos.isEmpty() && (!elemIds.isEmpty() || allElemIds.isEmpty()))
+            {
+                QSet<int> matIds;
+                if (matArr && matGrid && !cells.isEmpty())
+                {
+                    for (vtkIdType cid : cells)
+                    {
+                        if (cid < 0 || cid >= matGrid->GetNumberOfCells())
+                            continue;
+                        const int eid = elemIdArr
+                            ? static_cast<int>(elemIdArr->GetTuple1(cid))
+                            : static_cast<int>(cid + 1);
+                        if (m_craneBeamElementIds.contains(eid))
+                            continue;
+                        matIds.insert(static_cast<int>(matArr->GetTuple1(cid)));
+                    }
+                }
+                else if (key.category.compare(QStringLiteral("MATYPE"), Qt::CaseInsensitive) == 0 ||
+                         key.category.compare(QLatin1String(kOriginalMatypeCategory), Qt::CaseInsensitive) == 0)
+                {
+                    matIds.insert(key.id);
+                }
+                QStringList rebornIds;
+                QStringList origIds;
+                QStringList legacyIds;
+                for (int mid : matIds)
+                {
+                    if (!rockInfos.contains(mid))
+                        continue;
+                    const RockMaterialInfo& info = rockInfos[mid];
+                    if (!info.hasExcavationState)
+                        continue;
+                    if (info.excavationState == 1)
+                        rebornIds << QString::number(mid);
+                    else if (info.excavationState == 0)
+                        origIds << QString::number(mid);
+                    else if (info.excavationState != -1)
+                        legacyIds << QString::number(mid);
+                }
+                rebornIds.sort();
+                origIds.sort();
+                legacyIds.sort();
+                if (!rebornIds.isEmpty())
+                {
+                    text += QStringLiteral(" [含再生材料 %1，不可开挖]")
+                                .arg(rebornIds.join(QStringLiteral("、")));
+                    materialWarning = true;
+                }
+                else if (!legacyIds.isEmpty())
+                {
+                    text += QStringLiteral(" [材料 %1 状态异常，需设为开挖岩类]")
+                                .arg(legacyIds.join(QStringLiteral("、")));
+                    materialWarning = true;
+                }
+                else if (!origIds.isEmpty())
+                {
+                    text += QStringLiteral(" [当前为普通围岩，加固计算需改为开挖岩类]");
+                    materialWarning = true;
                 }
             }
         }
@@ -1044,6 +1164,8 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
         auto* item = new QListWidgetItem(text, m_groupList);
         item->setData(Qt::UserRole, enc);
         item->setToolTip(text);
+        if (materialWarning)
+            item->setForeground(QColor(QStringLiteral("#c26400")));
     }
 }
 

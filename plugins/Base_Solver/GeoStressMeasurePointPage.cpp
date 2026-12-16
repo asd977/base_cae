@@ -1,17 +1,25 @@
 #include "GeoStressMeasurePointPage.h"
 
+#include <PickManager.h>
 #include <PublicConstants.h>
 #include <PublicVariables.h>
-#include <vtkDataArray.h>
-#include <vtkPointData.h>
+#include <ServiceRegistry.h>
+#include <services/VisualWidgetService.h>
+
+#include <vtkActor.h>
+#include <vtkCellArray.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkProperty.h>
+#include <vtkSmartPointer.h>
 #include <vtkUnstructuredGrid.h>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
-#include <limits>
 
 #include <QAbstractItemView>
-#include <QCheckBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QHeaderView>
@@ -21,17 +29,20 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTextStream>
 
+#include "SolverUiLayoutHelper.h"
 #include "ui_GeoStressMeasurePointPage.h"
 
-#include "SolverUiLayoutHelper.h"
 namespace
 {
 constexpr int kMaximumMeasurePoints = 100;
+constexpr double kCoordMatchTolerance = 1.0e-9;
 
 QString valueOrZero(const QString& text)
 {
@@ -57,7 +68,7 @@ bool isNumericRow(const QStringList& values, int count)
     }
     return true;
 }
-}
+} // namespace
 
 GeoStressMeasurePointPage::GeoStressMeasurePointPage(QWidget* parent)
     : BasePage("GeoStressRegressionMeasurePoint"), ui(new Ui::GeoStressMeasurePointPage)
@@ -65,28 +76,26 @@ GeoStressMeasurePointPage::GeoStressMeasurePointPage(QWidget* parent)
     Q_UNUSED(parent);
     ui->setupUi(this);
     SolverUiLayoutHelper::polishPage(this);
-    ui->dataGroup->setTitle(QStringLiteral("实测地应力数据（MPa，压正拉负，最多 100 个）"));
 
-    ui->measureTable->setHorizontalHeaderLabels(QStringList() << "点号" << "XP" << "YP" << "ZP" << "SGX"
-                                             << "SGY" << "SGZ" << "TXY" << "TYZ" << "TZX"
-                                             << "pid");
-    ui->measureTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    ui->measureTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    ui->measureTable->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed |
-                             QAbstractItemView::SelectedClicked);
-    ui->measureTable->horizontalHeader()->setStretchLastSection(false);
-    ui->measureTable->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    ui->measureTable->horizontalHeader()->setSectionResizeMode(ColX, QHeaderView::Stretch);
-    ui->measureTable->horizontalHeader()->setSectionResizeMode(ColY, QHeaderView::Stretch);
-    ui->measureTable->setColumnHidden(ColPid, true);
+    // 表格作为页面主工作区，随设置栏高度自适应伸展，不再被 280px 硬截断。
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    ui->dataGroup->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    ui->unitInfoLabel->setProperty("role", QStringLiteral("secondary"));
+    ui->countLabel->setProperty("role", QStringLiteral("secondary"));
+    ui->countLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    ui->countLabel->setWordWrap(false);
+
+    configureTableAppearance();
 
     connect(ui->clearButton, &QPushButton::clicked, this, &GeoStressMeasurePointPage::onClearClicked);
     connect(ui->importButton, &QPushButton::clicked, this, &GeoStressMeasurePointPage::onImportClicked);
     connect(ui->addManualRowButton, &QPushButton::clicked, this,
             &GeoStressMeasurePointPage::onAddManualRowClicked);
-    connect(ui->appendSelectedPointsButton, &QPushButton::clicked, this,
-            &GeoStressMeasurePointPage::onAppendSelectedPointsClicked);
     connect(ui->removeRowsButton, &QPushButton::clicked, this, &GeoStressMeasurePointPage::onRemoveRowsClicked);
+    connect(ui->measureTable, &QTableWidget::itemSelectionChanged, this,
+            &GeoStressMeasurePointPage::onTableSelectionChanged);
+    connect(ui->measureTable, &QTableWidget::cellChanged, this,
+            &GeoStressMeasurePointPage::onCellChanged);
 
     SolverUiLayoutHelper::installTableRowContextMenu(
         ui->measureTable,
@@ -104,25 +113,19 @@ GeoStressMeasurePointPage::GeoStressMeasurePointPage(QWidget* parent)
                 values.push_back(duplicate && sourceRow >= 0
                                      && sourceRow < ui->measureTable->rowCount()
                                      ? cellText(sourceRow, column)
-                                     : QString());
+                                     : QStringLiteral("0"));
 
             insertAt = qBound(0, insertAt, ui->measureTable->rowCount());
+            m_suppressCellChanged = true;
             ui->measureTable->insertRow(insertAt);
-            setCellText(insertAt, ColNodeId, values.value(ColNodeId), false);
-            setCellText(insertAt, ColX, duplicate ? values.value(ColX) : QStringLiteral("0"));
-            setCellText(insertAt, ColY, duplicate ? values.value(ColY) : QStringLiteral("0"));
-            setCellText(insertAt, ColZ, duplicate ? values.value(ColZ) : QStringLiteral("0"));
-            setCellText(insertAt, ColSgx, duplicate ? values.value(ColSgx) : QStringLiteral("0"));
-            setCellText(insertAt, ColSgy, duplicate ? values.value(ColSgy) : QStringLiteral("0"));
-            setCellText(insertAt, ColSgz, duplicate ? values.value(ColSgz) : QStringLiteral("0"));
-            setCellText(insertAt, ColTxy, duplicate ? values.value(ColTxy) : QStringLiteral("0"));
-            setCellText(insertAt, ColTyz, duplicate ? values.value(ColTyz) : QStringLiteral("0"));
-            setCellText(insertAt, ColTzx, duplicate ? values.value(ColTzx) : QStringLiteral("0"));
-            setCellText(insertAt, ColPid,
-                        duplicate ? values.value(ColPid) : QStringLiteral("-1"), false);
+            for (int col = 0; col < ColCount; ++col)
+                setCellText(insertAt, col, values.value(col, QStringLiteral("0")));
+            m_suppressCellChanged = false;
+
             applyDimensionUi();
             ui->measureTable->setCurrentCell(insertAt, ColX);
-            syncPickedPointIds();
+            updateSummaryAndButtons();
+            updateViewportMarkers();
         },
         [this](int row)
         {
@@ -132,53 +135,84 @@ GeoStressMeasurePointPage::GeoStressMeasurePointPage(QWidget* parent)
             if (ui->measureTable->rowCount() > 0)
                 ui->measureTable->setCurrentCell(
                     qMin(row, ui->measureTable->rowCount() - 1), ColX);
-            syncPickedPointIds();
+            updateSummaryAndButtons();
+            updateViewportMarkers();
         });
 
-    connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
-            [this](bool on)
-            {
-                PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, on);
-            });
-    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
-            [this](const QString& domain, const QString& uuid, bool enabled)
-            {
-                if (domain == getPageType() && uuid == m_uuid && ui->pickEnableCheckBox &&
-                    ui->pickEnableCheckBox->isChecked() != enabled)
-                {
-                    const QSignalBlocker blocker(ui->pickEnableCheckBox);
-                    ui->pickEnableCheckBox->setChecked(enabled);
-                }
-            });
-
     applyDimensionUi();
+    updateSummaryAndButtons();
 }
 
 GeoStressMeasurePointPage::~GeoStressMeasurePointPage()
 {
+    clearViewportMarkers();
     delete ui;
+}
+
+void GeoStressMeasurePointPage::configureTableAppearance()
+{
+    ui->measureTable->setColumnCount(ColCount);
+    const QStringList headers = {
+        QStringLiteral("X (m)"), QStringLiteral("Y (m)"), QStringLiteral("Z (m)"),
+        QStringLiteral("σx"),    QStringLiteral("σy"),    QStringLiteral("σz"),
+        QStringLiteral("τxy"),   QStringLiteral("τyz"),   QStringLiteral("τzx")};
+    const QStringList tooltips = {
+        QStringLiteral("测点 X 坐标（m），无需与网格节点重合"),
+        QStringLiteral("测点 Y 坐标（m），无需与网格节点重合"),
+        QStringLiteral("测点 Z 坐标（m），无需与网格节点重合"),
+        QStringLiteral("X 方向正应力 σx（MPa，压正拉负）"),
+        QStringLiteral("Y 方向正应力 σy（MPa，压正拉负）"),
+        QStringLiteral("Z 方向正应力 σz（MPa，压正拉负）"),
+        QStringLiteral("XY 剪应力 τxy（MPa）"),
+        QStringLiteral("YZ 剪应力 τyz（MPa）"),
+        QStringLiteral("ZX 剪应力 τzx（MPa）")};
+    ui->measureTable->setHorizontalHeaderLabels(headers);
+    for (int col = 0; col < ColCount; ++col)
+    {
+        if (auto* item = ui->measureTable->horizontalHeaderItem(col))
+            item->setToolTip(tooltips.value(col));
+    }
+
+    ui->measureTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    ui->measureTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    ui->measureTable->setEditTriggers(QAbstractItemView::DoubleClicked
+                                      | QAbstractItemView::EditKeyPressed
+                                      | QAbstractItemView::SelectedClicked);
+    ui->measureTable->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    ui->measureTable->setMinimumHeight(240);
+    ui->measureTable->setMaximumHeight(QWIDGETSIZE_MAX);
+    ui->measureTable->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    ui->measureTable->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+
+    auto* vHeader = ui->measureTable->verticalHeader();
+    vHeader->setVisible(true);
+    vHeader->setDefaultAlignment(Qt::AlignCenter);
+    vHeader->setFixedWidth(34);
+    vHeader->setDefaultSectionSize(28);
+
+    auto* hHeader = ui->measureTable->horizontalHeader();
+    hHeader->setStretchLastSection(false);
+    hHeader->setSectionResizeMode(QHeaderView::Interactive);
+    hHeader->setDefaultAlignment(Qt::AlignCenter);
+    hHeader->setMinimumSectionSize(56);
+
+    const int defaultWidths[ColCount] = {78, 78, 78, 66, 66, 66, 66, 66, 66};
+    for (int col = 0; col < ColCount; ++col)
+        ui->measureTable->setColumnWidth(col, defaultWidths[col]);
 }
 
 void GeoStressMeasurePointPage::beforeLoad()
 {
-    PickManager::instance().updateStructure();
-    PickManager::instance().activate(getPageType(), m_uuid, PickMode::Node);
-    QObject::connect(&PickManager::instance(), &PickManager::nodePicked, this,
-                     &GeoStressMeasurePointPage::onNodePicked, Qt::UniqueConnection);
-    if (ui->pickEnableCheckBox)
-        ui->pickEnableCheckBox->setChecked(false);
-    PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
+    m_isActive = true;
     applyDimensionUi();
-    syncPickedPointIds();
+    updateSummaryAndButtons();
+    updateViewportMarkers();
 }
 
 void GeoStressMeasurePointPage::beforeUnload()
 {
-    PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
-    PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
-    PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
-    QObject::disconnect(&PickManager::instance(), &PickManager::nodePicked, this,
-                        &GeoStressMeasurePointPage::onNodePicked);
+    m_isActive = false;
+    clearViewportMarkers();
 }
 
 QJsonObject GeoStressMeasurePointPage::saveJson()
@@ -188,7 +222,6 @@ QJsonObject GeoStressMeasurePointPage::saveJson()
     for (int row = 0; row < ui->measureTable->rowCount(); ++row)
     {
         QJsonObject item;
-        item["node_id"] = cellText(row, ColNodeId);
         item["x"] = cellText(row, ColX);
         item["y"] = cellText(row, ColY);
         item["z"] = cellText(row, ColZ);
@@ -198,7 +231,6 @@ QJsonObject GeoStressMeasurePointPage::saveJson()
         item["txy"] = cellText(row, ColTxy);
         item["tyz"] = cellText(row, ColTyz);
         item["tzx"] = cellText(row, ColTzx);
-        item["pid"] = cellText(row, ColPid);
         rows.append(item);
     }
     obj["measure_points"] = rows;
@@ -207,39 +239,33 @@ QJsonObject GeoStressMeasurePointPage::saveJson()
 
 void GeoStressMeasurePointPage::loadJson(const QJsonObject& obj)
 {
+    m_suppressCellChanged = true;
     ui->measureTable->setRowCount(0);
     const QJsonArray rows = obj.value("measure_points").toArray();
     for (const auto& value : rows)
     {
         const QJsonObject item = value.toObject();
-        appendRow(item.value("node_id").toString(), item.value("x").toString("0"),
-                  item.value("y").toString("0"), item.value("z").toString("0"),
-                  item.value("sgx").toString("0"), item.value("sgy").toString("0"),
-                  item.value("sgz").toString("0"), item.value("txy").toString("0"),
-                  item.value("tyz").toString("0"), item.value("tzx").toString("0"),
-                  item.value("pid").toString("-1").toLongLong());
+        appendRow(item.value("x").toString("0"), item.value("y").toString("0"),
+                  item.value("z").toString("0"), item.value("sgx").toString("0"),
+                  item.value("sgy").toString("0"), item.value("sgz").toString("0"),
+                  item.value("txy").toString("0"), item.value("tyz").toString("0"),
+                  item.value("tzx").toString("0"));
     }
 
     // 兼容旧工程：旧版本仅保存单个测点字段和 picked_points。
     if (rows.isEmpty() && (obj.contains("sgx") || obj.contains("picked_points")))
     {
-        QString nodeId;
-        vtkIdType pid = -1;
-        const QJsonArray picked = obj.value("picked_points").toArray();
-        if (!picked.isEmpty())
-        {
-            pid = picked.first().toVariant().toLongLong();
-            nodeId = QString::number(pid);
-        }
-        appendRow(nodeId, obj.value("x").toString("0"), obj.value("y").toString("0"),
+        appendRow(obj.value("x").toString("0"), obj.value("y").toString("0"),
                   obj.value("z").toString("0"), obj.value("sgx").toString("0"),
                   obj.value("sgy").toString("0"), obj.value("sgz").toString("0"),
                   obj.value("txy").toString("0"), obj.value("tyz").toString("0"),
-                  obj.value("tzx").toString("0"), pid);
+                  obj.value("tzx").toString("0"));
     }
+    m_suppressCellChanged = false;
 
     applyDimensionUi();
-    syncPickedPointIds();
+    updateSummaryAndButtons();
+    updateViewportMarkers();
 }
 
 GeoStressMeasurePointPage::MeasurePoint GeoStressMeasurePointPage::point() const
@@ -275,22 +301,22 @@ void GeoStressMeasurePointPage::onClearClicked()
     {
         const auto reply = QMessageBox::question(
             this, QStringLiteral("清空实测地应力数据"),
-            QStringLiteral("确定清空当前全部 %1 条实测地应力记录及已选测点吗？")
+            QStringLiteral("确定清空当前全部 %1 个实测地应力点吗？")
                 .arg(ui->measureTable->rowCount()),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (reply != QMessageBox::Yes)
             return;
     }
     ui->measureTable->setRowCount(0);
-    PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Node);
-    PickManager::instance().clearPreviewSelection(getPageType(), m_uuid, PickMode::Node);
+    updateSummaryAndButtons();
+    updateViewportMarkers();
 }
 
 void GeoStressMeasurePointPage::onImportClicked()
 {
     const QString filePath = QFileDialog::getOpenFileName(
-        this, "导入实测地应力数据", QString(),
-        "数据文件 (*.txt *.dat *.csv);;所有文件 (*)");
+        this, QStringLiteral("导入实测地应力数据"), QString(),
+        QStringLiteral("数据文件 (*.txt *.dat *.csv);;所有文件 (*)"));
     if (filePath.trimmed().isEmpty())
         return;
 
@@ -305,6 +331,7 @@ void GeoStressMeasurePointPage::onImportClicked()
     const int beforeRows = ui->measureTable->rowCount();
     QTextStream in(&file);
     bool reachedLimit = false;
+    m_suppressCellChanged = true;
     while (!in.atEnd())
     {
         if (ui->measureTable->rowCount() >= kMaximumMeasurePoints)
@@ -317,7 +344,12 @@ void GeoStressMeasurePointPage::onImportClicked()
             continue;
         appendImportedValues(splitDataLine(line));
     }
-    syncPickedPointIds();
+    m_suppressCellChanged = false;
+
+    applyDimensionUi();
+    updateSummaryAndButtons();
+    updateViewportMarkers();
+
     const int importedRows = ui->measureTable->rowCount() - beforeRows;
     if (importedRows <= 0 && !reachedLimit)
     {
@@ -339,13 +371,31 @@ void GeoStressMeasurePointPage::onAddManualRowClicked()
                                  QStringLiteral("实测地应力点最多允许 100 个。"));
         return;
     }
-    appendRow(QString(), "0", "0", currentDimension() == 3 ? "0" : "0", "0", "0", "0", "0", "0", "0");
+    m_suppressCellChanged = true;
+    const int row = appendRow(QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"),
+                              QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"),
+                              QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"));
+    m_suppressCellChanged = false;
+    if (row >= 0)
+    {
+        ui->measureTable->setCurrentCell(row, ColX);
+        ui->measureTable->scrollToBottom();
+    }
+    updateSummaryAndButtons();
+    updateViewportMarkers();
 }
 
+// 兼容自动化审计脚本按选定节点坐标追加测点；导入与手动录入绝不拟合到网格节点。
 void GeoStressMeasurePointPage::onAppendSelectedPointsClicked()
 {
-    const auto ids = PickManager::instance().getSelectedPointIds(getPageType(), m_uuid, GridKind::Solid);
+    PickManager::instance().updateStructure();
+    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid)
+        return;
+    const auto ids = PickManager::instance().getSelectedPointIds(
+        getPageType(), m_uuid, GridKind::Solid);
     bool reachedLimit = false;
+    m_suppressCellChanged = true;
     for (vtkIdType pid : ids)
     {
         if (ui->measureTable->rowCount() >= kMaximumMeasurePoints)
@@ -353,9 +403,22 @@ void GeoStressMeasurePointPage::onAppendSelectedPointsClicked()
             reachedLimit = true;
             break;
         }
-        appendPointByPid(pid);
+        if (pid < 0 || pid >= grid->GetNumberOfPoints())
+            continue;
+        double xyz[3] = {0.0, 0.0, 0.0};
+        grid->GetPoint(pid, xyz);
+        const double zVal = currentDimension() == 3 ? xyz[2] : 0.0;
+        if (hasCoordinate(xyz[0], xyz[1], zVal))
+            continue;
+        appendRow(QString::number(xyz[0], 'g', 12), QString::number(xyz[1], 'g', 12),
+                  currentDimension() == 3 ? QString::number(xyz[2], 'g', 12) : QStringLiteral("0"),
+                  QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"),
+                  QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"));
     }
-    syncPickedPointIds();
+    m_suppressCellChanged = false;
+    applyDimensionUi();
+    updateSummaryAndButtons();
+    updateViewportMarkers();
     if (reachedLimit)
         QMessageBox::information(this, QStringLiteral("已达到数量上限"),
                                  QStringLiteral("实测地应力点最多允许 100 个。"));
@@ -372,30 +435,22 @@ void GeoStressMeasurePointPage::onRemoveRowsClicked()
     rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
     for (int row : rows)
         ui->measureTable->removeRow(row);
-    syncPickedPointIds();
+    updateSummaryAndButtons();
+    updateViewportMarkers();
 }
 
-void GeoStressMeasurePointPage::onNodePicked(const QString& domain, const QString& activeUuid,
-                                             GridKind, vtkIdType pid, int nodeId, double x,
-                                             double y, double z, const QString&)
+void GeoStressMeasurePointPage::onTableSelectionChanged()
 {
-    if (domain != getPageType() || activeUuid != m_uuid)
+    updateSummaryAndButtons();
+}
+
+void GeoStressMeasurePointPage::onCellChanged(int row, int col)
+{
+    Q_UNUSED(row);
+    if (m_suppressCellChanged)
         return;
-
-    if (ui->measureTable->rowCount() >= kMaximumMeasurePoints)
-    {
-        QMessageBox::information(this, QStringLiteral("已达到数量上限"),
-                                 QStringLiteral("实测地应力点最多允许 100 个。"));
-        return;
-    }
-
-    Q_UNUSED(nodeId);
-    Q_UNUSED(x);
-    Q_UNUSED(y);
-    Q_UNUSED(z);
-
-    appendPointByPid(pid);
-    syncPickedPointIds();
+    if (col == ColX || col == ColY || col == ColZ)
+        updateViewportMarkers();
 }
 
 int GeoStressMeasurePointPage::currentDimension() const
@@ -405,19 +460,108 @@ int GeoStressMeasurePointPage::currentDimension() const
 
 void GeoStressMeasurePointPage::applyDimensionUi()
 {
-    const bool is3D = currentDimension() == 3;
-
     if (!ui->measureTable)
         return;
-    ui->pickGroup->setTitle(QStringLiteral("网格节点选择"));
-    ui->pickHintLabel->setText(
-        QStringLiteral("提示：Shift 框选，Ctrl 取消选择。"));
-    ui->pickEnableCheckBox->setText(QStringLiteral("开启节点点选"));
+    const bool is3D = currentDimension() == 3;
     ui->measureTable->setColumnHidden(ColZ, !is3D);
     ui->measureTable->setColumnHidden(ColSgz, !is3D);
     ui->measureTable->setColumnHidden(ColTyz, !is3D);
     ui->measureTable->setColumnHidden(ColTzx, !is3D);
-    ui->measureTable->setColumnHidden(ColPid, true);
+}
+
+void GeoStressMeasurePointPage::updateSummaryAndButtons()
+{
+    const int count = ui->measureTable ? ui->measureTable->rowCount() : 0;
+    if (ui->countLabel)
+        ui->countLabel->setText(QStringLiteral("%1 / %2").arg(count).arg(kMaximumMeasurePoints));
+    if (ui->removeRowsButton)
+        ui->removeRowsButton->setEnabled(ui->measureTable
+                                         && !ui->measureTable->selectedRanges().isEmpty());
+    if (ui->clearButton)
+        ui->clearButton->setEnabled(count > 0);
+    if (ui->addManualRowButton)
+        ui->addManualRowButton->setEnabled(count < kMaximumMeasurePoints);
+}
+
+QString GeoStressMeasurePointPage::markerActorId() const
+{
+    return QStringLiteral("geostress_measure_points_%1")
+        .arg(m_uuid.isEmpty() ? QStringLiteral("default") : m_uuid);
+}
+
+void GeoStressMeasurePointPage::updateViewportMarkers()
+{
+    if (!m_isActive)
+        return;
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual)
+        return;
+
+    const QString actorId = markerActorId();
+    visual->removeProp(actorId, false);
+
+    const bool is3D = currentDimension() == 3;
+    vtkNew<vtkPoints> vtkPts;
+    vtkNew<vtkCellArray> verts;
+    for (int row = 0; row < ui->measureTable->rowCount(); ++row)
+    {
+        bool okX = false, okY = false, okZ = false;
+        const double x = cellText(row, ColX).toDouble(&okX);
+        const double y = cellText(row, ColY).toDouble(&okY);
+        const double z = is3D ? cellText(row, ColZ).toDouble(&okZ) : 0.0;
+        if (!okX || !okY || (is3D && !okZ))
+            continue;
+        const vtkIdType ptId = vtkPts->InsertNextPoint(x, y, z);
+        verts->InsertNextCell(1, &ptId);
+    }
+
+    if (vtkPts->GetNumberOfPoints() <= 0)
+    {
+        visual->render();
+        return;
+    }
+
+    vtkNew<vtkPolyData> poly;
+    poly->SetPoints(vtkPts);
+    poly->SetVerts(verts);
+
+    auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    mapper->SetInputData(poly);
+
+    auto actor = vtkSmartPointer<vtkActor>::New();
+    actor->SetMapper(mapper);
+    actor->GetProperty()->SetColor(0.91, 0.36, 0.02);
+    actor->GetProperty()->SetPointSize(9.0f);
+    actor->GetProperty()->RenderPointsAsSpheresOn();
+    actor->PickableOff();
+
+    visual->addProp(actorId, actor, QStringLiteral("GeoStressMeasurePoints"),
+                    QStringLiteral("实测地应力点"), false, true);
+}
+
+void GeoStressMeasurePointPage::clearViewportMarkers()
+{
+    if (auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>())
+        visual->removeProp(markerActorId(), true);
+}
+
+bool GeoStressMeasurePointPage::hasCoordinate(double x, double y, double z) const
+{
+    const bool is3D = currentDimension() == 3;
+    for (int row = 0; row < ui->measureTable->rowCount(); ++row)
+    {
+        bool okX = false, okY = false, okZ = false;
+        const double rx = cellText(row, ColX).toDouble(&okX);
+        const double ry = cellText(row, ColY).toDouble(&okY);
+        const double rz = is3D ? cellText(row, ColZ).toDouble(&okZ) : 0.0;
+        if (!okX || !okY || (is3D && !okZ))
+            continue;
+        if (std::abs(rx - x) <= kCoordMatchTolerance
+            && std::abs(ry - y) <= kCoordMatchTolerance
+            && (!is3D || std::abs(rz - z) <= kCoordMatchTolerance))
+            return true;
+    }
+    return false;
 }
 
 bool GeoStressMeasurePointPage::appendImportedValues(const QStringList& values)
@@ -438,98 +582,18 @@ bool GeoStressMeasurePointPage::appendImportedValues(const QStringList& values)
     const QString tyz = dim == 3 ? values.value(i++) : QStringLiteral("0");
     const QString tzx = dim == 3 ? values.value(i++) : QStringLiteral("0");
 
-    QString nodeId;
-    const vtkIdType pid = resolvePointIdByCoordinates(x, y, z, &nodeId);
-    appendRow(nodeId, x, y, z, sgx, sgy, sgz, txy, tyz, tzx, pid);
+    appendRow(x, y, z, sgx, sgy, sgz, txy, tyz, tzx);
     return true;
 }
 
-bool GeoStressMeasurePointPage::appendPointByPid(vtkIdType pid)
-{
-    for (int row = 0; row < ui->measureTable->rowCount(); ++row)
-    {
-        bool ok = false;
-        const qlonglong existingPid = cellText(row, ColPid).toLongLong(&ok);
-        if (ok && existingPid == pid)
-            return false;
-    }
-
-    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
-    if (!grid || pid < 0 || pid >= grid->GetNumberOfPoints())
-        return false;
-
-    double xyz[3] = {0, 0, 0};
-    grid->GetPoint(pid, xyz);
-
-    QString nodeId = QString::number(pid);
-    if (auto* nodeIdArr = vtkDataArray::SafeDownCast(grid->GetPointData()->GetArray("node_id")))
-        nodeId = QString::number(int(nodeIdArr->GetTuple1(pid)));
-
-    appendRow(nodeId, QString::number(xyz[0], 'g', 12), QString::number(xyz[1], 'g', 12),
-              currentDimension() == 3 ? QString::number(xyz[2], 'g', 12) : QStringLiteral("0"),
-              "0", "0", "0", "0", "0", "0", pid);
-    return true;
-}
-
-vtkIdType GeoStressMeasurePointPage::resolvePointIdByCoordinates(const QString& xText,
-                                                                  const QString& yText,
-                                                                  const QString& zText,
-                                                                  QString* nodeId) const
-{
-    if (nodeId)
-        nodeId->clear();
-
-    bool okX = false, okY = false, okZ = false;
-    const double x = xText.toDouble(&okX);
-    const double y = yText.toDouble(&okY);
-    const double z = currentDimension() == 3 ? zText.toDouble(&okZ) : 0.0;
-    if (!okX || !okY || (currentDimension() == 3 && !okZ))
-        return -1;
-
-    PickManager::instance().updateStructure();
-    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
-    if (!grid || grid->GetNumberOfPoints() <= 0)
-        return -1;
-
-    vtkIdType bestPid = -1;
-    double bestDist2 = std::numeric_limits<double>::max();
-    for (vtkIdType pid = 0; pid < grid->GetNumberOfPoints(); ++pid)
-    {
-        double p[3] = {0, 0, 0};
-        grid->GetPoint(pid, p);
-        const double ddx = p[0] - x;
-        const double ddy = p[1] - y;
-        const double ddz = currentDimension() == 3 ? (p[2] - z) : 0.0;
-        const double dist2 = ddx * ddx + ddy * ddy + ddz * ddz;
-        if (dist2 < bestDist2)
-        {
-            bestDist2 = dist2;
-            bestPid = pid;
-        }
-    }
-
-    if (bestPid < 0)
-        return -1;
-
-    if (nodeId)
-    {
-        *nodeId = QString::number(bestPid);
-        if (auto* nodeIdArr = vtkDataArray::SafeDownCast(grid->GetPointData()->GetArray("node_id")))
-            *nodeId = QString::number(int(nodeIdArr->GetTuple1(bestPid)));
-    }
-    return bestPid;
-}
-
-int GeoStressMeasurePointPage::appendRow(const QString& nodeId, const QString& x, const QString& y,
-                                         const QString& z, const QString& sgx, const QString& sgy,
-                                         const QString& sgz, const QString& txy, const QString& tyz,
-                                         const QString& tzx, vtkIdType pid)
+int GeoStressMeasurePointPage::appendRow(const QString& x, const QString& y, const QString& z,
+                                         const QString& sgx, const QString& sgy, const QString& sgz,
+                                         const QString& txy, const QString& tyz, const QString& tzx)
 {
     if (!ui->measureTable || ui->measureTable->rowCount() >= kMaximumMeasurePoints)
         return -1;
     const int row = ui->measureTable->rowCount();
     ui->measureTable->insertRow(row);
-    setCellText(row, ColNodeId, nodeId, false);
     setCellText(row, ColX, x);
     setCellText(row, ColY, y);
     setCellText(row, ColZ, z);
@@ -539,8 +603,6 @@ int GeoStressMeasurePointPage::appendRow(const QString& nodeId, const QString& x
     setCellText(row, ColTxy, txy);
     setCellText(row, ColTyz, tyz);
     setCellText(row, ColTzx, tzx);
-    setCellText(row, ColPid, QString::number(qint64(pid)), false);
-    applyDimensionUi();
     return row;
 }
 
@@ -550,36 +612,9 @@ QString GeoStressMeasurePointPage::cellText(int row, int col) const
     return item ? item->text().trimmed() : QString();
 }
 
-void GeoStressMeasurePointPage::setCellText(int row, int col, const QString& text, bool editable)
+void GeoStressMeasurePointPage::setCellText(int row, int col, const QString& text)
 {
     auto* item = new QTableWidgetItem(text);
-    Qt::ItemFlags flags = item->flags();
-    if (!editable)
-        flags &= ~Qt::ItemIsEditable;
-    item->setFlags(flags);
+    item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
     ui->measureTable->setItem(row, col, item);
-}
-
-void GeoStressMeasurePointPage::syncPickedPointIds()
-{
-    QVector<vtkIdType> ids;
-    for (int row = 0; row < ui->measureTable->rowCount(); ++row)
-    {
-        bool ok = false;
-        qlonglong pid = cellText(row, ColPid).toLongLong(&ok);
-        if (!ok || pid < 0)
-        {
-            QString nodeId;
-            pid = resolvePointIdByCoordinates(cellText(row, ColX), cellText(row, ColY),
-                                              cellText(row, ColZ), &nodeId);
-            if (pid >= 0)
-            {
-                setCellText(row, ColPid, QString::number(pid), false);
-                setCellText(row, ColNodeId, nodeId, false);
-            }
-        }
-        if (pid >= 0)
-            ids.push_back(static_cast<vtkIdType>(pid));
-    }
-    PickManager::instance().setSelectedPointIds(getPageType(), m_uuid, GridKind::Solid, ids, true);
 }

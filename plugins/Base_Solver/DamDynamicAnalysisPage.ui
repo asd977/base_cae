@@ -102,7 +102,7 @@
    <horstretch>0</horstretch>
    <verstretch>0</verstretch>
   </sizepolicy>
- </property><property name="text"><string>计算时步 DT</string></property> <property name="wordWrap">
+ </property><property name="text"><string>计算时步 (s)</string></property> <property name="wordWrap">
   <bool>false</bool>
  </property>
 </widget></item>
@@ -113,7 +113,7 @@
    <horstretch>0</horstretch>
    <verstretch>0</verstretch>
   </sizepolicy>
- </property><property name="text"><string>起始时间 TSTA</string></property> <property name="wordWrap">
+ </property><property name="text"><string>起始时间 (s)</string></property> <property name="wordWrap">
   <bool>false</bool>
  </property>
 </widget></item>
@@ -124,7 +124,7 @@
    <horstretch>0</horstretch>
    <verstretch>0</verstretch>
   </sizepolicy>
- </property><property name="text"><string>终止时间 TEND</string></property> <property name="wordWrap">
+ </property><property name="text"><string>终止时间 (s)</string></property> <property name="wordWrap">
   <bool>false</bool>
  </property>
 </widget></item>
@@ -135,7 +135,7 @@
    <horstretch>0</horstretch>
    <verstretch>0</verstretch>
   </sizepolicy>
- </property><property name="text"><string>一阶圆频率 ω1</string></property> <property name="wordWrap">
+ </property><property name="text"><string>一阶圆频率 ω1 (rad/s)</string></property> <property name="wordWrap">
   <bool>false</bool>
  </property>
 </widget></item>

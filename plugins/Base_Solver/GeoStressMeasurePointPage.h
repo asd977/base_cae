@@ -1,9 +1,8 @@
 #pragma once
 
 #include <BasePage.h>
-#include <PickManager.h>
-#include <QVector>
 #include <QStringList>
+#include <QVector>
 
 namespace Ui
 {
@@ -45,15 +44,13 @@ class GeoStressMeasurePointPage : public BasePage
     void onAddManualRowClicked();
     void onAppendSelectedPointsClicked();
     void onRemoveRowsClicked();
-    void onNodePicked(const QString& domain, const QString& activeUuid, GridKind kind,
-                      vtkIdType pid, int nodeId, double x, double y, double z,
-                      const QString& prevUuid);
+    void onTableSelectionChanged();
+    void onCellChanged(int row, int col);
 
   private:
     enum Column
     {
-        ColNodeId = 0,
-        ColX,
+        ColX = 0,
         ColY,
         ColZ,
         ColSgx,
@@ -62,24 +59,26 @@ class GeoStressMeasurePointPage : public BasePage
         ColTxy,
         ColTyz,
         ColTzx,
-        ColPid,
         ColCount
     };
 
     int currentDimension() const;
     void applyDimensionUi();
+    void configureTableAppearance();
+    void updateSummaryAndButtons();
+    void updateViewportMarkers();
+    void clearViewportMarkers();
+    bool hasCoordinate(double x, double y, double z) const;
     bool appendImportedValues(const QStringList& values);
-    bool appendPointByPid(vtkIdType pid);
-    vtkIdType resolvePointIdByCoordinates(const QString& xText, const QString& yText,
-                                          const QString& zText, QString* nodeId = nullptr) const;
-    int appendRow(const QString& nodeId, const QString& x, const QString& y, const QString& z,
+    int appendRow(const QString& x, const QString& y, const QString& z,
                   const QString& sgx, const QString& sgy, const QString& sgz,
-                  const QString& txy, const QString& tyz, const QString& tzx,
-                  vtkIdType pid = -1);
+                  const QString& txy, const QString& tyz, const QString& tzx);
     QString cellText(int row, int col) const;
-    void setCellText(int row, int col, const QString& text, bool editable = true);
-    void syncPickedPointIds();
+    void setCellText(int row, int col, const QString& text);
+    QString markerActorId() const;
 
   private:
     Ui::GeoStressMeasurePointPage* ui = nullptr;
+    bool m_isActive = false;
+    bool m_suppressCellChanged = false;
 };

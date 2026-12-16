@@ -6,10 +6,12 @@
 #include <SolverFilePaths.h>
 
 #include <QDir>
+#include <QDoubleValidator>
 #include <QFile>
 #include <QHBoxLayout>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLocale>
 #include <QPushButton>
 #include <QStringConverter>
 #include <QTextStream>
@@ -42,6 +44,20 @@ GeoStressRegressionWidget::GeoStressRegressionWidget(QWidget* parent)
     ui->reservedEdit->setText("0");
     ui->reservedEdit->hide();
     ui->label8->hide();
+
+    auto installDoubleValidator = [](QLineEdit* edit, double minVal, double maxVal)
+    {
+        if (!edit)
+            return;
+        auto* validator = new QDoubleValidator(minVal, maxVal, 10, edit);
+        validator->setNotation(QDoubleValidator::ScientificNotation);
+        QLocale cLocale = QLocale::c();
+        cLocale.setNumberOptions(QLocale::RejectGroupSeparator);
+        validator->setLocale(cLocale);
+        edit->setValidator(validator);
+    };
+    installDoubleValidator(ui->factorEdit, -1.0e6, 1.0e6);
+    installDoubleValidator(ui->lambdaEdit, 0.0, 1.0e6);
     m_modeHint = new QLabel(this);
     m_modeHint->setObjectName(QStringLiteral("geoStressModeHint"));
     m_modeHint->setWordWrap(true);
@@ -263,5 +279,5 @@ void GeoStressRegressionWidget::setComputing(bool computing)
 {
     ui->btnCompute->setProperty("computing", computing);
     ui->btnCompute->setText(computing ? QStringLiteral("停止计算")
-                                      : QStringLiteral("数值法计算"));
+                                      : QStringLiteral("开始计算"));
 }

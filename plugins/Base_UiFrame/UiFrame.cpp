@@ -2228,25 +2228,6 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(panel, actParam, 3);
             bindEvent(this, actParam, PublicConstants::kActionSeepageKey);
         }
-        {
-            auto* panel = cate->addPannel("边界条件");
-            auto* actUp =
-                makeAction(this, ":/resources/menu/minimal/load-surface.svg", "上游边界");
-            auto* actDown =
-                makeAction(this, ":/resources/menu/minimal/load-linear.svg", "下游边界");
-            auto* actNatural =
-                makeAction(this, ":/resources/menu/minimal/mat-builtin-seepage.svg", "天然初始面");
-            auto* actDrain =
-                makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "排水井区域");
-            addActionToPanel(panel, actUp, 2);
-            addActionToPanel(panel, actDown, 2);
-            addActionToPanel(panel, actNatural, 2);
-            addActionToPanel(panel, actDrain, 2);
-            bindEvent(this, actUp, PublicConstants::kActionSeepageUpstreamBoundary);
-            bindEvent(this, actDown, PublicConstants::kActionSeepageDownstreamBoundary);
-            bindEvent(this, actNatural, PublicConstants::kActionSeepageNaturalBoundary);
-            bindEvent(this, actDrain, PublicConstants::kActionSeepageDrainWell);
-        }
     }
 
            // =========================
@@ -2263,29 +2244,6 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(panel, actStress, 3);
             bindEvent(this, actStress, PublicConstants::kActionStressStrainKey);
         }
-        {
-            auto* panel = cate->addPannel("工况与边界");
-            auto* actFill =
-                makeAction(this, ":/resources/menu/geometry/dam-earth.svg", "填筑蓄水");
-            auto* actDyn =
-                makeAction(this, ":/resources/menu/minimal/load-seismic.svg", "动力分析");
-            auto* actUp =
-                makeAction(this, ":/resources/menu/minimal/load-surface.svg", "上游水压力面");
-            auto* actBase =
-                makeAction(this, ":/resources/menu/minimal/load-linear.svg", "坝基扬压力面");
-            auto* actIce =
-                makeAction(this, ":/resources/menu/minimal/load-temperature.svg", "结冰区域");
-            addActionToPanel(panel, actFill, 2);
-            addActionToPanel(panel, actDyn, 2);
-            addActionToPanel(panel, actUp, 2);
-            addActionToPanel(panel, actBase, 2);
-            addActionToPanel(panel, actIce, 2);
-            bindEvent(this, actFill, PublicConstants::kActionDamFillCycle);
-            bindEvent(this, actDyn, PublicConstants::kActionDamDynamic);
-            bindEvent(this, actUp, PublicConstants::kActionDamUpstreamFace);
-            bindEvent(this, actBase, PublicConstants::kActionDamBaseFace);
-            bindEvent(this, actIce, PublicConstants::kActionDamIceRegion);
-        }
     }
 
     {
@@ -2301,25 +2259,6 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(panel, actBlock, 3);
             bindEvent(this, actCave, PublicConstants::kActionCaveExcavationKey);
             bindEvent(this, actBlock, PublicConstants::kActionCaveBlockStabilityKey);
-        }
-        {
-            auto* panel = cate->addPannel("地应力与开挖");
-            auto* actGeo =
-                makeAction(this, ":/resources/menu/minimal/load-geostress-point.svg", "地应力回归");
-            auto* actSupport =
-                makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "开挖与加固");
-            auto* actAddBody =
-                makeAction(this, ":/resources/menu/minimal/boolean-cut.svg", "新增开挖体");
-            auto* actAddPlane =
-                makeAction(this, ":/resources/menu/minimal/post-slice.svg", "新增滑块面");
-            addActionToPanel(panel, actGeo, 2);
-            addActionToPanel(panel, actSupport, 2);
-            addActionToPanel(panel, actAddBody, 2);
-            addActionToPanel(panel, actAddPlane, 2);
-            bindEvent(this, actGeo, PublicConstants::kActionCaveGeoStress);
-            bindEvent(this, actSupport, PublicConstants::kActionCaveSupport);
-            bindEvent(this, actAddBody, PublicConstants::kActionCaveAddExcavationBody);
-            bindEvent(this, actAddPlane, PublicConstants::kActionCaveAddBlockPlane);
         }
     }
 
@@ -2338,17 +2277,6 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(panel, actSpecification, 3);
             bindEvent(this, actSlope, PublicConstants::kActionSlopeStabilityKey);
             bindEvent(this, actSpecification, PublicConstants::kActionSpecificationCheckKey);
-        }
-        {
-            auto* panel = cate->addPannel("开挖与动力");
-            auto* actStage =
-                makeAction(this, ":/resources/menu/minimal/boolean-cut.svg", "新增开挖级");
-            auto* actQuiet =
-                makeAction(this, ":/resources/menu/minimal/load-seismic.svg", "粘弹性边界");
-            addActionToPanel(panel, actStage, 2);
-            addActionToPanel(panel, actQuiet, 2);
-            bindEvent(this, actStage, PublicConstants::kActionSlopeAddExcavationStage);
-            bindEvent(this, actQuiet, PublicConstants::kActionSlopeQuietBoundary);
         }
     }
 

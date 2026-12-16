@@ -5,8 +5,12 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QVector>
+#include <functional>
 
 class QCheckBox;
+class QLabel;
+class QPushButton;
 
 namespace Ui
 {
@@ -27,6 +31,11 @@ class StressBoundaryPage : public BasePage
     bool exportDatFile();
     int selectionCount();
     bool isFacePickMode() const;
+
+    using AutoDetectCallback = std::function<bool(QVector<vtkIdType>& outKeys, QString* message)>;
+    void setAutoDetectAction(const QString& buttonText, AutoDetectCallback callback);
+    bool runAutoDetect(QString* message = nullptr);
+    void replaceSelectedKeys(const QVector<vtkIdType>& keys);
 
     QJsonObject saveJson() override;
     void loadJson(const QJsonObject& obj) override;
@@ -59,6 +68,9 @@ class StressBoundaryPage : public BasePage
   private:
     Ui::StressBoundaryPage* ui = nullptr;
     QCheckBox* m_pickEnableCheckBox = nullptr;
+    QPushButton* m_btnAutoDetect = nullptr;
+    QLabel* m_autoDetectStatusLabel = nullptr;
+    AutoDetectCallback m_autoDetectCallback;
     QString m_boundaryTitle;
     QString m_exportFileName;
     bool m_pageActive = false;

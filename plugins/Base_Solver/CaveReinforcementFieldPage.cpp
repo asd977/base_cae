@@ -358,68 +358,72 @@ bool writeAlfajd(const QString& path, vtkUnstructuredGrid* grid, int targetDimen
 CaveReinforcementFieldPage::CaveReinforcementFieldPage(QWidget* parent)
     : BasePage(QStringLiteral("CaveReinforcementField"))
 {
+    Q_UNUSED(parent);
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(18, 18, 18, 18);
-    root->setSpacing(12);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
 
-    auto* modeForm = new QFormLayout();
-    m_mode = new QComboBox(this);
+    m_groupBox = new QGroupBox(QStringLiteral("围岩等效加固参数场"), this);
+    m_form = new QFormLayout(m_groupBox);
+    m_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    m_form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_form->setHorizontalSpacing(14);
+    m_form->setVerticalSpacing(8);
+
+    m_mode = new QComboBox(m_groupBox);
     m_mode->addItem(QStringLiteral("关闭（不使用等效加固参数场）"),
                     static_cast<int>(Mode::Disabled));
     m_mode->addItem(QStringLiteral("根据现有杆单元计算"),
                     static_cast<int>(Mode::ExistingBars));
     m_mode->addItem(QStringLiteral("按开挖面概化参数计算"),
                     static_cast<int>(Mode::Conceptual));
-    modeForm->addRow(QStringLiteral("计算方式"), m_mode);
-    root->addLayout(modeForm);
+    m_form->addRow(QStringLiteral("计算方式"), m_mode);
 
-    m_actualBox = new QGroupBox(QStringLiteral("根据现有杆单元计算"), this);
-    auto* actualForm = new QFormLayout(m_actualBox);
-    m_formula = new QComboBox(m_actualBox);
+    m_formula = new QComboBox(m_groupBox);
     m_formula->addItem(QStringLiteral("张建海系列公式"), 1);
     m_formula->addItem(QStringLiteral("Indraratna 公式"), 2);
-    m_actualStiffness = new CompactDoubleSpinBox(m_actualBox);
+    m_actualStiffness = new CompactDoubleSpinBox(m_groupBox);
     m_actualStiffness->setRange(1.0, 1000.0);
     m_actualStiffness->setDecimals(6);
     m_actualStiffness->setValue(1.05);
     m_actualStiffness->setToolTip(
         QStringLiteral("张建海系列公式使用的加固区模量增长倍数。"));
-    m_indraratnaStiffnessCorrection = new CompactDoubleSpinBox(m_actualBox);
+    m_indraratnaStiffnessCorrection = new CompactDoubleSpinBox(m_groupBox);
     m_indraratnaStiffnessCorrection->setRange(0.01, 1000.0);
     m_indraratnaStiffnessCorrection->setDecimals(6);
     m_indraratnaStiffnessCorrection->setValue(1.0);
     m_indraratnaStiffnessCorrection->setToolTip(
         QStringLiteral("乘在 Indraratna 公式自动计算的模量增长倍数上；1.0 表示不修正原公式结果，最终值不低于 1.0。"));
-    actualForm->addRow(QStringLiteral("计算公式"), m_formula);
-    actualForm->addRow(QStringLiteral("张建海公式模量增长倍数"), m_actualStiffness);
-    actualForm->addRow(QStringLiteral("Indraratna 模量结果修正系数"),
-                       m_indraratnaStiffnessCorrection);
-    root->addWidget(m_actualBox);
+    m_form->addRow(QStringLiteral("计算公式"), m_formula);
+    m_form->addRow(QStringLiteral("模量增长倍数"), m_actualStiffness);
+    m_form->addRow(QStringLiteral("模量修正系数"), m_indraratnaStiffnessCorrection);
 
-    m_conceptBox = new QGroupBox(QStringLiteral("按开挖面概化参数计算"), this);
-    auto* conceptForm = new QFormLayout(m_conceptBox);
     const auto makePositive = [this](double value)
     {
-        auto* spin = new CompactDoubleSpinBox(this);
+        auto* spin = new CompactDoubleSpinBox(m_groupBox);
         spin->setRange(0.0, 1.0e9);
         spin->setDecimals(6);
         spin->setValue(value);
         return spin;
     };
     m_barLength = makePositive(9.0);
+    m_barLength->setSuffix(QStringLiteral(" m"));
     m_barDeltaC = makePositive(0.30);
+    m_barDeltaC->setSuffix(QStringLiteral(" MPa"));
     m_cableLength = makePositive(30.0);
+    m_cableLength->setSuffix(QStringLiteral(" m"));
     m_cableDeltaC = makePositive(0.50);
+    m_cableDeltaC->setSuffix(QStringLiteral(" MPa"));
     m_conceptStiffness = makePositive(1.05);
     m_conceptStiffness->setMinimum(1.0);
-    conceptForm->addRow(QStringLiteral("锚杆作用深度（m）"), m_barLength);
-    conceptForm->addRow(QStringLiteral("锚杆黏聚力增量（MPa）"), m_barDeltaC);
-    conceptForm->addRow(QStringLiteral("锚索作用深度（m）"), m_cableLength);
-    conceptForm->addRow(QStringLiteral("锚索黏聚力增量（MPa）"), m_cableDeltaC);
-    conceptForm->addRow(QStringLiteral("加固区模量增长倍数"), m_conceptStiffness);
-    root->addWidget(m_conceptBox);
+    m_form->addRow(QStringLiteral("锚杆作用深度"), m_barLength);
+    m_form->addRow(QStringLiteral("锚杆黏聚力增量"), m_barDeltaC);
+    m_form->addRow(QStringLiteral("锚索作用深度"), m_cableLength);
+    m_form->addRow(QStringLiteral("锚索黏聚力增量"), m_cableDeltaC);
+    m_form->addRow(QStringLiteral("模量增长倍数"), m_conceptStiffness);
 
-    root->addStretch(1);
+    root->addWidget(m_groupBox);
 
     connect(m_mode, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &CaveReinforcementFieldPage::updateModeUi);
@@ -438,11 +442,23 @@ CaveReinforcementFieldPage::Mode CaveReinforcementFieldPage::mode() const
 
 void CaveReinforcementFieldPage::updateModeUi()
 {
-    m_actualBox->setVisible(mode() == Mode::ExistingBars);
-    m_conceptBox->setVisible(mode() == Mode::Conceptual);
+    if (!m_form)
+        return;
+    const bool existingBars = mode() == Mode::ExistingBars;
+    const bool conceptual = mode() == Mode::Conceptual;
     const bool useZhangFormula = m_formula->currentData().toInt() == 1;
-    m_actualStiffness->setEnabled(useZhangFormula);
-    m_indraratnaStiffnessCorrection->setEnabled(!useZhangFormula);
+
+    m_form->setRowVisible(m_formula, existingBars);
+    m_form->setRowVisible(m_actualStiffness, existingBars && useZhangFormula);
+    m_form->setRowVisible(m_indraratnaStiffnessCorrection, existingBars && !useZhangFormula);
+    m_actualStiffness->setEnabled(existingBars && useZhangFormula);
+    m_indraratnaStiffnessCorrection->setEnabled(existingBars && !useZhangFormula);
+
+    m_form->setRowVisible(m_barLength, conceptual);
+    m_form->setRowVisible(m_barDeltaC, conceptual);
+    m_form->setRowVisible(m_cableLength, conceptual);
+    m_form->setRowVisible(m_cableDeltaC, conceptual);
+    m_form->setRowVisible(m_conceptStiffness, conceptual);
 }
 
 QJsonObject CaveReinforcementFieldPage::saveJson()

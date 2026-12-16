@@ -29,6 +29,7 @@ class MaterialEntryWidget : public BasePage
 
     void refreshAppliedMatypes(const QSet<int>& appliedMatypes, int selectedMatype);
     void refreshEntryName();
+    void refreshMotherRockOptions();
 
     void beforeLoad() override;
     void beforeUnload() override;
@@ -95,6 +96,7 @@ class MaterialEntryWidget : public BasePage
     QFormLayout* m_basicLayout = nullptr;
     QFormLayout* m_advancedLayout = nullptr;
     QComboBox* m_modelCombo = nullptr;
+    QComboBox* m_motherRockCombo = nullptr;
     QMap<QString, QLineEdit*> m_valueEdits;
     // 仍以原有内摩擦系数 f 保存；这里只记录界面上的 φ(°) 联动输入框，
     // 不改变工程文件结构和求解器参数接口。

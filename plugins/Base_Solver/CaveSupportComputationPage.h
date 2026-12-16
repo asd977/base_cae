@@ -49,13 +49,22 @@ class CaveSupportComputationPage : public BasePage
     int modalCount() const;
     bool timeHistoryEnabled() const;
     bool reinforcedTaskEnabled() const;
+    int boltDelayStep() const;
     int groundwaterModeCode() const;
+    int outerWaterModeCode() const;
+    double outerWaterHead() const;
+    double outerWaterFactor() const;
+    bool innerWaterEnabled() const;
+    double innerWaterHead() const;
     bool liningEnabled() const;
+    bool liningOuterBoundaryRequired() const;
+    bool liningInnerBoundaryRequired() const;
     bool craneBeamEnabled() const;
     int craneBeamInstallStage() const;
     double craneBeamReleaseFactor() const;
     void setLiningSelectionCounts(int innerCount, int outerCount);
     void setCraneBeamSelectionCount(int count);
+    void setCraneBeamMaterials(const QVector<int>& materials);
     CaveReinforcementFieldPage* reinforcementFieldPage() const;
 
     // 自动读取当前工程最近完成且网格一致的渗流结果，并转换成洞室求解输入。
@@ -104,12 +113,15 @@ class CaveSupportComputationPage : public BasePage
 
     void setupBusinessUi();
     void hideInternalControls();
+    void syncTaskCheckboxesFromCombos();
+    bool creepScheduleEnabled() const;
     void saveCurrentCase();
     void loadCaseToUi();
     QString controlFieldValue(int fieldNo) const;
     void setControlFieldValue(int fieldNo, const QString& value);
 
     QVector<QVariantMap> availableSeepageResults() const;
+    void refreshSeepageSources();
     void updateCraneBeamInstallStages();
     void refreshCraneBeamUi();
     QString selectedSeepageResult(QString* analysisName = nullptr) const;
@@ -146,23 +158,28 @@ class CaveSupportComputationPage : public BasePage
     QLineEdit* m_accYEdit = nullptr;
     QLineEdit* m_accZEdit = nullptr;
 
-    QGroupBox* m_liningGroundwaterGroup = nullptr;
+    QGroupBox* m_optionalFeaturesGroup = nullptr;
     QPointer<QCheckBox> m_quietBoundaryCheck = nullptr;
     QPointer<QuietBoundarySelector> m_quietBoundarySelection = nullptr;
     QPointer<QLabel> m_quietBoundaryStatus = nullptr;
     QPushButton* m_btnQuietBoundary = nullptr;
-    QWidget* m_liningNavRow = nullptr;
     QPushButton* m_btnLiningInner = nullptr;
     QPushButton* m_btnLiningOuter = nullptr;
     QPushButton* m_btnCraneBeamArea = nullptr;
     int m_liningInnerCount = 0;
     int m_liningOuterCount = 0;
     int m_craneBeamCount = 0;
-    QGroupBox* m_craneBeamGroup = nullptr;
+    QVector<int> m_craneBeamMaterials;
     QCheckBox* m_liningEnabledCheck = nullptr;
     QLabel* m_liningStatusLabel = nullptr;
-    QCheckBox* m_groundwaterCheck = nullptr;
+    QComboBox* m_outerWaterModeCombo = nullptr;
+    QComboBox* m_seepageSourceCombo = nullptr;
+    QDoubleSpinBox* m_outerWaterHeadSpin = nullptr;
+    QDoubleSpinBox* m_outerWaterFactorSpin = nullptr;
     QLabel* m_groundwaterStatusLabel = nullptr;
+    QCheckBox* m_innerWaterCheck = nullptr;
+    QDoubleSpinBox* m_innerWaterHeadSpin = nullptr;
+    QString m_selectedSeepageUuid;
 
     QCheckBox* m_craneBeamEnabledCheck = nullptr;
     QComboBox* m_craneBeamInstallStageCombo = nullptr;

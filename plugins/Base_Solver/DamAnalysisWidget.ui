@@ -222,7 +222,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>扬压力折减位置 X1</string>
+           <string>扬压力折减位置 X1 (m)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -251,7 +251,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>扬压力折减位置 X2</string>
+           <string>扬压力折减位置 X2 (m)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -280,7 +280,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>扬压力折减位置 X3</string>
+           <string>扬压力折减位置 X3 (m)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -694,7 +694,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>水平最大地震加速度</string>
+           <string>水平最大地震加速度 (m/s²)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -723,7 +723,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>竖向最大地震加速度</string>
+           <string>竖向最大地震加速度 (m/s²)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -752,7 +752,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>反应谱第一特征周期（秒）</string>
+           <string>反应谱第一特征周期 (s)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -781,7 +781,7 @@
   </sizepolicy>
  </property>
           <property name="text">
-           <string>反应谱第二特征周期（秒）</string>
+           <string>反应谱第二特征周期 (s)</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>

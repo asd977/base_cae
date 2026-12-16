@@ -35,7 +35,7 @@
            <item>
             <widget class="QCheckBox" name="pickCheckBox">
              <property name="text">
-              <string>启用点选</string>
+              <string>开启点选</string>
              </property>
              <property name="checked">
               <bool>false</bool>
@@ -65,7 +65,7 @@
            <item>
             <widget class="QPushButton" name="clearFaceBtn">
              <property name="text">
-              <string>清除</string>
+              <string>清空选区</string>
              </property>
             </widget>
            </item>

@@ -5,6 +5,7 @@
 
 #include <QLabel>
 #include <QPushButton>
+#include <QTableWidget>
 #include <QVBoxLayout>
 
 #include "MaterialLibraryData.h"
@@ -23,12 +24,16 @@ class MaterialModelWidget : public BasePage
 
   private slots:
     void onOpenLibrary();
+    void onTableRowActivated(int row, int column);
 
   private:
+    void refreshTable();
+
     MaterialManager* m_materialManager;
     QString m_modelKey;
     QLabel* m_titleLabel;
     QLabel* m_summaryLabel;
+    QTableWidget* m_table;
 };
 
 #endif // MATERIALMODELWIDGET_H
