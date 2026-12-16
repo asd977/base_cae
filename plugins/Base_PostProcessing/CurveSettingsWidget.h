@@ -33,6 +33,7 @@ class CurveSettingsWidget : public BasePage
   private:
     void initResultDirectoryOptions();
     void refreshFilesForCurrentDir();
+    void applyDefaultAxesForTrace(const QString& traceFilePath);
     void populateTrialTable(const QString& traceFilePath);
     QString selectedResultDirectoryPath() const;
     QString selectedTraceFilePath() const;
@@ -47,4 +48,6 @@ class CurveSettingsWidget : public BasePage
     QTableWidget* m_trialTable = nullptr;
     bool m_initialized = false;
     bool m_loadingState = false;
+    bool m_userCustomizedAxes = false;
+    QString m_lastAutoAxisTraceFile;
 };

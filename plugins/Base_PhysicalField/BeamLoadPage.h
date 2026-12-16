@@ -3,8 +3,10 @@
 #include "BasePage.h"
 #include "LoadPageState.h"
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
+class QTimer;
 
 namespace PhysicalFieldUi
 {
@@ -39,11 +41,14 @@ class BeamLoadPage : public BasePage
     void onGroupChanged(int index);
 
   private:
+    QString previewPropId() const;
     void setupBatchGroupCombo();
     void refreshGroupCombo();
     void refreshSelectionSummary();
     void syncCombosFromSpinBoxes();
     void updateLoadTypeUi();
+    void scheduleArrowPreview();
+    void updateArrowPreview();
 
   private:
     Ui::BeamLoadPage* ui = nullptr;
@@ -51,4 +56,7 @@ class BeamLoadPage : public BasePage
     QComboBox* m_ldTypeCombo = nullptr;
     QComboBox* m_idirCombo = nullptr;
     QLabel* m_ldTypeNote = nullptr;
+    QCheckBox* m_showPreviewCheckBox = nullptr;
+    QTimer* m_previewTimer = nullptr;
+    bool m_pageActive = false;
 };

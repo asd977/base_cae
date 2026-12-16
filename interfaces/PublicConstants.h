@@ -283,12 +283,30 @@ constexpr char kPageBoundaryPoint[] = "page_boundary_point";
 // =========================
 // Solver / 分析类型
 // =========================
+constexpr char kActionGeneralStaticKey[] = "general_static_analysis";
 constexpr char kActionSeepageKey[] = "seepage_analysis";
 constexpr char kActionStressStrainKey[] = "stress_strain_analysis";
 constexpr char kActionSlopeStabilityKey[] = "slope_stability_analysis";
 constexpr char kActionCaveExcavationKey[] = "cave_excavation_analysis";
 constexpr char kActionCaveBlockStabilityKey[] = "cave_block_stability_analysis";
 constexpr char kActionSpecificationCheckKey[] = "specification_check_analysis";
+
+// --- Solver 子项快捷入口（对应各专有页签） ---
+constexpr char kActionSeepageUpstreamBoundary[] = "seepage_upstream_boundary";
+constexpr char kActionSeepageDownstreamBoundary[] = "seepage_downstream_boundary";
+constexpr char kActionSeepageNaturalBoundary[] = "seepage_natural_boundary";
+constexpr char kActionSeepageDrainWell[] = "seepage_drain_well";
+constexpr char kActionDamFillCycle[] = "dam_fill_cycle";
+constexpr char kActionDamDynamic[] = "dam_dynamic";
+constexpr char kActionDamUpstreamFace[] = "dam_upstream_face";
+constexpr char kActionDamBaseFace[] = "dam_base_face";
+constexpr char kActionDamIceRegion[] = "dam_ice_region";
+constexpr char kActionCaveGeoStress[] = "cave_geostress_regression";
+constexpr char kActionCaveSupport[] = "cave_support_computation";
+constexpr char kActionCaveAddExcavationBody[] = "cave_add_excavation_body";
+constexpr char kActionCaveAddBlockPlane[] = "cave_add_block_plane";
+constexpr char kActionSlopeAddExcavationStage[] = "slope_add_excavation_stage";
+constexpr char kActionSlopeQuietBoundary[] = "slope_quiet_boundary";
 
 // =======================================================
 // Other：Key / Value / FileName（不属于 Event/Action/Page）

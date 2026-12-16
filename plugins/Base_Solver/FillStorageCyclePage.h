@@ -152,6 +152,7 @@ class FillStorageCyclePage : public BasePage
     QPointer<QLabel> m_constructionStageTitleLabel;
     QPointer<QLabel> m_constructionStageFillLabel;
     QPointer<QLabel> m_constructionStageWaterLabel;
+    QPointer<QLabel> m_constructionStageWarningLabel;
     bool m_pageActive = false;
     QGroupBox* m_dynamicMaterialGroup = nullptr;
     QWidget* m_dynamicMaterialControls = nullptr;

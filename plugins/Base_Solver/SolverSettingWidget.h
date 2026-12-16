@@ -28,7 +28,7 @@ public:
     void loadJson(const QJsonObject& obj) override;
 
     void setAnalysisCounts(int seepageCount, int damCount, int slopeCount,
-                           int caveCount, int blockCount);
+                           int caveCount, int blockCount, int generalStaticCount = 0);
     void setBatchAnalyses(const QVector<QPair<QString, QString>>& analyses);
     void setBatchRunning(bool running, int total = 0);
     void setBatchItemStatus(const QString& uuid, const QString& status);
@@ -39,6 +39,7 @@ public:
     int gpuDeviceMode() const;
 
 signals:
+    void createGeneralStaticRequested();
     void createSeepageRequested();
     void createDamRequested();
     void createSlopeRequested();

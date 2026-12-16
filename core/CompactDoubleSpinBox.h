@@ -278,8 +278,16 @@ protected:
 
     QString textFromValue(double value) const override
     {
-        if (value != 0.0 && (std::abs(value) < 1.0e-5 || std::abs(value) >= 1.0e9))
-            return QString::number(value, 'g', 6);
+        if (value != 0.0)
+        {
+            const double absVal = std::abs(value);
+            const double minFixed = std::pow(10.0, -decimals());
+            // Keep fixed-point whenever caller's decimals() can represent the value
+            // faithfully; only switch to scientific notation at extreme scales and
+            // preserve 15 significant digits so interpretText() never rounds digits.
+            if (absVal < minFixed * 0.5 || absVal >= 1.0e12)
+                return QString::number(value, 'g', 15);
+        }
         return NumericText::trimFixedZeros(QDoubleSpinBox::textFromValue(value), locale());
     }
 

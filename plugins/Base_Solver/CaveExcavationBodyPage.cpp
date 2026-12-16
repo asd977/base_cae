@@ -82,14 +82,27 @@ CaveExcavationBodyPage::CaveExcavationBodyPage(QWidget* parent)
     m_groupList = ui->groupList;
     m_viewPickCheck = new QCheckBox(QStringLiteral("启用视图点选"), ui->pickGroupBox);
     m_viewPickCheck->setChecked(m_viewPickEnabled);
-    m_viewPickCheck->setToolTip(QStringLiteral("点击视图中的开挖区域可定位对应分组；"
-        "点击“添加到当前”后才正式加入开挖范围。"));
+    m_viewPickCheck->setToolTip(QStringLiteral("勾选后点击视图中的开挖区域可定位对应分组；"
+        "点击“添加到当前”后才正式加入开挖范围，按 Esc 暂停点选。"));
     ui->gridLayout->addWidget(m_viewPickCheck, 1, 0, 1, 4);
     connect(m_viewPickCheck, &QCheckBox::toggled, this, [this](bool enabled)
     {
         m_viewPickEnabled = enabled;
-        PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, enabled);
+        if (m_pageActive)
+            PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, enabled);
     });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain != pickDomain() || uuid != m_uuid)
+                    return;
+                m_viewPickEnabled = enabled;
+                if (m_viewPickCheck && m_viewPickCheck->isChecked() != enabled)
+                {
+                    const QSignalBlocker block(m_viewPickCheck);
+                    m_viewPickCheck->setChecked(enabled);
+                }
+            });
     connect(&PickManager::instance(), &PickManager::domainSelected, this,
             &CaveExcavationBodyPage::onDomainPicked, Qt::UniqueConnection);
     m_removeGroupBtn = ui->removeGroupButton;
@@ -160,7 +173,13 @@ void CaveExcavationBodyPage::beforeLoad()
     PickManager::instance().setPreferredDomainCategory(
         pickDomain(), m_uuid, QStringLiteral("Selection,") + category +
             (category == QLatin1String(kOriginalMatypeCategory) ? QStringLiteral(",MATYPE") : QString()));
-    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, m_viewPickEnabled);
+    m_viewPickEnabled = false;
+    if (m_viewPickCheck)
+    {
+        const QSignalBlocker block(m_viewPickCheck);
+        m_viewPickCheck->setChecked(false);
+    }
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().setBoxSelectEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, PickMode::Face);
     PickManager::instance().clearSelection(pickDomain(), m_uuid, PickMode::Face);
@@ -180,6 +199,7 @@ void CaveExcavationBodyPage::beforeUnload()
     PickManager::instance().setPreDeleteDomain(pickDomain(), m_uuid, DomainKey{});
     PickManager::instance().setSelectedDomain(pickDomain(), m_uuid, DomainKey{});
     PickManager::instance().clearSelection(pickDomain(), m_uuid, PickMode::Face);
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
 
     PickManager::instance().deactivate(pickDomain(), m_uuid, currentPickMode());
 }
@@ -234,7 +254,7 @@ QJsonObject CaveExcavationBodyPage::saveJson()
 void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
 {
     setupGroupCombo();
-    m_viewPickEnabled = obj.value(QStringLiteral("enable_view_pick")).toBool(true);
+    m_viewPickEnabled = false;
     if (m_viewPickCheck)
     {
         const QSignalBlocker block(m_viewPickCheck);
@@ -244,7 +264,7 @@ void CaveExcavationBodyPage::loadJson(const QJsonObject& obj)
     PickManager::instance().setPreferredDomainCategory(
         pickDomain(), m_uuid, QStringLiteral("Selection,") + categoryForPick +
             (categoryForPick == QLatin1String(kOriginalMatypeCategory) ? QStringLiteral(",MATYPE") : QString()));
-    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, m_viewPickEnabled);
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
 
     if (obj.contains(QStringLiteral("excavation_layer")))
         setExcavationLayer(obj.value(QStringLiteral("excavation_layer")).toInt(-1));

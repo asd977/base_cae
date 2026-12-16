@@ -619,6 +619,7 @@ int main(int argc,char** argv) {
  else if(type=="SeepageAnalysis")method="onComputeSeepage";
  else if(type=="DamAnalysis")method="onComputeStressStrain";
  else if(type=="SlopeStabilityAnalysis")method="onComputeSlopeStability";
+ else if(type=="GeneralStaticAnalysis")method="onComputeGeneralStatic";
  else return 6;
  auto* object=dynamic_cast<QObject*>(solver);bool started=false;QSet<QProcess*> fed;int idle=0;QElapsedTimer elapsed;elapsed.start();
  const int timeout=args.size()>5?args[5].toInt():180;

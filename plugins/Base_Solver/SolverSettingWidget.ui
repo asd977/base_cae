@@ -154,10 +154,20 @@
         </property>
        </widget>
       </item>
-      <item row="2" column="0" colspan="2">
+      <item row="2" column="0">
        <widget class="QPushButton" name="blockButton">
         <property name="text">
          <string>块体稳定分析</string>
+        </property>
+        <property name="minimumHeight">
+         <number>38</number>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="1">
+       <widget class="QPushButton" name="generalStaticButton">
+        <property name="text">
+         <string>通用静力分析</string>
         </property>
         <property name="minimumHeight">
          <number>38</number>

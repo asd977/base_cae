@@ -183,50 +183,13 @@ void PhysicalField::initAction()
 {
     auto& em = EventManager::instance();
 
+    // 顶层“约束与荷载”只保留全工程共用的位移约束与地震加速度表；
+    // 6 类通用静力荷载由 Solver 绑定到“通用静力分析”节点下创建，
+    // 重复的顶层地应力入口已收口至“地应力回归分析”。
     em.registerHandler(PublicConstants::kActionPhysicalDisplacementConstraint,
                        [this](const QVariantMap&)
                        {
                            addDisplacementConstraint();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalGeoStressPoint,
-                       [this](const QVariantMap&)
-                       {
-                           addGeoStressPointPage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalGeoStressFitFace,
-                       [this](const QVariantMap&)
-                       {
-                           addGeoStressFitFacePage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalBodyForce,
-                       [this](const QVariantMap&)
-                       {
-                           addBodyForcePage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalConcentratedForce,
-                       [this](const QVariantMap&)
-                       {
-                           addConcentratedForcePage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalLinearForce,
-                       [this](const QVariantMap&)
-                       {
-                           addLinearForcePage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalSurfaceForce,
-                       [this](const QVariantMap&)
-                       {
-                           addSurfaceForcePage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalTemperatureLoad,
-                       [this](const QVariantMap&)
-                       {
-                           addTemperatureLoadPage();
-                       });
-    em.registerHandler(PublicConstants::kActionPhysicalBeamLoad,
-                       [this](const QVariantMap&)
-                       {
-                           addBeamLoadPage();
                        });
     em.registerHandler(PublicConstants::kActionPhysicalSeismicAndAddedMass,
                        [this](const QVariantMap&)
@@ -252,31 +215,11 @@ void PhysicalField::intitTreeMenu()
 
             ContextMenuHub::addSeparator(menu);
 
-            // 根节点只负责创建约束/荷载对象；名称统一使用“新建...”。
+            // 顶层根节点只管理全工程共用的位移约束与地震加速度表。
             if (kind == "PhysicalFieldRoot")
             {
                 ContextMenuHub::addAction(menu, this, "新建位移约束",
                                           [this]() { addDisplacementConstraint(); });
-
-                ContextMenuHub::addSeparator(menu);
-                ContextMenuHub::addAction(menu, this, "新建现场地应力信息",
-                                          [this]() { addGeoStressPointPage(); });
-                ContextMenuHub::addAction(menu, this, "新建梯形边界荷载",
-                                          [this]() { addGeoStressFitFacePage(); });
-
-                ContextMenuHub::addSeparator(menu);
-                ContextMenuHub::addAction(menu, this, "新建体积力荷载",
-                                          [this]() { addBodyForcePage(); });
-                ContextMenuHub::addAction(menu, this, "新建集中力荷载",
-                                          [this]() { addConcentratedForcePage(); });
-                ContextMenuHub::addAction(menu, this, "新建线力荷载",
-                                          [this]() { addLinearForcePage(); });
-                ContextMenuHub::addAction(menu, this, "新建面力荷载",
-                                          [this]() { addSurfaceForcePage(); });
-                ContextMenuHub::addAction(menu, this, "新建变温荷载",
-                                          [this]() { addTemperatureLoadPage(); });
-                ContextMenuHub::addAction(menu, this, "新建梁单元荷载",
-                                          [this]() { addBeamLoadPage(); });
 
                 ContextMenuHub::addSeparator(menu);
                 const bool hasSeismic = CountKind(m_node, "SeismicAndAddedMassPage") > 0;
@@ -589,6 +532,132 @@ ProjectNode* PhysicalField::createNodeByKind(const QString& kind, const QString&
     node->setData(0, ProjectNode::RoleKind, roleKind);
     m_node->addChild(node);
     return node;
+}
+
+ProjectNode* PhysicalField::createStaticLoadNode(const QString& kind, const QString& title,
+                                                 const QString& uuid)
+{
+    BasePage* page = nullptr;
+    QString defaultTitle;
+    if (kind == QLatin1String("BodyForcePage"))
+    {
+        page = new BodyForcePage();
+        defaultTitle = QStringLiteral("体积力荷载");
+    }
+    else if (kind == QLatin1String("PointForcePage"))
+    {
+        page = new PointForcePage();
+        defaultTitle = QStringLiteral("集中力荷载");
+    }
+    else if (kind == QLatin1String("LinearForcePage"))
+    {
+        page = new LinearForcePage();
+        defaultTitle = QStringLiteral("线力荷载");
+    }
+    else if (kind == QLatin1String("FaceLoadPage"))
+    {
+        page = new FaceLoadPage();
+        defaultTitle = QStringLiteral("面力荷载");
+    }
+    else if (kind == QLatin1String("TemperatureLoadPage"))
+    {
+        page = new TemperatureLoadPage();
+        defaultTitle = QStringLiteral("变温荷载");
+    }
+    else if (kind == QLatin1String("BeamLoadPage"))
+    {
+        page = new BeamLoadPage();
+        defaultTitle = QStringLiteral("梁单元荷载");
+    }
+    else
+    {
+        return nullptr;
+    }
+
+    const QString nodeUuid = uuid.trimmed().isEmpty() ? QUuid::createUuid().toString() : uuid.trimmed();
+    const QString nodeTitle = title.trimmed().isEmpty() ? defaultTitle : title.trimmed();
+    auto* node = new ProjectNode(nodeTitle, nodeUuid, page);
+    node->setData(0, ProjectNode::RoleUuid, nodeUuid);
+    node->setData(0, ProjectNode::RoleModule, QStringLiteral("Solver"));
+    node->setData(0, ProjectNode::RoleKind, kind);
+    return node;
+}
+
+QJsonObject PhysicalField::serializeLoadNode(ProjectNode* node) const
+{
+    QJsonObject item;
+    if (!node || !node->getPage())
+        return item;
+
+    const QString uuid = node->data(0, ProjectNode::RoleUuid).toString().isEmpty()
+                             ? node->getUuid()
+                             : node->data(0, ProjectNode::RoleUuid).toString();
+    const QString domain = node->getPage()->getPageType();
+    auto toJson = [](const QVector<vtkIdType>& ids)
+    {
+        QJsonArray a;
+        for (auto id : ids)
+            a.append(static_cast<qint64>(id));
+        return a;
+    };
+
+    item["node_solid"] =
+        toJson(PickManager::instance().getSelectedPointIds(domain, uuid, GridKind::Solid));
+    item["node_line"] =
+        toJson(PickManager::instance().getSelectedPointIds(domain, uuid, GridKind::Line));
+    item["edge_solid"] =
+        toJson(PickManager::instance().getIdList(domain, uuid, PickMode::Edge, GridKind::Solid));
+    item["edge_line"] =
+        toJson(PickManager::instance().getIdList(domain, uuid, PickMode::Edge, GridKind::Line));
+    item["face_solid"] =
+        toJson(PickManager::instance().getIdList(domain, uuid, PickMode::Face, GridKind::Solid));
+    item["face_line"] =
+        toJson(PickManager::instance().getIdList(domain, uuid, PickMode::Face, GridKind::Line));
+    item["page_data"] = node->getPage()->saveJson();
+    return item;
+}
+
+void PhysicalField::deserializeLoadNode(ProjectNode* node, const QJsonObject& state)
+{
+    if (!node || !node->getPage())
+        return;
+    node->getPage()->loadJson(state.value(QStringLiteral("page_data")).toObject());
+    restoreNodeSelection(node, state);
+}
+
+QList<ProjectNode*> PhysicalField::takeLegacyStaticLoadNodes()
+{
+    QList<ProjectNode*> moved;
+    if (!m_node)
+        return moved;
+
+    static const QSet<QString> staticLoadKinds = {
+        QStringLiteral("BodyForcePage"),
+        QStringLiteral("PointForcePage"),
+        QStringLiteral("LinearForcePage"),
+        QStringLiteral("FaceLoadPage"),
+        QStringLiteral("TemperatureLoadPage"),
+        QStringLiteral("BeamLoadPage"),
+    };
+
+    const QList<ProjectNode*> children = m_node->getChildren();
+    for (ProjectNode* child : children)
+    {
+        if (!child)
+            continue;
+        const QString kind = child->data(0, ProjectNode::RoleKind).toString();
+        if (!staticLoadKinds.contains(kind))
+            continue;
+        m_node->removeChild(child);
+        child->setData(0, ProjectNode::RoleModule, QStringLiteral("Solver"));
+        moved.push_back(child);
+    }
+    return moved;
+}
+
+ProjectNode* PhysicalField::activeLoadScopeRoot() const
+{
+    return m_useExplicitLoadScope ? m_activeLoadScope : m_node;
 }
 
 void PhysicalField::restoreNodeSelection(ProjectNode* node, const QJsonObject& item)
@@ -1000,7 +1069,7 @@ void PhysicalField::writeIIWL_Part3_BodyForce(QTextStream& os)
 
     QList<ProjectNode*> nodes;
 
-    CollectNodesByKind(m_node, "BodyForcePage", nodes);
+    CollectNodesByKind(activeLoadScopeRoot(), "BodyForcePage", nodes);
 
     // 没有体积力页：按规范写 NFB=0，仍写说明行
     if (nodes.isEmpty())
@@ -2052,6 +2121,11 @@ bool PhysicalField::autoGenerateDisplacementConstraints(QString* message)
 QString PhysicalField::pageTitleByUuid(const QString& uuid) const
 {
     ProjectNode* n = findNodeByUuid(m_node, uuid);
+    if (!n)
+    {
+        if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+            n = pm->findNodeByUuid(uuid);
+    }
     return n ? n->text(0) : QString();
 }
 
@@ -2059,7 +2133,8 @@ bool PhysicalField::checkLoadsBeforeExport(QString* errorMessage) const
 {
     if (errorMessage)
         errorMessage->clear();
-    if (!m_node)
+    ProjectNode* scopeRoot = activeLoadScopeRoot();
+    if (!scopeRoot)
         return true;
 
     const int ndim = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
@@ -2088,7 +2163,7 @@ bool PhysicalField::checkLoadsBeforeExport(QString* errorMessage) const
         (!planarBeamNodes(pm.lineGrid()).isEmpty() || !planarBeamNodes(pm.solidGrid()).isEmpty());
     const int maxLdType = hasPlanarBeam ? 9 : ((ndim == DIMENSION_2D) ? 3 : 4);
 
-    for (ProjectNode* n : m_node->getChildren())
+    for (ProjectNode* n : scopeRoot->getChildren())
     {
         if (!n || !n->getPage())
             continue;
@@ -2301,7 +2376,7 @@ void PhysicalField::writeIIWL_Part1_GeoStressPoint(QTextStream& os)
     const int NCOM = (NDIM == DIMENSION_2D) ? 4 : 6;
 
     QList<ProjectNode*> pages;
-    CollectNodesByKind(m_node, "GeoStressPointPage", pages);
+    CollectNodesByKind(activeLoadScopeRoot(), "GeoStressPointPage", pages);
 
     const QString domain = "GeoStressPointPage";
 
@@ -2403,7 +2478,7 @@ void PhysicalField::writeIIWL_Part2_GeoStressFitFace(QTextStream& os)
 {
     // 找到所有 GeoStressFitFacePage
     QList<ProjectNode*> pages;
-    CollectNodesByKind(m_node, "GeoStressFitFacePage", pages);
+    CollectNodesByKind(activeLoadScopeRoot(), "GeoStressFitFacePage", pages);
 
     const int NFA_GEO = pages.size();
 
@@ -2572,7 +2647,7 @@ void PhysicalField::writeIIWL_Part4_PointForce(QTextStream& os)
 
     // ---------- 收集所有 PointForcePage ----------
     QList<ProjectNode*> pages;
-    CollectNodesByKind(m_node, "PointForcePage", pages);
+    CollectNodesByKind(activeLoadScopeRoot(), "PointForcePage", pages);
     qInfo() << "pages.size() " << pages.size();
 
     struct Row2D
@@ -2698,7 +2773,7 @@ void PhysicalField::writeIIWL_Part4_PointForce(QTextStream& os)
         // instead of NFL. Constant edge tractions have an equivalent nodal
         // representation, so integrate them before exporting native loads.
         QList<ProjectNode*> linePages;
-        CollectNodesByKind(m_node, "LinearForcePage", linePages);
+        CollectNodesByKind(activeLoadScopeRoot(), "LinearForcePage", linePages);
         constexpr double xi[]={-.906179845938664,-.538469310105683,0.,.538469310105683,.906179845938664};
         constexpr double weight[]={.236926885056189,.478628670499366,.568888888888889,.478628670499366,.236926885056189};
         for (auto* node : linePages)
@@ -2785,7 +2860,7 @@ bool PhysicalField::writeIIWL_Part7_TemperatureLoad(QTextStream& os)
     const QString domain = "TemperatureLoadPage";
 
     QList<ProjectNode*> pages;
-    CollectNodesByKind(m_node, "TemperatureLoadPage", pages);
+    CollectNodesByKind(activeLoadScopeRoot(), "TemperatureLoadPage", pages);
 
     qInfo() << "IIWL Part7 TemperatureLoad pages.size=" << pages.size();
 
@@ -2913,7 +2988,7 @@ void PhysicalField::writeIIWL_Part6_FaceLoad(QTextStream& os)
     const QString domainFace = "FaceLoadPage";
 
     QList<ProjectNode*> pages;
-    CollectNodesByKind(m_node, "FaceLoadPage", pages);
+    CollectNodesByKind(activeLoadScopeRoot(), "FaceLoadPage", pages);
 
     qInfo() << "IIWL Part6 FaceLoad pages.size=" << pages.size();
 
@@ -2960,7 +3035,7 @@ void PhysicalField::writeIIWL_Part6_FaceLoad(QTextStream& os)
     if (NDIM == DIMENSION_2D)
     {
         QList<ProjectNode*> linePages;
-        CollectNodesByKind(m_node, "LinearForcePage", linePages);
+        CollectNodesByKind(activeLoadScopeRoot(), "LinearForcePage", linePages);
         for (auto* node : linePages)
         {
             auto* page=dynamic_cast<LinearForcePage*>(node->getPage());if(!page)continue;
@@ -3085,7 +3160,7 @@ void PhysicalField::writeIIWL_Part8_BeamSpecialDistributedLoad(QTextStream& os)
 
     // ---------- 收集页面 ----------
     QList<ProjectNode*> pages;
-    CollectNodesByKind(m_node, "BeamLoadPage", pages);
+    CollectNodesByKind(activeLoadScopeRoot(), "BeamLoadPage", pages);
     qInfo() << "IIWL Part8 BeamLoad pages.size=" << pages.size();
 
     struct Row
@@ -3378,6 +3453,18 @@ void PhysicalField::generateWaveFiles()
     writeOneFile("WAVE-AZ.DAT", sz, azAmp, "AZ");
 }
 
+bool PhysicalField::generateIIWLFileForScope(ProjectNode* loadScopeRoot)
+{
+    const bool prevUse = m_useExplicitLoadScope;
+    ProjectNode* prevScope = m_activeLoadScope;
+    m_useExplicitLoadScope = true;
+    m_activeLoadScope = loadScopeRoot;
+    const bool ok = generateIIWLFile();
+    m_useExplicitLoadScope = prevUse;
+    m_activeLoadScope = prevScope;
+    return ok;
+}
+
 bool PhysicalField::generateIIWLFile()
 {
     if(!m_constraintsValid)return false;
@@ -3391,7 +3478,7 @@ bool PhysicalField::generateIIWLFile()
     auto* meshSvc=ServiceRegistry::instance().getService<MeshModuleControllerService>();
     const auto beamNodes=planarBeamNodes(meshSvc?meshSvc->getVtkUnstructuredGrid():nullptr);
     const int ndim=PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
-    QList<ProjectNode*> forcePages;CollectNodesByKind(m_node,"PointForcePage",forcePages);
+    QList<ProjectNode*> forcePages;CollectNodesByKind(activeLoadScopeRoot(),"PointForcePage",forcePages);
     for(auto* node:forcePages)
     {
         auto* page=dynamic_cast<PointForcePage*>(node->getPage());if(!page)continue;

@@ -12,6 +12,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 
 class CaveSupportComputationPage;
 class CaveExcavationBodyPage;
@@ -22,6 +23,7 @@ class CaveExcavationWidget;
 class DamAnalysisWidget;
 class DamDynamicAnalysisPage;
 class FillStorageCyclePage;
+class GeneralStaticWidget;
 class SlopeStabilityWidget;
 class QWidget;
 
@@ -31,19 +33,24 @@ class Solver : public QObject, public SolverService
 
   public:
     Solver();
+    ~Solver() override;
 
     void newProject() override;
     bool saveProject() override;
     bool loadProject() override;
     void closeProject() override;
+    bool isComputing() const override;
+    void stopActiveComputation() override;
 
   private slots:
+    void onGeneralStaticAction();
     void onSeepageAction();
     void onStressStrainAction();
     void onCaveExcavationAction();
     void onSlopeStabilityAction();
     void onSpecificationCheckAction();
     void onCaveBlockStabilityAction();
+    void onComputeGeneralStatic(ProjectNode* analysisNode);
     void onComputeSeepage(ProjectNode* analysisNode);
     void onComputeStressStrain(ProjectNode* analysisNode);
     void onComputeCaveExcavation(ProjectNode* analysisNode);
@@ -142,6 +149,14 @@ class Solver : public QObject, public SolverService
     void deleteNodeRecursively(ProjectNode* node) const;
     void navigateToChildByPageType(ProjectNode* owner, const QString& pageType) const;
     void setConditionalNodeVisibility(ProjectNode* node, bool enabled) const;
+    ProjectNode* resolveOrCreateAnalysisNode(const QString& kind,
+                                             const std::function<void()>& createAction);
+    void openAnalysisChildByShortcut(const QString& analysisKind,
+                                     const std::function<void()>& createAction,
+                                     const QString& childPageType,
+                                     const QString& hiddenHint);
+    void addStaticLoadNode(ProjectNode* analysisNode, const QString& kind, bool setCurrent);
+    void syncGeneralStaticLoadSummary(ProjectNode* analysisNode) const;
 
   private:
     ProjectNode* m_root = nullptr;

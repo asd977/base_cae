@@ -18,7 +18,8 @@ inline bool prepareMaterialSets(const QDir& input, int damType,
     QFile mesh(input.filePath(QStringLiteral("IIIN.DAT")));
     if(!mesh.open(QIODevice::ReadOnly))return fail(QStringLiteral("缺少填筑网格 IIIN.DAT。"));
     const auto lines=QString::fromLatin1(mesh.readAll()).split('\n');
-    auto fields=[](QString s){return s.split(QRegularExpression(QStringLiteral("\\s+")),Qt::SkipEmptyParts);};
+    static const QRegularExpression wsRe(QStringLiteral("\\s+"));
+    auto fields=[](const QString& s){return s.split(wsRe,Qt::SkipEmptyParts);};
     if(lines.size()<2)return fail(QStringLiteral("填筑网格头无效。"));
     const auto h=fields(lines[0]);if(h.size()<5)return fail(QStringLiteral("填筑网格头无效。"));
     const int numnp=h[0].toInt(),madim=h[1].toInt();

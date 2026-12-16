@@ -148,6 +148,9 @@ SlopeStabilityWidget::SlopeStabilityWidget(QWidget* parent)
     ui->line8Combo->setItemData(0, "1");
     ui->line8Combo->setItemData(1, "2");
     ui->line8Combo->setItemText(1, QStringLiteral("施加已设置的外部荷载"));
+    // 通用外部荷载已独立为“通用静力分析”；新建边坡分析默认仅施加重力并隐藏该切换行，
+    // 打开旧工程若显式保存了 line8=="2" 时再自动显示以保持向后兼容。
+    ui->formLayout->setRowVisible(ui->line8Combo, false);
     ui->line15Combo->clear();
     ui->line15Combo->addItem(QStringLiteral("系统统一阻尼"), QStringLiteral("0"));
     ui->line15Combo->setEnabled(false);
@@ -941,6 +944,7 @@ void SlopeStabilityWidget::loadJson(const QJsonObject& obj)
     else
         ui->ifModeCombo->setEditText(ifMode.isEmpty() ? QStringLiteral("0") : ifMode);
     ui->ifWaveCombo->setCurrentIndex(ifWaveIndex >= 0 ? ifWaveIndex : 0);
+    ui->formLayout->setRowVisible(ui->line8Combo, lineValue(8) == QStringLiteral("2"));
     updateAnalysisModeVisibility();
 }
 

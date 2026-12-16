@@ -4,7 +4,9 @@
 
 #include <PublicConstants.h>
 #include <PublicVariables.h>
+#include <ServiceRegistry.h>
 #include <SolverFilePaths.h>
+#include <services/MeshModuleControllerService.h>
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -24,6 +26,8 @@
 
 #include <algorithm>
 #include <cmath>
+
+#include <vtkUnstructuredGrid.h>
 
 #include "ui_SeepageWidget.h"
 #include "SolverUiLayoutHelper.h"
@@ -84,6 +88,12 @@ SeepageWidget::SeepageWidget(QWidget* parent)
             this, transientChanged);
     connect(ui->spinTend, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
             this, transientChanged);
+
+    m_labelBoundaryWarning = new QLabel(ui->groupBoxBoundarySummary);
+    m_labelBoundaryWarning->setWordWrap(true);
+    m_labelBoundaryWarning->setStyleSheet(QStringLiteral("color: #B45309;"));
+    m_labelBoundaryWarning->setVisible(false);
+    ui->verticalLayoutSummary->addWidget(m_labelBoundaryWarning);
 
     updateComputeTypeVisibility();
     updateOptionalControls();
@@ -331,6 +341,55 @@ void SeepageWidget::updateBoundarySummary()
     {
         ui->labelHeadDifferenceSummary->setText(
             QStringLiteral("水头场由水位与定通量共同确定。"));
+    }
+
+    if (m_labelBoundaryWarning)
+    {
+        QStringList warnings;
+        if (upstreamBoundaryPage_ && downstreamBoundaryPage_)
+        {
+            const QVector<int> upIds = upstreamBoundaryPage_->selectedNodeIds();
+            const QVector<int> downIds = downstreamBoundaryPage_->selectedNodeIds();
+            if (!upIds.isEmpty() && !downIds.isEmpty())
+            {
+                QSet<int> upSet(upIds.cbegin(), upIds.cend());
+                int overlap = 0;
+                for (int id : downIds)
+                    if (upSet.contains(id))
+                        ++overlap;
+                if (overlap > 0)
+                    warnings << QStringLiteral("上下游存在 %1 个重叠节点").arg(overlap);
+            }
+        }
+        auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+        vtkUnstructuredGrid* grid = meshSvc ? meshSvc->getVtkUnstructuredGrid() : nullptr;
+        if (grid && grid->GetNumberOfPoints() > 0)
+        {
+            double mb[6]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            grid->GetBounds(mb);
+            const int axis0 = qBound(0, meshSvc->verticalAxis() - 1, 2);
+            const double zMin = mb[2 * axis0];
+            const double zMax = mb[2 * axis0 + 1];
+            if (upstreamBoundaryPage_ && upstreamBoundaryPage_->usesWaterLevel() &&
+                (upstreamWaterLevel() < zMin - 1e-3 || upstreamWaterLevel() > zMax + 1e-3))
+            {
+                warnings << QStringLiteral("上游水位 %1 m 超出模型高程 [%2, %3] m")
+                                .arg(upstreamWaterLevel(), 0, 'g', 7)
+                                .arg(zMin, 0, 'g', 7)
+                                .arg(zMax, 0, 'g', 7);
+            }
+            if (downstreamBoundaryPage_ && downstreamBoundaryPage_->usesWaterLevel() &&
+                (downstreamWaterLevel() < zMin - 1e-3 || downstreamWaterLevel() > zMax + 1e-3))
+            {
+                warnings << QStringLiteral("下游水位 %1 m 超出模型高程 [%2, %3] m")
+                                .arg(downstreamWaterLevel(), 0, 'g', 7)
+                                .arg(zMin, 0, 'g', 7)
+                                .arg(zMax, 0, 'g', 7);
+            }
+        }
+        const QString text = warnings.join(QStringLiteral("；"));
+        m_labelBoundaryWarning->setText(text.isEmpty() ? QString() : QStringLiteral("注意：%1").arg(text));
+        m_labelBoundaryWarning->setVisible(!text.isEmpty());
     }
 }
 

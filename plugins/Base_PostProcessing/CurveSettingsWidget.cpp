@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "PostResultAutoPrepare.h"
 #include "PostVisualUtils.h"
@@ -282,20 +283,47 @@ CurveSettingsWidget::CurveSettingsWidget(VisualWidgetService* visualService, QWi
                     m_visualService->setCurveHighlightRow(currentRow);
             });
 
+    auto markAxesCustomized = [this]()
+    {
+        if (!m_loadingState)
+            m_userCustomizedAxes = true;
+    };
+
     connect(ui->resultDirComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &CurveSettingsWidget::onResultDirChanged);
     connect(ui->fileComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &CurveSettingsWidget::reloadAndShowCurve);
     connect(ui->xFieldComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this]
+            [this, markAxesCustomized]
             {
+                markAxesCustomized();
                 updateLoopAvailability();
                 reloadAndShowCurve();
             });
-    connect(ui->fosCheckBox, &QCheckBox::toggled, this, &CurveSettingsWidget::reloadAndShowCurve);
-    connect(ui->ptotCheckBox, &QCheckBox::toggled, this, &CurveSettingsWidget::reloadAndShowCurve);
-    connect(ui->maxUrCheckBox, &QCheckBox::toggled, this, &CurveSettingsWidget::reloadAndShowCurve);
-    connect(ui->loopCheckBox, &QCheckBox::toggled, this, &CurveSettingsWidget::reloadAndShowCurve);
+    connect(ui->fosCheckBox, &QCheckBox::toggled, this,
+            [this, markAxesCustomized]()
+            {
+                markAxesCustomized();
+                reloadAndShowCurve();
+            });
+    connect(ui->ptotCheckBox, &QCheckBox::toggled, this,
+            [this, markAxesCustomized]()
+            {
+                markAxesCustomized();
+                reloadAndShowCurve();
+            });
+    connect(ui->maxUrCheckBox, &QCheckBox::toggled, this,
+            [this, markAxesCustomized]()
+            {
+                markAxesCustomized();
+                reloadAndShowCurve();
+            });
+    connect(ui->loopCheckBox, &QCheckBox::toggled, this,
+            [this, markAxesCustomized]()
+            {
+                markAxesCustomized();
+                reloadAndShowCurve();
+            });
     connect(ui->showLegendCheckBox, &QCheckBox::toggled, this,
             &CurveSettingsWidget::reloadAndShowCurve);
 
@@ -395,6 +423,8 @@ void CurveSettingsWidget::loadJson(const QJsonObject& obj)
     ui->maxUrCheckBox->setChecked(obj.value("showMaxUr").toBool(false));
     ui->loopCheckBox->setChecked(obj.value("showLoop").toBool(true));
     ui->showLegendCheckBox->setChecked(obj.value("showLegend").toBool(false));
+    m_userCustomizedAxes = obj.contains(QStringLiteral("xField"));
+    m_lastAutoAxisTraceFile.clear();
     updateLoopAvailability();
 }
 
@@ -409,6 +439,7 @@ void CurveSettingsWidget::reloadAndShowCurve()
         return;
 
     const QString traceFile = selectedTraceFilePath();
+    applyDefaultAxesForTrace(traceFile);
     populateTrialTable(traceFile);
 
     if (traceFile.isEmpty())
@@ -518,6 +549,78 @@ void CurveSettingsWidget::refreshFilesForCurrentDir()
     ui->formLayoutData->setRowVisible(ui->fileComboBox, showFileRow);
 }
 
+void CurveSettingsWidget::applyDefaultAxesForTrace(const QString& traceFilePath)
+{
+    if (m_userCustomizedAxes || traceFilePath.isEmpty() || traceFilePath == m_lastAutoAxisTraceFile)
+        return;
+
+    const QVector<TrialRow> rows = parseTraceRowsForTable(traceFilePath);
+    if (rows.isEmpty())
+        return;
+
+    bool hasStep = false;
+    bool hasFos = false;
+    bool hasMaxUr = false;
+    double minStep = std::numeric_limits<double>::max();
+    double maxStep = std::numeric_limits<double>::lowest();
+    double minFos = std::numeric_limits<double>::max();
+    double maxFos = std::numeric_limits<double>::lowest();
+    for (const TrialRow& r : rows)
+    {
+        if (r.hasIstep)
+        {
+            hasStep = true;
+            minStep = std::min(minStep, r.istep);
+            maxStep = std::max(maxStep, r.istep);
+        }
+        if (r.hasFos)
+        {
+            hasFos = true;
+            minFos = std::min(minFos, r.fos);
+            maxFos = std::max(maxFos, r.fos);
+        }
+        if (r.hasMaxUr)
+            hasMaxUr = true;
+    }
+
+    const bool hasVaryingFos = hasFos && (maxFos - minFos) > 1.0e-6;
+    const bool hasVaryingStep = hasStep && (maxStep - minStep) > 1.0e-6;
+    const bool isUnitFosStatic =
+        hasStep && (!hasFos || (!hasVaryingFos && std::abs(minFos - 1.0) <= 1.0e-6));
+    const bool preferStepAxis = !hasVaryingFos && (hasVaryingStep || isUnitFosStatic);
+
+    QScopedValueRollback<bool> loadingGuard(m_loadingState, true);
+    const QSignalBlocker bX(ui->xFieldComboBox);
+    const QSignalBlocker bFos(ui->fosCheckBox);
+    const QSignalBlocker bPtot(ui->ptotCheckBox);
+    const QSignalBlocker bMaxUr(ui->maxUrCheckBox);
+    const QSignalBlocker bLoop(ui->loopCheckBox);
+
+    if (preferStepAxis)
+    {
+        const int idx = ui->xFieldComboBox->findData(QStringLiteral("ISTEP"));
+        if (idx >= 0)
+            ui->xFieldComboBox->setCurrentIndex(idx);
+        ui->fosCheckBox->setChecked(false);
+        ui->ptotCheckBox->setChecked(false);
+        ui->maxUrCheckBox->setChecked(hasMaxUr);
+        ui->loopCheckBox->setChecked(!hasMaxUr);
+    }
+    else
+    {
+        const int idx = ui->xFieldComboBox->findData(QStringLiteral("FOS"));
+        if (idx >= 0)
+            ui->xFieldComboBox->setCurrentIndex(idx);
+        ui->fosCheckBox->setChecked(false);
+        ui->ptotCheckBox->setChecked(false);
+        ui->maxUrCheckBox->setChecked(false);
+        ui->loopCheckBox->setChecked(true);
+    }
+
+    m_lastAutoAxisTraceFile = traceFilePath;
+    updateLoopAvailability();
+}
+
 void CurveSettingsWidget::populateTrialTable(const QString& traceFilePath)
 {
     if (!m_trialTable || !m_tableGroup)
@@ -536,14 +639,25 @@ void CurveSettingsWidget::populateTrialTable(const QString& traceFilePath)
     }
 
     bool hasStep = false, hasFos = false, hasMaxUr = false, hasLoop = false, hasPtot = false;
+    double minFos = std::numeric_limits<double>::max();
+    double maxFos = std::numeric_limits<double>::lowest();
     for (const TrialRow& r : rows)
     {
         hasStep |= r.hasIstep;
-        hasFos |= r.hasFos;
+        if (r.hasFos)
+        {
+            hasFos = true;
+            minFos = std::min(minFos, r.fos);
+            maxFos = std::max(maxFos, r.fos);
+        }
         hasMaxUr |= r.hasMaxUr;
         hasLoop |= r.hasLoop;
         hasPtot |= r.hasPtot;
     }
+
+    const bool hasVaryingFos = hasFos && (maxFos - minFos) > 1.0e-6;
+    const bool showFosColumn =
+        hasFos && (hasVaryingFos || std::abs(minFos - 1.0) > 1.0e-6 || (!hasStep && !hasMaxUr));
 
     struct ColumnSpec
     {
@@ -552,12 +666,15 @@ void CurveSettingsWidget::populateTrialTable(const QString& traceFilePath)
     };
     QVector<ColumnSpec> columns;
     if (hasStep) columns.push_back({QStringLiteral("步"), 0});
-    if (hasFos) columns.push_back({QStringLiteral("折减系数"), 1});
+    if (showFosColumn) columns.push_back({QStringLiteral("折减系数"), 1});
     if (hasMaxUr) columns.push_back({QStringLiteral("最大位移"), 2});
     if (hasLoop) columns.push_back({QStringLiteral("迭代"), 3});
-    if (hasPtot && columns.size() < 4) columns.push_back({QStringLiteral("总荷载"), 4});
+    if (hasPtot && columns.size() < 4 && showFosColumn)
+        columns.push_back({QStringLiteral("总荷载"), 4});
 
-    m_tableGroup->setTitle(QStringLiteral("试算数据（%1 点）").arg(rows.size()));
+    m_tableGroup->setTitle(
+        (showFosColumn ? QStringLiteral("试算数据（%1 点）") : QStringLiteral("计算步数据（%1 步）"))
+            .arg(rows.size()));
     m_trialTable->setColumnCount(columns.size());
     QStringList headers;
     for (const auto& c : columns)

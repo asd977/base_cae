@@ -1088,6 +1088,18 @@ void testWorkflowWithPlugins(QApplication& app)
         check(mesh->barElementRecords().size() == 1, "one bar record remains after deletion");
         check((mesh->domainCells({"Selection", 3, barSelId}) == QSet<MeshIdType>{1, 3}),
               "Selection cellIds remain valid after removeBarElementRecord");
+        // Verify bar_element_groups snapshot_element_ids survives VTU cache deletion even with elem_id gaps
+        check(mesh->saveProject(), "save project with gapped bar elem_id");
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_grid.vtu")));
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_surface.vtp")));
+        QFile::remove(projectDir.filePath(QStringLiteral("工程数据/mesh_line.vtu")));
+        mesh->closeProject();
+        check(mesh->loadProject(), "reload project with gapped bar elem_id from IIIN.DAT");
+        const auto barsReloaded = mesh->barElementRecords();
+        check(barsReloaded.size() == 1 && barsReloaded.first().cellCount == 2 &&
+                  barsReloaded.first().placementUuid == QStringLiteral("bar-place-2") &&
+                  barsReloaded.first().installationLayer == -2,
+              "bar_element_groups snapshot_element_ids aligns bar record after IIIN.DAT rebuild");
 
         // Bug #8: SmeshGridMerger::mergeBySrcPart preserves negative LAYER and BAR_* arrays
         {

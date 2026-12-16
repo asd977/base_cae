@@ -424,7 +424,8 @@ CaveBlockPlanePage::CaveBlockPlanePage(QWidget* parent)
 
     if (ui->pickCheckBox)
     {
-        ui->pickCheckBox->setToolTip(QStringLiteral("在视图中点选滑面。"));
+        ui->pickCheckBox->setChecked(false);
+        ui->pickCheckBox->setToolTip(QStringLiteral("勾选后可在视图中点选滑面；按 Esc 暂停点选。"));
         connect(ui->pickCheckBox, &QCheckBox::toggled, this,
                 [this](bool on)
                 {
@@ -453,6 +454,14 @@ CaveBlockPlanePage::CaveBlockPlanePage(QWidget* parent)
                                                          ? QStringLiteral("请选择滑面")
                                                          : QStringLiteral("已选择"));
                     }
+                });
+        connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+                [this](const QString& domain, const QString& uuid, bool enabled)
+                {
+                    if (domain != pickDomain() || uuid != m_uuid || !ui->pickCheckBox)
+                        return;
+                    if (ui->pickCheckBox->isChecked() != enabled)
+                        ui->pickCheckBox->setChecked(enabled);
                 });
     }
 
@@ -543,10 +552,15 @@ QString CaveBlockPlanePage::pickDomain() const
 void CaveBlockPlanePage::beforeLoad()
 {
     m_pageActive = true;
+    if (ui->pickCheckBox)
+    {
+        const QSignalBlocker block(ui->pickCheckBox);
+        ui->pickCheckBox->setChecked(false);
+    }
     refreshDimensionUi();
     PickManager::instance().updateStructure();
     PickManager::instance().activate(pickDomain(), m_uuid, currentPickMode());
-    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, !ui->pickCheckBox || ui->pickCheckBox->isChecked());
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().setBoxSelectEnabled(pickDomain(), m_uuid, false);
 
     connect(&PickManager::instance(), &PickManager::selectionChanged, this,
@@ -561,6 +575,14 @@ void CaveBlockPlanePage::beforeLoad()
     }
 
     normalizeAndSyncSelectedFace();
+    if (ui->pickCheckBox && !ui->pickCheckBox->isChecked() && ui->faceStatusLabel)
+    {
+        const bool empty = isTwoDimensionalPlane()
+                               ? (!m_has2DLineDefinition && m_linePointIds.isEmpty())
+                               : selectedFaceKeys().isEmpty();
+        if (empty)
+            ui->faceStatusLabel->setText(QStringLiteral("点选已关闭"));
+    }
     updateCoordinatePreview();
     if (m_pageActive && !m_blockGroupId.isEmpty())
         refreshGroupPreview(m_blockGroupId, true);
@@ -576,6 +598,7 @@ void CaveBlockPlanePage::beforeUnload()
                &CaveBlockPlanePage::onPickSelectionChanged);
     disconnect(&PickManager::instance(), &PickManager::nodePicked, this,
                &CaveBlockPlanePage::onNodePicked);
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
     PickManager::instance().deactivate(pickDomain(), m_uuid, currentPickMode());
 }
@@ -634,7 +657,12 @@ void CaveBlockPlanePage::loadJson(const QJsonObject& obj)
     ui->cEdit->setValue(jsonDouble(obj, "c", ui->cEdit->value()));
     ui->rtEdit->setValue(jsonDouble(obj, "rt", ui->rtEdit->value()));
     if (ui->pickCheckBox)
-        ui->pickCheckBox->setChecked(obj.value("pick_enabled").toBool(false));
+    {
+        const QSignalBlocker block(ui->pickCheckBox);
+        ui->pickCheckBox->setChecked(false);
+    }
+    if (m_pageActive)
+        PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     m_referenceDimension = obj.value("reference_dimension").toInt(m_referenceDimension);
     refreshDimensionUi();
 

@@ -792,7 +792,14 @@ void MeshGroupingWidget::appendSourceGroups(MeshModuleControllerService& mesh)
     const QString material = mesh.domainCategoryForUse(MeshDomainUse::MaterialRegion);
     const QString excavation = mesh.domainCategoryForUse(MeshDomainUse::ExcavationRegion);
     const QString originalMatype = QLatin1String(kOriginalMatypeCategory);
-    const auto displayNames = mesh.mshPickMapSolid().groupDisplayNames;
+    MshPickMap fallbackPickMap;
+    const MshPickMap* pickMapPtr = mesh.mshPickMapSolidPtr();
+    if (!pickMapPtr)
+    {
+        fallbackPickMap = mesh.mshPickMapSolid();
+        pickMapPtr = &fallbackPickMap;
+    }
+    const auto& displayNames = pickMapPtr->groupDisplayNames;
     const bool hasOriginalMatypes = std::any_of(tags.cbegin(), tags.cend(), [&originalMatype](const MeshTagSet& tag) {
         return tag.key.category == originalMatype;
     });

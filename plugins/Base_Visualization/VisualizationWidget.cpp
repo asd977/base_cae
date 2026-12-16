@@ -2,6 +2,7 @@
 
 #include <ServiceRegistry.h>
 #include <EventManager.h>
+#include <PickManager.h>
 #include <PublicConstants.h>
 #include <StyleManager.h>
 #include <ThemedIcon.h>
@@ -225,6 +226,18 @@ VisualizationWidget::VisualizationWidget(QWidget* parent) : QWidget(parent)
     m_stack->setCurrentWidget(m_vtkWidget);
 
     initVtk();
+    auto syncPickCursor = [this]()
+    {
+        if (!m_vtkWidget)
+            return;
+        if (PickManager::instance().property("pickCursorCrosshair").toBool())
+            m_vtkWidget->setCursor(Qt::CrossCursor);
+        else
+            m_vtkWidget->unsetCursor();
+    };
+    connect(&PickManager::instance(), &PickManager::interactionStatusChanged, this,
+            [syncPickCursor](const QString&, bool) { syncPickCursor(); });
+    syncPickCursor();
     initViewToolbar();
     if (m_toolbar)
         layout->insertWidget(0, m_toolbar);

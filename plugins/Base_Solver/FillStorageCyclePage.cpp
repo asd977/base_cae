@@ -43,6 +43,7 @@
 #include <limits>
 
 #include <vtkActor.h>
+#include <vtkCellTypes.h>
 #include <vtkBillboardTextActor3D.h>
 #include <vtkCell.h>
 #include <vtkCellData.h>
@@ -712,6 +713,70 @@ void FillStorageCyclePage::initValueEditors()
     updateConditionalVisibility();
 }
 
+static QMap<int, QPair<double, double>> cachedDamLayerElevationRanges(
+    vtkUnstructuredGrid* grid, int verticalAxis1Based, int targetDimension)
+{
+    struct Cache
+    {
+        const void* gridPtr = nullptr;
+        vtkMTimeType mtime = 0;
+        int axis0 = -1;
+        int dim = -1;
+        QMap<int, QPair<double, double>> ranges;
+    };
+    static Cache s_cache;
+
+    if (!grid || grid->GetNumberOfCells() <= 0)
+        return {};
+    const int axis0 = qBound(0, verticalAxis1Based - 1, 2);
+    const vtkMTimeType mtime = grid->GetMTime();
+    if (s_cache.gridPtr == grid && s_cache.mtime == mtime &&
+        s_cache.axis0 == axis0 && s_cache.dim == targetDimension)
+    {
+        return s_cache.ranges;
+    }
+
+    QMap<int, QPair<double, double>> ranges;
+    vtkDataArray* layerArray =
+        grid->GetCellData() ? grid->GetCellData()->GetArray("LAYER") : nullptr;
+    if (!layerArray)
+        return ranges;
+
+    const vtkIdType nCells = std::min(grid->GetNumberOfCells(), layerArray->GetNumberOfTuples());
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+    {
+        const int cellType = grid->GetCellType(cid);
+        if (cellType == VTK_EMPTY_CELL || vtkCellTypes::GetDimension(cellType) != targetDimension)
+            continue;
+        const int layer = static_cast<int>(std::llround(layerArray->GetTuple1(cid)));
+        if (layer <= 0)
+            continue;
+        double cb[6]{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        grid->GetCellBounds(cid, cb);
+        const double lo = cb[2 * axis0];
+        const double hi = cb[2 * axis0 + 1];
+        if (!std::isfinite(lo) || !std::isfinite(hi))
+            continue;
+        auto it = ranges.find(layer);
+        if (it == ranges.end())
+        {
+            ranges.insert(layer, qMakePair(lo, hi));
+        }
+        else
+        {
+            it.value().first = std::min(it.value().first, lo);
+            it.value().second = std::max(it.value().second, hi);
+        }
+    }
+
+    s_cache.gridPtr = grid;
+    s_cache.mtime = mtime;
+    s_cache.axis0 = axis0;
+    s_cache.dim = targetDimension;
+    s_cache.ranges = ranges;
+    return ranges;
+}
+
 void FillStorageCyclePage::openConstructionStageEditor()
 {
     auto* uiFrame = ServiceRegistry::instance().getService<UiFrameService>();
@@ -777,12 +842,17 @@ void FillStorageCyclePage::openConstructionStageEditor()
     stageTitle->setFont(stageTitleFont);
     auto* fillSummary = new QLabel(editor);
     auto* waterSummary = new QLabel(editor);
+    auto* warningLabel = new QLabel(editor);
+    warningLabel->setStyleSheet(QStringLiteral("color: #B45309;"));
+    warningLabel->setVisible(false);
     m_constructionStageTitleLabel = stageTitle;
     m_constructionStageFillLabel = fillSummary;
     m_constructionStageWaterLabel = waterSummary;
+    m_constructionStageWarningLabel = warningLabel;
     summaryRow->addWidget(stageTitle);
     summaryRow->addWidget(fillSummary);
     summaryRow->addWidget(waterSummary);
+    summaryRow->addWidget(warningLabel, 1);
     summaryRow->addStretch();
     layout->addLayout(summaryRow);
 
@@ -920,6 +990,8 @@ void FillStorageCyclePage::updateConstructionStageSummary()
         m_constructionStageTitleLabel->setText(QStringLiteral("暂无阶段"));
         m_constructionStageFillLabel->clear();
         m_constructionStageWaterLabel->clear();
+        if (m_constructionStageWarningLabel)
+            m_constructionStageWarningLabel->setVisible(false);
         return;
     }
 
@@ -948,6 +1020,51 @@ void FillStorageCyclePage::updateConstructionStageSummary()
                   .arg(startWater, 0, 'g', 8)
                   .arg(endWater, 0, 'g', 8)
             : QStringLiteral("水位：—"));
+
+    if (m_constructionStageWarningLabel)
+    {
+        QStringList warnings;
+        if (firstOk && lastOk && lastLayer < firstLayer)
+            warnings << QStringLiteral("终止层号小于起始层号");
+        if (row > 0 && firstOk && firstLayer >= 2)
+        {
+            bool prevLastOk = false;
+            const int prevLast = tableItemText(
+                m_constructionStageTable, row - 1, 1, QString()).toInt(&prevLastOk);
+            if (prevLastOk && prevLast >= 2 && firstLayer > prevLast + 1)
+                warnings << QStringLiteral("填筑层与上一阶段跳号（%1 → %2）").arg(prevLast).arg(firstLayer);
+        }
+        auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+        vtkUnstructuredGrid* grid = meshSvc ? meshSvc->getVtkUnstructuredGrid() : nullptr;
+        if (grid && endOk && std::isfinite(endWater))
+        {
+            int cumMaxLayer = 1;
+            for (int r = 0; r <= row; ++r)
+            {
+                bool okR = false;
+                const int lr = tableItemText(m_constructionStageTable, r, 1, QString()).toInt(&okR);
+                if (okR)
+                    cumMaxLayer = std::max(cumMaxLayer, lr);
+            }
+            const auto layerRanges = cachedDamLayerElevationRanges(
+                grid, meshSvc->verticalAxis(), currentDomainDimension());
+            double crest = -std::numeric_limits<double>::max();
+            for (auto it = layerRanges.constBegin(); it != layerRanges.constEnd(); ++it)
+            {
+                if (it.key() <= cumMaxLayer)
+                    crest = std::max(crest, it.value().second);
+            }
+            if (crest > -std::numeric_limits<double>::max() * 0.5 && endWater > crest + 1.0e-3)
+            {
+                warnings << QStringLiteral("目标水位 %1 m 高于当前已填筑顶高程 %2 m")
+                                .arg(endWater, 0, 'g', 7)
+                                .arg(crest, 0, 'g', 7);
+            }
+        }
+        const QString text = warnings.join(QStringLiteral("；"));
+        m_constructionStageWarningLabel->setText(text.isEmpty() ? QString() : QStringLiteral("注意：%1").arg(text));
+        m_constructionStageWarningLabel->setVisible(!text.isEmpty());
+    }
 }
 
 void FillStorageCyclePage::updateConstructionStagePreviewFromEditor()
@@ -1148,6 +1265,7 @@ void FillStorageCyclePage::onConstructionStageEditorDestroyed(QObject* object)
     m_constructionStageTitleLabel = nullptr;
     m_constructionStageFillLabel = nullptr;
     m_constructionStageWaterLabel = nullptr;
+    m_constructionStageWarningLabel = nullptr;
     clearConstructionStagePreview();
 }
 
@@ -1294,6 +1412,8 @@ void FillStorageCyclePage::updateConstructionStagePreview(QTableWidget* table, i
 
     vtkDataArray* layerArray =
         grid->GetCellData() ? grid->GetCellData()->GetArray("LAYER") : nullptr;
+    const auto layerRanges = cachedDamLayerElevationRanges(
+        grid, meshService->verticalAxis(), targetDimension);
 
     // 左侧：只画阶段的高程区间标尺。模型本体完全不着色。
     for (int displayIndex = 0; displayIndex < stages.size(); ++displayIndex)
@@ -1311,34 +1431,21 @@ void FillStorageCyclePage::updateConstructionStagePreview(QTableWidget* table, i
         bool found = false;
         double elevationLow = 0.0;
         double elevationHigh = 0.0;
-        for (vtkIdType cellId = 0; cellId < grid->GetNumberOfCells(); ++cellId)
+        for (int layer = firstLayer; layer <= lastLayer; ++layer)
         {
-            vtkCell* cell = grid->GetCell(cellId);
-            if (!cell || cell->GetCellDimension() != targetDimension)
+            auto it = layerRanges.constFind(layer);
+            if (it == layerRanges.constEnd())
                 continue;
-
-            const int layer =
-                static_cast<int>(std::llround(layerArray->GetTuple1(cellId)));
-            if (layer < firstLayer || layer > lastLayer)
-                continue;
-
-            double cellBounds[6];
-            cell->GetBounds(cellBounds);
-            const double low = cellBounds[2 * verticalAxis];
-            const double high = cellBounds[2 * verticalAxis + 1];
-            if (!std::isfinite(low) || !std::isfinite(high))
-                continue;
-
             if (!found)
             {
-                elevationLow = low;
-                elevationHigh = high;
+                elevationLow = it.value().first;
+                elevationHigh = it.value().second;
                 found = true;
             }
             else
             {
-                elevationLow = std::min(elevationLow, low);
-                elevationHigh = std::max(elevationHigh, high);
+                elevationLow = std::min(elevationLow, it.value().first);
+                elevationHigh = std::max(elevationHigh, it.value().second);
             }
         }
         if (!found)

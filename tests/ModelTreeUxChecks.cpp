@@ -661,6 +661,96 @@ int main(int argc, char** argv)
                   QStringLiteral("Expected >=12 visualization toolbar buttons, got %1").arg(checkedBtns));
         }
 
+        // 15. 验证节点绑定架构：顶层“约束与荷载”仅保留全局公用项；6 类静力荷载自动绑定到“通用静力分析”节点，
+        //     且专有页签子项快捷入口直接定位到对应分析子节点，保存/重新加载后绑定关系完整保持。
+        {
+            ProjectNode* pfRoot = findNodeByKind(tree, QStringLiteral("PhysicalFieldRoot"));
+            check(pfRoot != nullptr, QStringLiteral("PhysicalFieldRoot not found"));
+            QMenu pfMenu;
+            QVariantMap pfCtx;
+            pfCtx[QStringLiteral("module")] = QStringLiteral("PhysicalField");
+            pfCtx[QStringLiteral("kind")] = QStringLiteral("PhysicalFieldRoot");
+            pfCtx[QStringLiteral("uuid")] = pfRoot->getUuid();
+            ContextMenuHub::instance().buildMenu(QStringLiteral("project_tree.node"), &pfMenu, pfCtx);
+            QStringList pfActions;
+            for (QAction* act : pfMenu.actions())
+                if (act && !act->isSeparator())
+                    pfActions.append(act->text());
+            check(pfActions.contains(QStringLiteral("新建位移约束")),
+                  QStringLiteral("PhysicalFieldRoot menu missing 新建位移约束"));
+            check(!pfActions.contains(QStringLiteral("新建现场地应力信息")) &&
+                      !pfActions.contains(QStringLiteral("新建梯形边界荷载")) &&
+                      !pfActions.contains(QStringLiteral("新建面力荷载")),
+                  QStringLiteral("PhysicalFieldRoot menu still exposes retired/node-bound items: %1")
+                      .arg(pfActions.join(QStringLiteral(", "))));
+
+            const int pfChildrenBefore = pfRoot->childCount();
+            EventManager::instance().sendEvent(PublicConstants::kActionPhysicalSurfaceForce);
+            EventManager::instance().sendEvent(PublicConstants::kActionPhysicalConcentratedForce);
+            app.processEvents();
+            check(pfRoot->childCount() == pfChildrenBefore,
+                  QStringLiteral("Static loads must bind to GeneralStaticAnalysis, not PhysicalFieldRoot"));
+
+            ProjectNode* genStatic = findNodeByKind(tree, QStringLiteral("GeneralStaticAnalysis"));
+            check(genStatic != nullptr, QStringLiteral("GeneralStaticAnalysis was not auto-created"));
+            check(findChildByPageType(genStatic, QStringLiteral("FaceLoadPage")) != nullptr &&
+                      findChildByPageType(genStatic, QStringLiteral("PointForcePage")) != nullptr,
+                  QStringLiteral("Static load children missing under GeneralStaticAnalysis"));
+
+            EventManager::instance().sendEvent(PublicConstants::kActionSeepageUpstreamBoundary);
+            app.processEvents();
+            ProjectNode* seepageNode = findNodeByKind(tree, QStringLiteral("SeepageAnalysis"));
+            check(seepageNode != nullptr, QStringLiteral("SeepageAnalysis shortcut did not create/locate analysis"));
+            ProjectNode* upstreamNode =
+                findChildByPageType(seepageNode, QStringLiteral("SeepageBoundaryUpstreamWater"));
+            check(upstreamNode != nullptr && tree->currentItem() == upstreamNode,
+                  QStringLiteral("Seepage upstream shortcut did not select upstream boundary"));
+
+            const QString projDir =
+                PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
+            check(QDir().mkpath(QDir(projDir).filePath(
+                      QString::fromUtf8(PublicConstants::kProjectDataDirectoryName))),
+                  QStringLiteral("Failed to create project data directory"));
+
+            auto* pfService = ServiceRegistry::instance().getService<PhysicalFieldService>();
+            auto* solverService = ServiceRegistry::instance().getService<SolverService>();
+            check(pfService != nullptr && solverService != nullptr,
+                  QStringLiteral("PhysicalFieldService/SolverService missing"));
+            check(solverService->saveProject(), QStringLiteral("Solver saveProject failed for GeneralStaticAnalysis"));
+            check(pfService->saveProject(), QStringLiteral("PhysicalField saveProject failed"));
+            check(pfService->loadProject(), QStringLiteral("PhysicalField loadProject failed"));
+            check(solverService->loadProject(), QStringLiteral("Solver loadProject failed for GeneralStaticAnalysis"));
+            app.processEvents();
+            ProjectNode* reloadedStatic = findNodeByKind(tree, QStringLiteral("GeneralStaticAnalysis"));
+            check(reloadedStatic != nullptr &&
+                      findChildByPageType(reloadedStatic, QStringLiteral("FaceLoadPage")) != nullptr &&
+                      findChildByPageType(reloadedStatic, QStringLiteral("PointForcePage")) != nullptr,
+                  QStringLiteral("Reloaded GeneralStaticAnalysis lost its bound load children"));
+
+            // 模拟旧工程 physical_field.json 顶层存在 BodyForcePage -> 加载后自动迁移到通用静力分析节点下
+            {
+                QFile pfFile(QDir(projDir).filePath(
+                    QString::fromUtf8(PublicConstants::kPhysicalFieldProjectFileName)));
+                check(pfFile.open(QIODevice::WriteOnly | QIODevice::Text),
+                      QStringLiteral("Failed to write legacy physical_field.json"));
+                pfFile.write(
+                    R"json({"module":"PhysicalField","items":[{"uuid":"legacy-bf-1","title":"体积力荷载(1)","kind":"BodyForcePage","domain":"BodyForcePage","page_data":{"lineEditX":"0","lineEditY":"-9.81","lineEditZ":"0"}}]})json");
+                pfFile.close();
+                check(pfService->loadProject(), QStringLiteral("Legacy PhysicalField loadProject failed"));
+                check(solverService->loadProject(), QStringLiteral("Legacy Solver loadProject failed"));
+                app.processEvents();
+                ProjectNode* pfRootAfter = findNodeByKind(tree, QStringLiteral("PhysicalFieldRoot"));
+                ProjectNode* staticAfter = findNodeByKind(tree, QStringLiteral("GeneralStaticAnalysis"));
+                check(pfRootAfter != nullptr &&
+                          findChildByPageType(pfRootAfter, QStringLiteral("BodyForcePage")) == nullptr,
+                      QStringLiteral("Legacy BodyForcePage was not detached from PhysicalFieldRoot"));
+                check(staticAfter != nullptr &&
+                          findChildByPageType(staticAfter, QStringLiteral("BodyForcePage")) != nullptr,
+                      QStringLiteral("Legacy BodyForcePage was not migrated under GeneralStaticAnalysis"));
+            }
+            damNode = findNodeByKind(tree, QStringLiteral("DamAnalysis"));
+        }
+
         // 可选：输出三主题全套图标总览表与真实主界面截图供目视质检
         if (!renderSheetsDir.isEmpty())
         {

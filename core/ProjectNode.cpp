@@ -59,7 +59,8 @@ QString ProjectNode::defaultIconPath(const QString& module, const QString& kind)
     {
         if (kind.isEmpty() || kind == QLatin1String("SolverRoot"))
             return QStringLiteral(":/resources/tree/tree-solver.svg");
-        if (kind == QLatin1String("SeepageAnalysis") || kind == QLatin1String("DamAnalysis") ||
+        if (kind == QLatin1String("GeneralStaticAnalysis") ||
+            kind == QLatin1String("SeepageAnalysis") || kind == QLatin1String("DamAnalysis") ||
             kind == QLatin1String("SlopeStabilityAnalysis") ||
             kind == QLatin1String("SlopeLimitEquilibriumAnalysis") ||
             kind == QLatin1String("CaveExcavationAnalysis") ||

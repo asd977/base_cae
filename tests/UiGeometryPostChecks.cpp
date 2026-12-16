@@ -610,15 +610,14 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
     }
     registry.getService<GlobalParameterService>()->newProject();
     registry.getService<PhysicalFieldService>()->newProject();
-    for(const char* action:{PublicConstants::kActionPhysicalDisplacementConstraint,PublicConstants::kActionPhysicalGeoStressPoint,
-        PublicConstants::kActionPhysicalGeoStressFitFace,PublicConstants::kActionPhysicalBodyForce,
-        PublicConstants::kActionPhysicalConcentratedForce,PublicConstants::kActionPhysicalLinearForce,
-        PublicConstants::kActionPhysicalSurfaceForce,PublicConstants::kActionPhysicalTemperatureLoad,
-        PublicConstants::kActionPhysicalBeamLoad,PublicConstants::kActionPhysicalSeismicAndAddedMass})
-        EventManager::instance().sendEvent(action);
     auto* material=registry.getService<MaterialManagerService>();material->newProject();material->addMaterialFromMenu("dagangshan_isotropic");
     registry.getService<SolverService>()->newProject();
-    for(const char* action:{PublicConstants::kActionSlopeStabilityKey,PublicConstants::kActionSeepageKey,PublicConstants::kActionStressStrainKey})
+    for(const char* action:{PublicConstants::kActionPhysicalDisplacementConstraint,PublicConstants::kActionPhysicalSeismicAndAddedMass,
+        PublicConstants::kActionGeneralStaticKey,PublicConstants::kActionPhysicalBodyForce,
+        PublicConstants::kActionPhysicalConcentratedForce,PublicConstants::kActionPhysicalLinearForce,
+        PublicConstants::kActionPhysicalSurfaceForce,PublicConstants::kActionPhysicalTemperatureLoad,
+        PublicConstants::kActionPhysicalBeamLoad,
+        PublicConstants::kActionSlopeStabilityKey,PublicConstants::kActionSeepageKey,PublicConstants::kActionStressStrainKey})
         EventManager::instance().sendEvent(action);
     registry.getService<PreProcessingService>()->newProject();
     EventManager::instance().sendEvent(PublicConstants::kActionGeomTerrainSurface);
@@ -627,8 +626,8 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
     auto* workspace=frame->findChild<QWidget*>("settingWorkspace");check(workspace,"real settings workspace");
     auto* stack=workspace->findChild<QStackedWidget*>("projectSettingStackWidget");check(stack,"real settings stack");
     QMap<QString,ProjectNode*> pages;
-    const QStringList classes{"MaterialEntryWidget","SolverSettingWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel","NephogramSettingWidget",
-        "DamAnalysisWidget","SeepageWidget","DisplacementConstraintWidget","GeoStressPointPage","GeoStressFitFacePage",
+    const QStringList classes{"MaterialEntryWidget","SolverSettingWidget","GeneralStaticWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel","NephogramSettingWidget",
+        "DamAnalysisWidget","SeepageWidget","DisplacementConstraintWidget",
         "BodyForcePage","PointForcePage","LinearForcePage","FaceLoadPage","TemperatureLoadPage","BeamLoadPage","SeismicAndAddedMassPage"};
     for(QTreeWidgetItemIterator it(tree);*it;++it)
         if(auto* node=dynamic_cast<ProjectNode*>(*it);node && node->getPage())

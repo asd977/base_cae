@@ -21,6 +21,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
 
@@ -108,6 +109,11 @@ GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
     // 梯形边界最常见的是对一个完整平面施加荷载。复用 PickManager 的面拾取，
     // 单击一个小网格面后自动扩展为当前可见表面中的同一连续共面区域；
     // 框选仍保持普通批量面选择，不强制扩展。
+    m_pickEnableCheckBox = new QCheckBox(QStringLiteral("开启点选"), this);
+    m_pickEnableCheckBox->setChecked(false);
+    m_pickEnableCheckBox->setToolTip(
+        QStringLiteral("勾选后可在视图中左键单击选择网格边或网格面；按 Esc 暂停点选。"));
+
     m_wholeFaceCheckBox = new QCheckBox(QStringLiteral("点选整面"), this);
     m_wholeFaceCheckBox->setChecked(true);
     m_wholeFaceCheckBox->setToolTip(
@@ -135,8 +141,9 @@ GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
 
     if (ui->contentLayout)
     {
-        ui->contentLayout->insertWidget(0, statusRow);
         ui->contentLayout->insertWidget(0, m_wholeFaceCheckBox);
+        ui->contentLayout->insertWidget(0, m_pickEnableCheckBox);
+        ui->contentLayout->insertWidget(0, statusRow);
         ui->contentLayout->addWidget(m_showPreviewCheckBox);
     }
 
@@ -158,6 +165,19 @@ GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
                 refreshSelectionSummary();
                 updateArrowPreview();
             });
+    connect(m_pickEnableCheckBox, &QCheckBox::toggled, this,
+            [this](bool on)
+            {
+                if (!m_pageActive)
+                    return;
+                PickManager& pm = PickManager::instance();
+                if (on)
+                {
+                    pm.updateStructure();
+                    pm.activate(getPageType(), m_uuid, m_activeMode);
+                }
+                pm.setClickPickEnabled(getPageType(), m_uuid, on);
+            });
     connect(m_showPreviewCheckBox, &QCheckBox::toggled, this,
             [this](bool) { updateArrowPreview(); });
 
@@ -173,6 +193,17 @@ GeoStressFitFacePage::GeoStressFitFacePage(QWidget* parent)
             &GeoStressFitFacePage::onPickTargetChanged);
 
     PickManager& pm = PickManager::instance();
+    connect(&pm, &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain != getPageType() || uuid != m_uuid || !m_pickEnableCheckBox)
+                    return;
+                if (m_pickEnableCheckBox->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(m_pickEnableCheckBox);
+                    m_pickEnableCheckBox->setChecked(enabled);
+                }
+            });
     connect(&pm, &PickManager::facePicked, this, &GeoStressFitFacePage::onFacePicked);
     connect(&pm, &PickManager::selectionChanged, this,
             [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
@@ -227,8 +258,13 @@ void GeoStressFitFacePage::beforeLoad()
     // 显示筛选可能刚刚替换过 mesh.imported.surface。先同步当前可见网格，
     // 再激活 Face/Edge 模式，避免必须“切一次边再切回面”才有响应。
     pm.updateStructure();
+    if (m_pickEnableCheckBox)
+    {
+        const QSignalBlocker blocker(m_pickEnableCheckBox);
+        m_pickEnableCheckBox->setChecked(false);
+    }
     pm.activate(getPageType(), m_uuid, m_activeMode);
-    pm.setClickPickEnabled(getPageType(), m_uuid, true);
+    pm.setClickPickEnabled(getPageType(), m_uuid, false);
     pm.setBoxSelectEnabled(getPageType(), m_uuid, true);
 
     if (m_wholeFaceCheckBox)
@@ -369,6 +405,7 @@ void GeoStressFitFacePage::beforeUnload()
     if (m_previewTimer)
         m_previewTimer->stop();
     LoadArrowPreview::clear(previewPropId(), false);
+    PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, m_activeMode);
 }
 
@@ -387,7 +424,8 @@ void GeoStressFitFacePage::onPickTargetChanged()
     pm.updateStructure();
     m_activeMode = newMode;
     pm.activate(getPageType(), m_uuid, m_activeMode);
-    pm.setClickPickEnabled(getPageType(), m_uuid, true);
+    pm.setClickPickEnabled(getPageType(), m_uuid,
+                           m_pickEnableCheckBox && m_pickEnableCheckBox->isChecked());
     pm.setBoxSelectEnabled(getPageType(), m_uuid, true);
 
     if (m_wholeFaceCheckBox)

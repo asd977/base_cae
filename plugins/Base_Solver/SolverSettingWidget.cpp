@@ -68,6 +68,7 @@ SolverSettingWidget::SolverSettingWidget(QWidget* parent)
     bindCreateBtn(ui->slopeButton, QStringLiteral(":/resources/menu/minimal/analysis-slope.svg"));
     bindCreateBtn(ui->caveButton, QStringLiteral(":/resources/menu/minimal/analysis-cave.svg"));
     bindCreateBtn(ui->blockButton, QStringLiteral(":/resources/menu/minimal/analysis-block.svg"));
+    bindCreateBtn(ui->generalStaticButton, QStringLiteral(":/resources/tree/tree-analysis.svg"));
     bindCreateBtn(ui->batchComputeButton, QStringLiteral(":/resources/actions/act-play.svg"));
     bindCreateBtn(ui->batchStopButton, QStringLiteral(":/resources/actions/act-stop.svg"));
 
@@ -81,6 +82,8 @@ SolverSettingWidget::SolverSettingWidget(QWidget* parent)
             &SolverSettingWidget::createCaveRequested);
     connect(ui->blockButton, &QPushButton::clicked, this,
             &SolverSettingWidget::createBlockRequested);
+    connect(ui->generalStaticButton, &QPushButton::clicked, this,
+            &SolverSettingWidget::createGeneralStaticRequested);
 
     connect(ui->batchSelectAllButton, &QPushButton::clicked, this,
             [this]()
@@ -203,17 +206,18 @@ void SolverSettingWidget::updateDeviceControls()
 }
 
 void SolverSettingWidget::setAnalysisCounts(int seepageCount, int damCount, int slopeCount,
-                                            int caveCount, int blockCount)
+                                            int caveCount, int blockCount, int generalStaticCount)
 {
-    const int total = seepageCount + damCount + slopeCount + caveCount + blockCount;
+    const int total = seepageCount + damCount + slopeCount + caveCount + blockCount + generalStaticCount;
     ui->analysisSummaryLabel->setText(
-        tr("共 %1 个分析\n渗流 %2 · 土石坝 %3 · 边坡 %4\n洞室 %5 · 块体稳定 %6")
+        tr("共 %1 个分析\n渗流 %2 · 土石坝 %3 · 边坡 %4\n洞室 %5 · 块体稳定 %6 · 通用静力 %7")
             .arg(total)
             .arg(seepageCount)
             .arg(damCount)
             .arg(slopeCount)
             .arg(caveCount)
-            .arg(blockCount));
+            .arg(blockCount)
+            .arg(generalStaticCount));
 }
 
 void SolverSettingWidget::setBatchAnalyses(const QVector<QPair<QString, QString>>& analyses)

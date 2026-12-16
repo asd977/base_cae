@@ -81,6 +81,7 @@
 #include "StressBoundaryPage.h"
 #include "DamAnalysisWidget.h"
 #include "DamDynamicAnalysisPage.h"
+#include "GeneralStaticWidget.h"
 #include "GeoStressRegressionWidget.h"
 #include "GeoStressMeasurePointPage.h"
 #include "GeoStressOuterForcePage.h"
@@ -1464,6 +1465,13 @@ void removeCopiedProjectMetadata(const QString& workspacePath)
 QString solverNodeBaseTitle(const QString& kind)
 {
     static const QHash<QString, QString> titles = {
+        {QStringLiteral("GeneralStaticAnalysis"), QStringLiteral("通用静力分析")},
+        {QStringLiteral("BodyForcePage"), QStringLiteral("体积力荷载")},
+        {QStringLiteral("PointForcePage"), QStringLiteral("集中力荷载")},
+        {QStringLiteral("LinearForcePage"), QStringLiteral("线力荷载")},
+        {QStringLiteral("FaceLoadPage"), QStringLiteral("面力荷载")},
+        {QStringLiteral("TemperatureLoadPage"), QStringLiteral("变温荷载")},
+        {QStringLiteral("BeamLoadPage"), QStringLiteral("梁单元荷载")},
         {QStringLiteral("SeepageAnalysis"), QStringLiteral("渗流分析")},
         {QStringLiteral("DamAnalysis"), QStringLiteral("土石坝分析")},
         {QStringLiteral("SlopeStabilityAnalysis"), QStringLiteral("边坡分析")},
@@ -1516,9 +1524,25 @@ QString solverNodeRelationshipHint(ProjectNode* node)
     return hints.value(kind);
 }
 
+bool isStaticLoadNodeKind(const QString& kind)
+{
+    static const QSet<QString> kinds = {
+        QStringLiteral("BodyForcePage"),
+        QStringLiteral("PointForcePage"),
+        QStringLiteral("LinearForcePage"),
+        QStringLiteral("FaceLoadPage"),
+        QStringLiteral("TemperatureLoadPage"),
+        QStringLiteral("BeamLoadPage")};
+    return kinds.contains(kind);
+}
+
 bool solverNodeUsesAutomaticIndex(const QString& kind)
 {
     static const QSet<QString> repeatableKinds = {
+        QStringLiteral("GeneralStaticAnalysis"),
+        QStringLiteral("BodyForcePage"), QStringLiteral("PointForcePage"),
+        QStringLiteral("LinearForcePage"), QStringLiteral("FaceLoadPage"),
+        QStringLiteral("TemperatureLoadPage"), QStringLiteral("BeamLoadPage"),
         QStringLiteral("SeepageAnalysis"), QStringLiteral("DamAnalysis"),
         QStringLiteral("SlopeStabilityAnalysis"), QStringLiteral("SlopeLimitEquilibriumAnalysis"),
         QStringLiteral("CaveExcavationAnalysis"),
@@ -1531,6 +1555,10 @@ bool solverNodeUsesAutomaticIndex(const QString& kind)
 bool solverNodeCanRename(const QString& kind)
 {
     static const QSet<QString> renamableKinds = {
+        QStringLiteral("GeneralStaticAnalysis"),
+        QStringLiteral("BodyForcePage"), QStringLiteral("PointForcePage"),
+        QStringLiteral("LinearForcePage"), QStringLiteral("FaceLoadPage"),
+        QStringLiteral("TemperatureLoadPage"), QStringLiteral("BeamLoadPage"),
         QStringLiteral("SeepageAnalysis"), QStringLiteral("DamAnalysis"),
         QStringLiteral("SlopeStabilityAnalysis"), QStringLiteral("SlopeLimitEquilibriumAnalysis"),
         QStringLiteral("CaveExcavationAnalysis"),
@@ -1557,6 +1585,16 @@ int solverChildOrderRank(ProjectNode* parent, ProjectNode* child)
     const QString parentKind = parent->data(0, ProjectNode::RoleKind).toString();
     const QString childKind = child->data(0, ProjectNode::RoleKind).toString();
     const QString pageType = child->getPage() ? child->getPage()->getPageType() : QString();
+
+    if (parentKind == QStringLiteral("GeneralStaticAnalysis"))
+    {
+        if (childKind == QStringLiteral("BodyForcePage")) return 0;
+        if (childKind == QStringLiteral("PointForcePage")) return 10;
+        if (childKind == QStringLiteral("LinearForcePage")) return 20;
+        if (childKind == QStringLiteral("FaceLoadPage")) return 30;
+        if (childKind == QStringLiteral("TemperatureLoadPage")) return 40;
+        if (childKind == QStringLiteral("BeamLoadPage")) return 50;
+    }
 
     if (parentKind == QStringLiteral("SlopeStabilityAnalysis"))
     {
@@ -1698,11 +1736,29 @@ Solver::Solver()
     initTreeMenu();
 }
 
+Solver::~Solver()
+{
+    if (m_solverProcess)
+        finishSolverProcess(true);
+}
+
+bool Solver::isComputing() const
+{
+    return m_batchActive || (m_solverProcess && m_solverProcess->state() != QProcess::NotRunning);
+}
+
+void Solver::stopActiveComputation()
+{
+    stopSolverExecutable();
+}
+
 void Solver::newProject()
 {
     if (m_root)
         closeProject();
     auto* rootPage = new SolverSettingWidget;
+    connect(rootPage, &SolverSettingWidget::createGeneralStaticRequested,
+            this, &Solver::onGeneralStaticAction);
     connect(rootPage, &SolverSettingWidget::createSeepageRequested,
             this, &Solver::onSeepageAction);
     connect(rootPage, &SolverSettingWidget::createDamRequested,
@@ -1788,7 +1844,16 @@ bool Solver::saveProject()
             childObj["title"] = child->text(0);
             saveSolverCustomTitle(childObj, child);
             childObj["type"] = child->getPage()->getPageType();
-            childObj["state"] = child->getPage()->saveJson();
+            const QString childKind = child->data(0, ProjectNode::RoleKind).toString();
+            if (isStaticLoadNodeKind(childKind))
+            {
+                if (auto* pf = ServiceRegistry::instance().getService<PhysicalFieldService>())
+                    childObj["state"] = pf->serializeLoadNode(child);
+            }
+            else
+            {
+                childObj["state"] = child->getPage()->saveJson();
+            }
             QJsonArray childItems;
             for (ProjectNode* gc : child->getChildren())
             {
@@ -1846,7 +1911,24 @@ bool Solver::loadProject()
         BasePage* analysisPage = nullptr;
         ProjectNode* analysisNode = nullptr;
 
-        if (analysisType == "SeepageAnalysis")
+        if (analysisType == "GeneralStaticAnalysis")
+        {
+            auto* staticPage = new GeneralStaticWidget();
+            analysisNode = new ProjectNode(
+                analysisObj.value("title").toString("通用静力分析"),
+                analysisObj.value("uuid").toString(QUuid::createUuid().toString()), staticPage);
+            staticPage->loadJson(analysisState);
+            connect(staticPage, &GeneralStaticWidget::computeRequested, this,
+                    [this, analysisNode]() { onComputeGeneralStatic(analysisNode); });
+            connect(staticPage, &GeneralStaticWidget::addLoadRequested, this,
+                    [this, analysisNode](const QString& kind)
+                    {
+                        addStaticLoadNode(analysisNode, kind, true);
+                    });
+            connectStopRequest(staticPage);
+            analysisPage = staticPage;
+        }
+        else if (analysisType == "SeepageAnalysis")
         {
             auto* seepagePage = new SeepageWidget();
             analysisNode = new ProjectNode(
@@ -1983,6 +2065,25 @@ bool Solver::loadProject()
             if (type == QStringLiteral("CaveReinforcementField"))
             {
                 legacyCaveReinforcementState = childObj.value("state").toObject();
+                continue;
+            }
+
+            if (isStaticLoadNodeKind(type))
+            {
+                if (auto* pf = ServiceRegistry::instance().getService<PhysicalFieldService>())
+                {
+                    const QString childUuid =
+                        childObj.value("uuid").toString(QUuid::createUuid().toString());
+                    const QString childTitle =
+                        childObj.value("title").toString(solverNodeBaseTitle(type));
+                    if (ProjectNode* loadNode = pf->createStaticLoadNode(type, childTitle, childUuid))
+                    {
+                        setupNodeRole(loadNode, type);
+                        restoreSolverCustomTitle(loadNode, childObj);
+                        pf->deserializeLoadNode(loadNode, childObj.value("state").toObject());
+                        analysisNode->addChild(loadNode);
+                    }
+                }
                 continue;
             }
 
@@ -2561,7 +2662,9 @@ bool Solver::loadProject()
             && countGeoStressChildren(analysisNode, "CaveBlockPlane") == 0)
             addCaveBlockPlaneNode(analysisNode, false);
 
-        if (analysisType == "StressStrainAnalysis" || analysisType == "DamAnalysis")
+        if (analysisType == "GeneralStaticAnalysis")
+            setupNodeRole(analysisNode, "GeneralStaticAnalysis");
+        else if (analysisType == "StressStrainAnalysis" || analysisType == "DamAnalysis")
             setupNodeRole(analysisNode, "DamAnalysis");
         else if (analysisType == "SeepageAnalysis")
             setupNodeRole(analysisNode, "SeepageAnalysis");
@@ -2670,10 +2773,60 @@ bool Solver::loadProject()
 
         // 工程打开时只展示计算分析的直接子节点，不递归展开每个分析。
         analysisNode->setExpanded(false);
+        syncGeneralStaticLoadSummary(analysisNode);
         syncSeepageConditionalNodes(analysisNode);
         syncDamConditionalNodes(analysisNode);
         syncQuietBoundaryNode(analysisNode);
         syncSlopeExcavationNodes(analysisNode, false);
+    }
+
+    // 向后兼容迁移：旧工程保存在顶层“约束与荷载”里的 6 类通用静力荷载，
+    // 自动归并到“通用静力分析”节点下，避免旧工程丢失荷载设置。
+    if (auto* pf = ServiceRegistry::instance().getService<PhysicalFieldService>())
+    {
+        const QList<ProjectNode*> legacyLoads = pf->takeLegacyStaticLoadNodes();
+        if (!legacyLoads.isEmpty())
+        {
+            ProjectNode* targetStatic = nullptr;
+            for (ProjectNode* child : m_root->getChildren())
+            {
+                if (child &&
+                    child->data(0, ProjectNode::RoleKind).toString() ==
+                        QStringLiteral("GeneralStaticAnalysis"))
+                {
+                    targetStatic = child;
+                    break;
+                }
+            }
+            if (!targetStatic)
+            {
+                auto* staticPage = new GeneralStaticWidget();
+                targetStatic = new ProjectNode(
+                    QStringLiteral("通用静力分析"), QUuid::createUuid().toString(), staticPage);
+                setupNodeRole(targetStatic, QStringLiteral("GeneralStaticAnalysis"));
+                connect(staticPage, &GeneralStaticWidget::computeRequested, this,
+                        [this, targetStatic]() { onComputeGeneralStatic(targetStatic); });
+                connect(staticPage, &GeneralStaticWidget::addLoadRequested, this,
+                        [this, targetStatic](const QString& kind)
+                        {
+                            addStaticLoadNode(targetStatic, kind, true);
+                        });
+                connectStopRequest(staticPage);
+                m_root->addChild(targetStatic);
+                targetStatic->setExpanded(false);
+            }
+            for (ProjectNode* loadNode : legacyLoads)
+            {
+                if (!loadNode)
+                    continue;
+                const QString loadKind = loadNode->data(0, ProjectNode::RoleKind).toString();
+                setupNodeRole(loadNode, loadKind);
+                targetStatic->addChild(loadNode);
+            }
+            normalizeChildNodeOrder(targetStatic);
+            syncChildNodeNames(targetStatic);
+            syncGeneralStaticLoadSummary(targetStatic);
+        }
     }
 
     syncAnalysisNodeNames();
@@ -2713,6 +2866,42 @@ void Solver::initAction()
 {
     auto& em = EventManager::instance();
 
+    em.registerHandler(PublicConstants::kActionGeneralStaticKey,
+                       [this](const QVariantMap&)
+                       {
+                           onGeneralStaticAction();
+                       });
+    em.registerHandler(PublicConstants::kActionPhysicalBodyForce,
+                       [this](const QVariantMap&)
+                       {
+                           addStaticLoadNode(nullptr, QStringLiteral("BodyForcePage"), true);
+                       });
+    em.registerHandler(PublicConstants::kActionPhysicalConcentratedForce,
+                       [this](const QVariantMap&)
+                       {
+                           addStaticLoadNode(nullptr, QStringLiteral("PointForcePage"), true);
+                       });
+    em.registerHandler(PublicConstants::kActionPhysicalLinearForce,
+                       [this](const QVariantMap&)
+                       {
+                           addStaticLoadNode(nullptr, QStringLiteral("LinearForcePage"), true);
+                       });
+    em.registerHandler(PublicConstants::kActionPhysicalSurfaceForce,
+                       [this](const QVariantMap&)
+                       {
+                           addStaticLoadNode(nullptr, QStringLiteral("FaceLoadPage"), true);
+                       });
+    em.registerHandler(PublicConstants::kActionPhysicalTemperatureLoad,
+                       [this](const QVariantMap&)
+                       {
+                           addStaticLoadNode(nullptr, QStringLiteral("TemperatureLoadPage"), true);
+                       });
+    em.registerHandler(PublicConstants::kActionPhysicalBeamLoad,
+                       [this](const QVariantMap&)
+                       {
+                           addStaticLoadNode(nullptr, QStringLiteral("BeamLoadPage"), true);
+                       });
+
     em.registerHandler(PublicConstants::kActionSeepageKey,
                        [this](const QVariantMap&)
                        {
@@ -2745,6 +2934,169 @@ void Solver::initAction()
                        {
                            onSpecificationCheckAction();
                        });
+
+    // 渗流 / 土石坝 / 洞室 / 边坡页签子项快捷入口（严格定位到对应分析节点下）
+    em.registerHandler(PublicConstants::kActionSeepageUpstreamBoundary,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("SeepageAnalysis"),
+                               [this]() { onSeepageAction(); },
+                               QStringLiteral("SeepageBoundaryUpstreamWater"),
+                               QStringLiteral("当前渗流分析未启用上游渗流边界，请先在渗流分析设置中调整边界模式。"));
+                       });
+    em.registerHandler(PublicConstants::kActionSeepageDownstreamBoundary,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("SeepageAnalysis"),
+                               [this]() { onSeepageAction(); },
+                               QStringLiteral("SeepageBoundaryDownstreamWater"),
+                               QStringLiteral("当前渗流分析未启用下游渗流边界，请先在渗流分析设置中调整边界模式。"));
+                       });
+    em.registerHandler(PublicConstants::kActionSeepageNaturalBoundary,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("SeepageAnalysis"),
+                               [this]() { onSeepageAction(); },
+                               QStringLiteral("SeepageBoundaryNaturalSeepage"),
+                               QStringLiteral("请先在渗流分析设置中勾选“天然渗流初始面”，开启后即可设置该边界。"));
+                       });
+    em.registerHandler(PublicConstants::kActionSeepageDrainWell,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("SeepageAnalysis"),
+                               [this]() { onSeepageAction(); },
+                               QStringLiteral("SeepageBoundaryDrainWell"),
+                               QStringLiteral("请先在渗流分析设置中启用“排水井”，开启后即可拾取排水井区域。"));
+                       });
+
+    em.registerHandler(PublicConstants::kActionDamFillCycle,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("DamAnalysis"),
+                               [this]() { onStressStrainAction(); },
+                               QStringLiteral("FillStorageCycle"),
+                               QStringLiteral("请先在土石坝分析设置中启用静力填筑/蓄水计算。"));
+                       });
+    em.registerHandler(PublicConstants::kActionDamDynamic,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("DamAnalysis"),
+                               [this]() { onStressStrainAction(); },
+                               QStringLiteral("DamDynamicAnalysis"),
+                               QStringLiteral("请先在土石坝分析设置中切换到动力计算或静动力联合模式。"));
+                       });
+    em.registerHandler(PublicConstants::kActionDamUpstreamFace,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("DamAnalysis"),
+                               [this]() { onStressStrainAction(); },
+                               QStringLiteral("StressBoundaryDamUpstream"),
+                               QStringLiteral("请先在“填筑蓄水”中开启水压力面荷载，开启后即可拾取上游水压力作用面。"));
+                       });
+    em.registerHandler(PublicConstants::kActionDamBaseFace,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("DamAnalysis"),
+                               [this]() { onStressStrainAction(); },
+                               QStringLiteral("StressBoundaryDamBase"),
+                               QStringLiteral("请先在“填筑蓄水”中启用坝基扬压力（非均质坝），开启后即可拾取坝基扬压力作用面。"));
+                       });
+    em.registerHandler(PublicConstants::kActionDamIceRegion,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("DamAnalysis"),
+                               [this]() { onStressStrainAction(); },
+                               QStringLiteral("DamIceRegion"),
+                               QStringLiteral("请先在土石坝分析设置中开启“冻融/结冰”，开启后即可拾取结冰区域。"));
+                       });
+
+    em.registerHandler(PublicConstants::kActionCaveGeoStress,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("CaveExcavationAnalysis"),
+                               [this]() { onCaveExcavationAction(); },
+                               QStringLiteral("GeoStressRegressionAnalysis"),
+                               QStringLiteral("请先在洞室开挖工程中检查地应力回归子节点。"));
+                       });
+    em.registerHandler(PublicConstants::kActionCaveSupport,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("CaveExcavationAnalysis"),
+                               [this]() { onCaveExcavationAction(); },
+                               QStringLiteral("CaveSupportComputation"),
+                               QStringLiteral("请先在洞室开挖工程中检查开挖与加固子节点。"));
+                       });
+    em.registerHandler(PublicConstants::kActionCaveAddExcavationBody,
+                       [this](const QVariantMap&)
+                       {
+                           ProjectNode* cave = resolveOrCreateAnalysisNode(
+                               QStringLiteral("CaveExcavationAnalysis"),
+                               [this]() { onCaveExcavationAction(); });
+                           if (!cave)
+                               return;
+                           if (ProjectNode* support =
+                                   findChildByPageType(cave, QStringLiteral("CaveSupportComputation")))
+                           {
+                               cave->setExpanded(true);
+                               support->setExpanded(true);
+                               addCaveExcavationBodyNode(support, true);
+                           }
+                       });
+    em.registerHandler(PublicConstants::kActionCaveAddBlockPlane,
+                       [this](const QVariantMap&)
+                       {
+                           ProjectNode* block = resolveOrCreateAnalysisNode(
+                               QStringLiteral("CaveBlockStabilityAnalysis"),
+                               [this]() { onCaveBlockStabilityAction(); });
+                           if (block)
+                           {
+                               block->setExpanded(true);
+                               addCaveBlockPlaneNode(block, true);
+                           }
+                       });
+
+    em.registerHandler(PublicConstants::kActionSlopeAddExcavationStage,
+                       [this](const QVariantMap&)
+                       {
+                           ProjectNode* slope = resolveOrCreateAnalysisNode(
+                               QStringLiteral("SlopeStabilityAnalysis"),
+                               [this]() { onSlopeStabilityAction(); });
+                           auto* slopePage =
+                               slope ? dynamic_cast<SlopeStabilityWidget*>(slope->getPage()) : nullptr;
+                           if (!slope || !slopePage || !slopePage->excavationSettings())
+                               return;
+                           if (!slopePage->excavationEnabled())
+                           {
+                               if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+                                   pm->setCurrentItem(slope);
+                               QMessageBox::information(
+                                   nullptr, QStringLiteral("分步开挖未启用"),
+                                   QStringLiteral("请先在当前边坡分析页面中启用分步开挖，启用后即可新增开挖级。"));
+                               return;
+                           }
+                           const int idx = slopePage->excavationSettings()->addStage();
+                           navigateToSlopeExcavationStage(slope, idx);
+                       });
+    em.registerHandler(PublicConstants::kActionSlopeQuietBoundary,
+                       [this](const QVariantMap&)
+                       {
+                           openAnalysisChildByShortcut(
+                               QStringLiteral("SlopeStabilityAnalysis"),
+                               [this]() { onSlopeStabilityAction(); },
+                               QStringLiteral("QuietBoundary"),
+                               QStringLiteral("请先在当前边坡分析页面中切换到动力模式并勾选“考虑粘弹性边界”。"));
+                       });
 }
 
 void Solver::initTreeMenu()
@@ -2766,6 +3118,8 @@ void Solver::initTreeMenu()
             if (kind == QStringLiteral("SolverRoot"))
             {
                 ContextMenuHub::addSeparator(menu);
+                ContextMenuHub::addAction(menu, this, "新增通用静力分析",
+                                          [this]() { onGeneralStaticAction(); });
                 ContextMenuHub::addAction(menu, this, "新增渗流分析",
                                           [this]() { onSeepageAction(); });
                 ContextMenuHub::addAction(menu, this, "新增土石坝分析",
@@ -2781,7 +3135,30 @@ void Solver::initTreeMenu()
                 return;
             }
 
-            if (kind == QStringLiteral("SeepageAnalysis"))
+            if (kind == QStringLiteral("GeneralStaticAnalysis"))
+            {
+                ContextMenuHub::addSeparator(menu);
+                const auto addLoadAction = [&](const char* label, const char* loadKind)
+                {
+                    const QString kindStr = QString::fromLatin1(loadKind);
+                    ContextMenuHub::addAction(
+                        menu, this, label,
+                        [this, uuid, kindStr]()
+                        {
+                            auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>();
+                            auto* analysisNode = pm ? pm->findNodeByUuid(uuid) : nullptr;
+                            if (analysisNode)
+                                addStaticLoadNode(analysisNode, kindStr, true);
+                        });
+                };
+                addLoadAction("新建体积力荷载", "BodyForcePage");
+                addLoadAction("新建集中力荷载", "PointForcePage");
+                addLoadAction("新建线力荷载", "LinearForcePage");
+                addLoadAction("新建面力荷载", "FaceLoadPage");
+                addLoadAction("新建变温荷载", "TemperatureLoadPage");
+                addLoadAction("新建梁单元荷载", "BeamLoadPage");
+            }
+            else if (kind == QStringLiteral("SeepageAnalysis"))
             {
                 auto* sp = dynamic_cast<SeepageWidget*>(menuNode->getPage());
                 if (sp && sp->effectiveNaturalFreeSurfaceEnabled())
@@ -2983,6 +3360,22 @@ void Solver::deleteNodeRecursively(ProjectNode* node) const
 
     if (BasePage* page = node->getPage())
     {
+        const QString kind = node->data(0, ProjectNode::RoleKind).toString();
+        if (isStaticLoadNodeKind(kind))
+        {
+            const QString domain = page->getPageType();
+            const QString nodeUuid = node->getUuid();
+            if (!domain.isEmpty() && !nodeUuid.isEmpty())
+            {
+                PickManager::instance().clearPreviewSelection(domain, nodeUuid, PickMode::Node);
+                PickManager::instance().clearPreviewSelection(domain, nodeUuid, PickMode::Edge);
+                PickManager::instance().clearPreviewSelection(domain, nodeUuid, PickMode::Face);
+                PickManager::instance().clearSelection(domain, nodeUuid, PickMode::Node);
+                PickManager::instance().clearSelection(domain, nodeUuid, PickMode::Edge);
+                PickManager::instance().clearSelection(domain, nodeUuid, PickMode::Face);
+            }
+        }
+        page->beforeUnload();
         node->setPage(nullptr);
         delete page;
     }
@@ -3066,6 +3459,10 @@ void Solver::removeNodeByUuid(const QString& uuid)
     {
         syncDamAnalysisMCase(parent);
         syncDamConditionalNodes(parent);
+    }
+    if (parent->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("GeneralStaticAnalysis"))
+    {
+        syncGeneralStaticLoadSummary(parent);
     }
     if (auto* supportPage = dynamic_cast<CaveSupportComputationPage*>(parent->getPage()))
     {
@@ -3196,6 +3593,10 @@ void Solver::renameNodeByUuid(const QString& uuid)
 
     if (parent == m_root)
         updateAnalysisManifestName(node);
+    else if (parent &&
+             parent->data(0, ProjectNode::RoleKind).toString() ==
+                 QStringLiteral("GeneralStaticAnalysis"))
+        syncGeneralStaticLoadSummary(parent);
 }
 
 void Solver::moveNodeByUuid(const QString& uuid, int direction)
@@ -3335,6 +3736,7 @@ void Solver::refreshRootOverview() const
     int slope = 0;
     int cave = 0;
     int block = 0;
+    int generalStatic = 0;
     for (ProjectNode* child : m_root->getChildren())
     {
         const QString kind = child ? child->data(0, ProjectNode::RoleKind).toString() : QString();
@@ -3344,8 +3746,9 @@ void Solver::refreshRootOverview() const
                  || kind == QStringLiteral("SlopeLimitEquilibriumAnalysis")) ++slope;
         else if (kind == QStringLiteral("CaveExcavationAnalysis")) ++cave;
         else if (kind == QStringLiteral("CaveBlockStabilityAnalysis")) ++block;
+        else if (kind == QStringLiteral("GeneralStaticAnalysis")) ++generalStatic;
     }
-    page->setAnalysisCounts(seepage, dam, slope, cave, block);
+    page->setAnalysisCounts(seepage, dam, slope, cave, block, generalStatic);
 
     QVector<QPair<QString, QString>> batchItems;
     for (ProjectNode* node : batchComputableNodes())
@@ -3364,6 +3767,7 @@ QVector<ProjectNode*> Solver::batchComputableNodes() const
         return nodes;
 
     static const QSet<QString> computableKinds = {
+        QStringLiteral("GeneralStaticAnalysis"),
         QStringLiteral("SeepageAnalysis"),
         QStringLiteral("DamAnalysis"),
         QStringLiteral("SlopeStabilityAnalysis"),
@@ -3411,7 +3815,9 @@ bool Solver::dispatchBatchCompute(ProjectNode* node)
 
     const QString kind = node->data(0, ProjectNode::RoleKind).toString();
     m_batchDispatching = true;
-    if (kind == QStringLiteral("SeepageAnalysis"))
+    if (kind == QStringLiteral("GeneralStaticAnalysis"))
+        onComputeGeneralStatic(node);
+    else if (kind == QStringLiteral("SeepageAnalysis"))
         onComputeSeepage(node);
     else if (kind == QStringLiteral("DamAnalysis"))
         onComputeStressStrain(node);
@@ -4437,6 +4843,143 @@ void Solver::addCaveBlockPlaneNode(ProjectNode* blockNode, bool setCurrent) cons
         if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
             pm->setCurrentItem(node);
     }
+}
+
+void Solver::onGeneralStaticAction()
+{
+    if (!m_root)
+        return;
+    auto* staticPage = new GeneralStaticWidget();
+    const QString analysisName = QStringLiteral("通用静力分析");
+    auto* analysisNode = new ProjectNode(analysisName, QUuid::createUuid().toString(), staticPage);
+    setupNodeRole(analysisNode, QStringLiteral("GeneralStaticAnalysis"));
+
+    connect(staticPage, &GeneralStaticWidget::computeRequested, this,
+            [this, analysisNode]() { onComputeGeneralStatic(analysisNode); });
+    connect(staticPage, &GeneralStaticWidget::addLoadRequested, this,
+            [this, analysisNode](const QString& kind)
+            {
+                addStaticLoadNode(analysisNode, kind, true);
+            });
+    connectStopRequest(staticPage);
+
+    m_root->addChild(analysisNode);
+    analysisNode->setExpanded(true);
+    syncAnalysisNodeNames();
+    syncGeneralStaticLoadSummary(analysisNode);
+    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+        pm->setCurrentItem(analysisNode);
+}
+
+ProjectNode* Solver::resolveOrCreateAnalysisNode(const QString& kind,
+                                                 const std::function<void()>& createAction)
+{
+    if (!m_root)
+        return nullptr;
+
+    if (QTreeWidget* tree = m_root->treeWidget())
+    {
+        if (auto* current = dynamic_cast<ProjectNode*>(tree->currentItem()))
+        {
+            if (ProjectNode* owner = topLevelAnalysisNode(current))
+            {
+                if (owner->data(0, ProjectNode::RoleKind).toString() == kind)
+                    return owner;
+            }
+        }
+    }
+
+    for (ProjectNode* child : m_root->getChildren())
+    {
+        if (child && child->data(0, ProjectNode::RoleKind).toString() == kind)
+            return child;
+    }
+
+    if (createAction)
+        createAction();
+
+    ProjectNode* lastCreated = nullptr;
+    for (ProjectNode* child : m_root->getChildren())
+    {
+        if (child && child->data(0, ProjectNode::RoleKind).toString() == kind)
+            lastCreated = child;
+    }
+    return lastCreated;
+}
+
+void Solver::openAnalysisChildByShortcut(const QString& analysisKind,
+                                         const std::function<void()>& createAction,
+                                         const QString& childPageType,
+                                         const QString& hiddenHint)
+{
+    ProjectNode* analysis = resolveOrCreateAnalysisNode(analysisKind, createAction);
+    if (!analysis)
+        return;
+
+    ProjectNode* target = findChildByPageType(analysis, childPageType);
+    if (!target || target->data(0, ProjectNode::RoleConditionallyHidden).toBool() || target->isHidden())
+    {
+        if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+            pm->setCurrentItem(analysis);
+        if (!hiddenHint.isEmpty())
+            QMessageBox::information(nullptr, analysis->text(0), hiddenHint);
+        return;
+    }
+
+    analysis->setExpanded(true);
+    if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+        pm->setCurrentItem(target);
+}
+
+void Solver::addStaticLoadNode(ProjectNode* analysisNode, const QString& kind, bool setCurrent)
+{
+    if (!isStaticLoadNodeKind(kind))
+        return;
+    auto* pf = ServiceRegistry::instance().getService<PhysicalFieldService>();
+    if (!pf)
+        return;
+
+    if (!analysisNode)
+    {
+        analysisNode = resolveOrCreateAnalysisNode(
+            QStringLiteral("GeneralStaticAnalysis"), [this]() { onGeneralStaticAction(); });
+    }
+    if (!analysisNode)
+        return;
+
+    ProjectNode* loadNode = pf->createStaticLoadNode(kind, solverNodeBaseTitle(kind));
+    if (!loadNode)
+        return;
+    setupNodeRole(loadNode, kind);
+    analysisNode->addChild(loadNode);
+    normalizeChildNodeOrder(analysisNode);
+    syncChildNodeNames(analysisNode);
+    syncGeneralStaticLoadSummary(analysisNode);
+    analysisNode->setExpanded(true);
+    if (setCurrent)
+    {
+        if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
+            pm->setCurrentItem(loadNode);
+    }
+}
+
+void Solver::syncGeneralStaticLoadSummary(ProjectNode* analysisNode) const
+{
+    if (!analysisNode)
+        return;
+    auto* staticPage = dynamic_cast<GeneralStaticWidget*>(analysisNode->getPage());
+    if (!staticPage)
+        return;
+
+    QStringList titles;
+    for (ProjectNode* child : analysisNode->getChildren())
+    {
+        if (!child)
+            continue;
+        if (isStaticLoadNodeKind(child->data(0, ProjectNode::RoleKind).toString()))
+            titles.push_back(child->text(0));
+    }
+    staticPage->setLoadSummary(titles);
 }
 
 void Solver::onSeepageAction()
@@ -6755,6 +7298,91 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
     }
 }
 
+void Solver::onComputeGeneralStatic(ProjectNode* analysisNode)
+{
+    try
+    {
+        if (m_batchActive && !m_batchDispatching)
+        {
+            QMessageBox::information(nullptr, QStringLiteral("批量计算进行中"),
+                                     QStringLiteral("请先完成或停止当前批量计算。"));
+            return;
+        }
+        m_pendingComputeWidget = qobject_cast<QWidget*>(sender());
+        const QString projectDir =
+            PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
+        if (!beginCommonCompute(analysisNode, QStringLiteral("通用静力分析")))
+            return;
+
+        const QString runDir = SolverFilePaths::outputRoot(projectDir);
+        QFile iautoFile(QDir(runDir).absoluteFilePath(QStringLiteral("MESG_IAUTO.DAT")));
+        if (!iautoFile.open(QIODevice::WriteOnly | QIODevice::Text))
+        {
+            solverWarning(nullptr, QStringLiteral("无法开始计算"),
+                          QStringLiteral("通用静力计算数据准备失败。请保存工程后重试。"));
+            clearSolverRunDirectory();
+            return;
+        }
+        {
+            QTextStream os(&iautoFile);
+            os << "8\n";
+        }
+
+        auto* staticPage = dynamic_cast<GeneralStaticWidget*>(analysisNode->getPage());
+        if (!staticPage)
+        {
+            clearSolverRunDirectory();
+            return;
+        }
+
+        QString validationError;
+        if (!staticPage->validateInputs(&validationError))
+        {
+            clearSolverRunDirectory();
+            solverWarning(nullptr, QStringLiteral("请完善静力分析设置"), validationError);
+            return;
+        }
+
+        if (!forceIiinLayersToOne(runDir))
+        {
+            solverWarning(nullptr, QStringLiteral("请检查网格"),
+                          QStringLiteral("当前网格不满足通用静力计算要求。请检查网格设置后重试。"));
+            clearSolverRunDirectory();
+            return;
+        }
+
+        if (!staticPage->exportIslopDatFile())
+        {
+            clearSolverRunDirectory();
+            solverWarning(nullptr, QStringLiteral("无法开始计算"),
+                          QStringLiteral("通用静力计算数据准备失败。请检查设置后重试。"));
+            return;
+        }
+
+        // READ_IIWL 在维度回退时会读取 DIR/IIIN.DAT，需同步当前网格副本到运行根目录。
+        QFile source(QDir(SolverFilePaths::outputInputDirectory(projectDir))
+                         .filePath(QStringLiteral("IIIN.DAT")));
+        QSaveFile target(QDir(runDir).filePath(QStringLiteral("IIIN.DAT")));
+        const bool opened = source.open(QIODevice::ReadOnly);
+        const QByteArray bytes = opened ? source.readAll() : QByteArray();
+        if (!opened || bytes.isEmpty() || !target.open(QIODevice::WriteOnly) ||
+            target.write(bytes) != bytes.size() || !target.commit())
+        {
+            clearSolverRunDirectory();
+            solverWarning(nullptr, QStringLiteral("无法开始计算"),
+                          QStringLiteral("无法准备通用静力计算网格。"));
+            return;
+        }
+
+        launchSolverExecutable(analysisNode, QStringLiteral("通用静力分析"));
+    }
+    catch (const std::exception& e)
+    {
+        clearSolverRunDirectory();
+        qCWarning(caeSolverLog) << "通用静力分析计算失败:" << e.what();
+    }
+}
+
 void Solver::onComputeSlopeStability(ProjectNode* analysisNode)
 {
     try
@@ -8874,24 +9502,74 @@ bool Solver::beginCommonCompute(
     auto* physicalFieldService = ServiceRegistry::instance().getService<PhysicalFieldService>();
     if (physicalFieldService)
     {
-        if(physicalFieldService->hasPrescribedDisplacements())
+        const bool isGeneralStatic =
+            owner && dynamic_cast<GeneralStaticWidget*>(owner->getPage()) != nullptr;
+        auto* slope = owner ? dynamic_cast<SlopeStabilityWidget*>(owner->getPage()) : nullptr;
+        const auto slopeState = slope ? slope->saveJson() : QJsonObject();
+        const auto slopeValues = slopeState.value(QStringLiteral("base_values")).toArray();
+        const bool isLegacySlopeCustomLoad =
+            slope != nullptr && slopeValues.size() >= 19 &&
+            slopeValues[7].toString() == QStringLiteral("2") &&
+            slopeValues[18].toString() == QStringLiteral("1");
+
+        if (physicalFieldService->hasPrescribedDisplacements() &&
+            !isGeneralStatic && !isLegacySlopeCustomLoad)
         {
-            auto* slope=dynamic_cast<SlopeStabilityWidget*>(owner->getPage());
-            const auto state=slope?slope->saveJson():QJsonObject();
-            const auto values=state.value(QStringLiteral("base_values")).toArray();
-            if(values.size()<19||values[7].toString()!=QStringLiteral("2")||values[18].toString()!=QStringLiteral("1"))
+            solverWarning(
+                nullptr, QStringLiteral("请检查指定位移"),
+                QStringLiteral("当前自动施工、动力或渗流流程不会采用独立指定位移。请使用“通用静力分析”工况。"));
+            return fail();
+        }
+        if (!physicalFieldService->generateIIIDFile())
+        {
+            qCWarning(caeSolverLog).noquote()
+                << QStringLiteral("位移约束文件 IIID.DAT 生成失败：%1").arg(inputDir.absolutePath());
+            return fail();
+        }
+
+        // 严格按节点作用域导出 IIWL.DAT：
+        // - 通用静力分析：仅导出本分析节点下绑定的荷载子节点；
+        // - 兼容旧版边坡自定义外部荷载：优先本节点，其次回退到迁移后的首个通用静力节点；
+        // - 其他专有分析（土石坝/洞室/渗流/默认边坡）：传空作用域，避免误导性检查或串味。
+        ProjectNode* loadScopeRoot = nullptr;
+        if (isGeneralStatic)
+        {
+            loadScopeRoot = owner;
+        }
+        else if (isLegacySlopeCustomLoad)
+        {
+            bool ownerHasLoads = false;
+            for (ProjectNode* child : owner->getChildren())
             {
-                solverWarning(nullptr,QStringLiteral("请检查指定位移"),
-                    QStringLiteral("当前自动施工、动力或渗流流程不会采用独立指定位移。请使用自定义荷载的静力工况。"));
-                return fail();
+                if (child && isStaticLoadNodeKind(child->data(0, ProjectNode::RoleKind).toString()))
+                {
+                    ownerHasLoads = true;
+                    break;
+                }
+            }
+            if (ownerHasLoads)
+            {
+                loadScopeRoot = owner;
+            }
+            else if (m_root)
+            {
+                for (ProjectNode* analysis : m_root->getChildren())
+                {
+                    if (analysis &&
+                        analysis->data(0, ProjectNode::RoleKind).toString() ==
+                            QStringLiteral("GeneralStaticAnalysis"))
+                    {
+                        loadScopeRoot = analysis;
+                        break;
+                    }
+                }
             }
         }
-        if(!physicalFieldService->generateIIIDFile())
-        {qCWarning(caeSolverLog).noquote()<<QStringLiteral("位移约束文件 IIID.DAT 生成失败：%1").arg(inputDir.absolutePath());return fail();}
-        if (!physicalFieldService->generateIIWLFile())
+
+        if (!physicalFieldService->generateIIWLFileForScope(loadScopeRoot))
         {
             solverWarning(nullptr, QStringLiteral("请检查荷载设置"),
-                QStringLiteral("无法生成当前荷载，请修正荷载设置后重试。"));
+                          QStringLiteral("无法生成当前荷载，请修正荷载设置后重试。"));
             return fail();
         }
     }
@@ -9319,7 +9997,7 @@ int Solver::solverModeFromAnalysisType(const QString& analysisType) const
         analysisType.contains("开挖")) {
         return 6;
     }
-    if (analysisType.contains("边坡"))
+    if (analysisType.contains("边坡") || analysisType.contains("通用静力"))
         return 7;
     return 0;
 }

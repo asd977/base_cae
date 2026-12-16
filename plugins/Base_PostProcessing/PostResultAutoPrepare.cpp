@@ -1622,6 +1622,16 @@ QString resultGroupDisplayName(const QString& projectDir, const QString& sourceD
                        : QStringLiteral("洞室计算汇总");
     }
 
+    if (kind == QStringLiteral("GeneralStaticAnalysis"))
+    {
+        if (workspaceRoot || leaf == QStringLiteral("CASE01"))
+            return QStringLiteral("静力计算结果");
+        stage = genericCaseStageDisplayName(relative, leaf);
+        if (!stage.isEmpty())
+            return stage;
+        return QStringLiteral("静力计算结果");
+    }
+
     if (kind == QStringLiteral("SlopeStabilityAnalysis"))
     {
         stage = slopeStageDisplayName(relative, leaf);

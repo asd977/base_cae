@@ -30,8 +30,8 @@ public:
  }
  void start(){if(!isEnabled())return;page->beforeLoad();active=true;}
  void stop(){if(active){page->beforeUnload();active=false;}}
- QString summary(){return QStringLiteral("已选择 %1 %2；可在模型中框选，或按边界分组添加。")
-     .arg(page->selectionCount()).arg(page->saveJson()["pick_mode"].toString()=="face"?QStringLiteral("个网格面"):QStringLiteral("条网格边"));}
+ QString summary(){return QStringLiteral("已选择 %1 %2；可在模型中点选/框选，或按边界分组添加。")
+     .arg(page->selectionCount()).arg(page->isFacePickMode()?QStringLiteral("个网格面"):QStringLiteral("条网格边"));}
  QJsonObject save(){
   auto state=page->saveJson();
   for(const auto key:{"face_solid","face_line","edge_solid","edge_line"}){

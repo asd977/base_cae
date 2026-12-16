@@ -93,6 +93,8 @@ QString defaultContextActionIconPath(const QString& text, const QString& command
         return QStringLiteral(":/resources/menu/minimal/load-seismic.svg");
 
     // 计算分析
+    if (text.contains(QStringLiteral("通用静力")))
+        return QStringLiteral(":/resources/tree/tree-analysis.svg");
     if (text.contains(QStringLiteral("渗流")))
         return QStringLiteral(":/resources/menu/minimal/analysis-seepage.svg");
     if (text.contains(QStringLiteral("极限平衡")) || text.contains(QStringLiteral("规范验算")))

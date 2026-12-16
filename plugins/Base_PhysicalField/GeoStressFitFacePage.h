@@ -52,6 +52,7 @@ class GeoStressFitFacePage : public BasePage
   private:
     Ui::GeoStressFitFacePage* ui = nullptr;
     PickMode m_activeMode = PickMode::Edge; // 记录 unload 时用哪个 mode deactivate
+    QCheckBox* m_pickEnableCheckBox = nullptr;
     QCheckBox* m_wholeFaceCheckBox = nullptr;
     QCheckBox* m_showPreviewCheckBox = nullptr;
     QLabel* m_selectionStatusLabel = nullptr;

@@ -4365,14 +4365,22 @@ void PickManager::setClickPickEnabled(const QString& domain, const QString& uuid
 
 void PickManager::emitInteractionStatus()
 {
+    auto setCrosshairProp = [this](bool crosshair)
+    {
+        if (property("pickCursorCrosshair").toBool() != crosshair)
+            setProperty("pickCursorCrosshair", crosshair);
+    };
+
     if (m_currentDomain.isEmpty() || m_currentUUid.isEmpty())
     {
+        setCrosshairProp(false);
         emit interactionStatusChanged(QString(), false);
         return;
     }
 
     if (cellPickingActive())
     {
+        setCrosshairProp(true);
         const QString toolText =
             (m_cellPickTool == CellPickTool::Box)
                 ? QStringLiteral("矩形框选")
@@ -4401,6 +4409,7 @@ void PickManager::emitInteractionStatus()
 
     const bool clickOn = isClickPickEnabledForActive();
     const bool boxOn = isBoxSelectEnabledForActive();
+    setCrosshairProp(clickOn);
     QStringList hints;
     if (clickOn)
         hints << QStringLiteral("%1点选已开启（左键点击选择）").arg(modeText);

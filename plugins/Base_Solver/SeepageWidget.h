@@ -13,6 +13,7 @@ namespace Ui
 class SeepageWidget;
 }
 
+class QLabel;
 class QPushButton;
 class SeepageBoundaryPage;
 
@@ -67,6 +68,7 @@ class SeepageWidget : public BasePage
     Ui::SeepageWidget* ui;
     QPushButton* m_btnNaturalSurface = nullptr;
     QPushButton* m_btnDrainWell = nullptr;
+    QLabel* m_labelBoundaryWarning = nullptr;
     SeepageBoundaryPage* upstreamBoundaryPage_ = nullptr;
     SeepageBoundaryPage* downstreamBoundaryPage_ = nullptr;
 

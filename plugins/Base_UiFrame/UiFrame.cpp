@@ -4,9 +4,11 @@
 #include <PublicConstants.h>
 #include <ServiceRegistry.h>
 #include <services/MaterialManagerService.h>
+#include <services/SolverService.h>
 #include <StyleManager.h>
 #include <ThemedIcon.h>
 #include <SettingsLayout.h>
+#include <QCloseEvent>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QShowEvent>
@@ -439,6 +441,21 @@ UiFrame::~UiFrame()
 
 void UiFrame::closeEvent(QCloseEvent* event)
 {
+    if (auto* solver = ServiceRegistry::instance().getService<SolverService>();
+        solver && solver->isComputing())
+    {
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("确认退出"),
+            QStringLiteral("当前有求解计算正在运行，是否终止计算并退出软件？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes)
+        {
+            if (event)
+                event->ignore();
+            return;
+        }
+        solver->stopActiveComputation();
+    }
     storeUiState();
     SARibbonMainWindow::closeEvent(event);
 }
@@ -2136,40 +2153,40 @@ void UiFrame::buildRibbonTabs()
         auto* cate = m_ribbon->addCategoryPage("约束与荷载");
         cate->setObjectName("boundObj");
 
-               // ---------- 约束 ----------
+               // ---------- 公共边界 ----------
         {
-            auto* panel = cate->addPannel("约束");
+            auto* panel = cate->addPannel("公共边界");
 
             auto* actDisplacement =
                 makeAction(this, ":/resources/menu/minimal/constraint.svg", "&位移约束");
+            auto* actSeismicAndAddedMass =
+                makeAction(this, ":/resources/menu/minimal/load-seismic.svg", "&地震表");
 
             addActionToPanel(panel, actDisplacement, 3);
+            addActionToPanel(panel, actSeismicAndAddedMass, 3);
 
             bindEvent(this, actDisplacement,
                       PublicConstants::kActionPhysicalDisplacementConstraint);
+            bindEvent(this, actSeismicAndAddedMass,
+                      PublicConstants::kActionPhysicalSeismicAndAddedMass);
         }
 
-               // ---------- 地应力 ----------
+               // ---------- 通用静力 ----------
         {
-            auto* panel = cate->addPannel("地应力");
+            auto* panel = cate->addPannel("通用静力");
 
-            auto* actGeoStressPoint =
-                makeAction(this, ":/resources/menu/minimal/load-geostress-point.svg",
-                           "&现场地应力");
-            auto* actGeoStressFitFace =
-                makeAction(this, ":/resources/menu/minimal/load-geostress-face.svg",
-                           "&梯形边界");
+            auto* actGeneralStatic =
+                makeAction(this, ":/resources/tree/tree-analysis.svg", "&通用静力");
+            actGeneralStatic->setToolTip(
+                QStringLiteral("新建通用静力分析工况，适用于任意二维/三维模型的静力荷载计算。"));
 
-            addActionToPanel(panel, actGeoStressPoint, 3);
-            addActionToPanel(panel, actGeoStressFitFace, 3);
-
-            bindEvent(this, actGeoStressPoint, PublicConstants::kActionPhysicalGeoStressPoint);
-            bindEvent(this, actGeoStressFitFace, PublicConstants::kActionPhysicalGeoStressFitFace);
+            addActionToPanel(panel, actGeneralStatic, 3);
+            bindEvent(this, actGeneralStatic, PublicConstants::kActionGeneralStaticKey);
         }
 
-               // ---------- 荷载 ----------
+               // ---------- 静力荷载（自动绑定到当前通用静力分析） ----------
         {
-            auto* panel = cate->addPannel("荷载");
+            auto* panel = cate->addPannel("静力荷载");
 
             auto* actBodyForce =
                 makeAction(this, ":/resources/menu/minimal/load-body-force.svg", "&体积力");
@@ -2183,8 +2200,6 @@ void UiFrame::buildRibbonTabs()
                 makeAction(this, ":/resources/menu/minimal/load-temperature.svg", "&变温");
             auto* actBeamLoad =
                 makeAction(this, ":/resources/menu/minimal/load-beam.svg", "&梁单元");
-            auto* actSeismicAndAddedMass =
-                makeAction(this, ":/resources/menu/minimal/load-seismic.svg", "&地震表");
 
             addActionToPanel(panel, actBodyForce, 2);
             addActionToPanel(panel, actConcentratedForce, 2);
@@ -2192,7 +2207,6 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(panel, actSurfaceForce, 2);
             addActionToPanel(panel, actTemperatureLoad, 2);
             addActionToPanel(panel, actBeamLoad, 2);
-            addActionToPanel(panel, actSeismicAndAddedMass, 2);
 
             bindEvent(this, actBodyForce, PublicConstants::kActionPhysicalBodyForce);
             bindEvent(this, actConcentratedForce,
@@ -2201,19 +2215,38 @@ void UiFrame::buildRibbonTabs()
             bindEvent(this, actSurfaceForce, PublicConstants::kActionPhysicalSurfaceForce);
             bindEvent(this, actTemperatureLoad, PublicConstants::kActionPhysicalTemperatureLoad);
             bindEvent(this, actBeamLoad, PublicConstants::kActionPhysicalBeamLoad);
-            bindEvent(this, actSeismicAndAddedMass,
-                      PublicConstants::kActionPhysicalSeismicAndAddedMass);
         }
     }
 
     {
         auto* cate = m_ribbon->addCategoryPage("渗流");
         cate->setObjectName("seepageAnalysisObj");
-        auto* panel = cate->addPannel("分析");
-        auto* actParam =
-            makeAction(this, ":/resources/menu/minimal/analysis-seepage.svg", "&渗流分析");
-        addActionToPanel(panel, actParam, 3);
-        bindEvent(this, actParam, PublicConstants::kActionSeepageKey);
+        {
+            auto* panel = cate->addPannel("分析");
+            auto* actParam =
+                makeAction(this, ":/resources/menu/minimal/analysis-seepage.svg", "&渗流分析");
+            addActionToPanel(panel, actParam, 3);
+            bindEvent(this, actParam, PublicConstants::kActionSeepageKey);
+        }
+        {
+            auto* panel = cate->addPannel("边界条件");
+            auto* actUp =
+                makeAction(this, ":/resources/menu/minimal/load-surface.svg", "上游边界");
+            auto* actDown =
+                makeAction(this, ":/resources/menu/minimal/load-linear.svg", "下游边界");
+            auto* actNatural =
+                makeAction(this, ":/resources/menu/minimal/mat-builtin-seepage.svg", "天然初始面");
+            auto* actDrain =
+                makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "排水井区域");
+            addActionToPanel(panel, actUp, 2);
+            addActionToPanel(panel, actDown, 2);
+            addActionToPanel(panel, actNatural, 2);
+            addActionToPanel(panel, actDrain, 2);
+            bindEvent(this, actUp, PublicConstants::kActionSeepageUpstreamBoundary);
+            bindEvent(this, actDown, PublicConstants::kActionSeepageDownstreamBoundary);
+            bindEvent(this, actNatural, PublicConstants::kActionSeepageNaturalBoundary);
+            bindEvent(this, actDrain, PublicConstants::kActionSeepageDrainWell);
+        }
     }
 
            // =========================
@@ -2223,41 +2256,100 @@ void UiFrame::buildRibbonTabs()
     {
         auto* cate = m_ribbon->addCategoryPage("土石坝");
         cate->setObjectName("damAnalysisObj");
-        auto* panel = cate->addPannel("计算");
-        auto* actStress =
-            makeAction(this, ":/resources/menu/minimal/analysis-dam.svg", "&土石坝计算");
-        addActionToPanel(panel, actStress, 3);
-        bindEvent(this, actStress, PublicConstants::kActionStressStrainKey);
+        {
+            auto* panel = cate->addPannel("计算");
+            auto* actStress =
+                makeAction(this, ":/resources/menu/minimal/analysis-dam.svg", "&土石坝计算");
+            addActionToPanel(panel, actStress, 3);
+            bindEvent(this, actStress, PublicConstants::kActionStressStrainKey);
+        }
+        {
+            auto* panel = cate->addPannel("工况与边界");
+            auto* actFill =
+                makeAction(this, ":/resources/menu/geometry/dam-earth.svg", "填筑蓄水");
+            auto* actDyn =
+                makeAction(this, ":/resources/menu/minimal/load-seismic.svg", "动力分析");
+            auto* actUp =
+                makeAction(this, ":/resources/menu/minimal/load-surface.svg", "上游水压力面");
+            auto* actBase =
+                makeAction(this, ":/resources/menu/minimal/load-linear.svg", "坝基扬压力面");
+            auto* actIce =
+                makeAction(this, ":/resources/menu/minimal/load-temperature.svg", "结冰区域");
+            addActionToPanel(panel, actFill, 2);
+            addActionToPanel(panel, actDyn, 2);
+            addActionToPanel(panel, actUp, 2);
+            addActionToPanel(panel, actBase, 2);
+            addActionToPanel(panel, actIce, 2);
+            bindEvent(this, actFill, PublicConstants::kActionDamFillCycle);
+            bindEvent(this, actDyn, PublicConstants::kActionDamDynamic);
+            bindEvent(this, actUp, PublicConstants::kActionDamUpstreamFace);
+            bindEvent(this, actBase, PublicConstants::kActionDamBaseFace);
+            bindEvent(this, actIce, PublicConstants::kActionDamIceRegion);
+        }
     }
 
     {
         auto* cate = m_ribbon->addCategoryPage("洞室");
         cate->setObjectName("caveAnalysisObj");
-        auto* panel = cate->addPannel("分析");
-        auto* actCave =
-            makeAction(this, ":/resources/menu/minimal/analysis-cave.svg", "&洞室开挖");
-        auto* actBlock =
-            makeAction(this, ":/resources/menu/minimal/analysis-block.svg", "&块体稳定");
-        addActionToPanel(panel, actCave, 3);
-        addActionToPanel(panel, actBlock, 3);
-        bindEvent(this, actCave, PublicConstants::kActionCaveExcavationKey);
-        bindEvent(this, actBlock, PublicConstants::kActionCaveBlockStabilityKey);
+        {
+            auto* panel = cate->addPannel("分析");
+            auto* actCave =
+                makeAction(this, ":/resources/menu/minimal/analysis-cave.svg", "&洞室开挖");
+            auto* actBlock =
+                makeAction(this, ":/resources/menu/minimal/analysis-block.svg", "&块体稳定");
+            addActionToPanel(panel, actCave, 3);
+            addActionToPanel(panel, actBlock, 3);
+            bindEvent(this, actCave, PublicConstants::kActionCaveExcavationKey);
+            bindEvent(this, actBlock, PublicConstants::kActionCaveBlockStabilityKey);
+        }
+        {
+            auto* panel = cate->addPannel("地应力与开挖");
+            auto* actGeo =
+                makeAction(this, ":/resources/menu/minimal/load-geostress-point.svg", "地应力回归");
+            auto* actSupport =
+                makeAction(this, ":/resources/menu/minimal/mesh-bar-placement.svg", "开挖与加固");
+            auto* actAddBody =
+                makeAction(this, ":/resources/menu/minimal/boolean-cut.svg", "新增开挖体");
+            auto* actAddPlane =
+                makeAction(this, ":/resources/menu/minimal/post-slice.svg", "新增滑块面");
+            addActionToPanel(panel, actGeo, 2);
+            addActionToPanel(panel, actSupport, 2);
+            addActionToPanel(panel, actAddBody, 2);
+            addActionToPanel(panel, actAddPlane, 2);
+            bindEvent(this, actGeo, PublicConstants::kActionCaveGeoStress);
+            bindEvent(this, actSupport, PublicConstants::kActionCaveSupport);
+            bindEvent(this, actAddBody, PublicConstants::kActionCaveAddExcavationBody);
+            bindEvent(this, actAddPlane, PublicConstants::kActionCaveAddBlockPlane);
+        }
     }
 
     {
         auto* cate = m_ribbon->addCategoryPage("边坡");
         cate->setObjectName("slopeAnalysisObj");
-        auto* panel = cate->addPannel("分析");
-        auto* actSlope =
-            makeAction(this, ":/resources/menu/minimal/analysis-slope.svg", "&边坡分析");
-        auto* actSpecification =
-            makeAction(this,
-                       ":/resources/menu/minimal/analysis-specification.svg",
-                       "&规范验算");
-        addActionToPanel(panel, actSlope, 3);
-        addActionToPanel(panel, actSpecification, 3);
-        bindEvent(this, actSlope, PublicConstants::kActionSlopeStabilityKey);
-        bindEvent(this, actSpecification, PublicConstants::kActionSpecificationCheckKey);
+        {
+            auto* panel = cate->addPannel("分析");
+            auto* actSlope =
+                makeAction(this, ":/resources/menu/minimal/analysis-slope.svg", "&边坡分析");
+            auto* actSpecification =
+                makeAction(this,
+                           ":/resources/menu/minimal/analysis-specification.svg",
+                           "&规范验算");
+            addActionToPanel(panel, actSlope, 3);
+            addActionToPanel(panel, actSpecification, 3);
+            bindEvent(this, actSlope, PublicConstants::kActionSlopeStabilityKey);
+            bindEvent(this, actSpecification, PublicConstants::kActionSpecificationCheckKey);
+        }
+        {
+            auto* panel = cate->addPannel("开挖与动力");
+            auto* actStage =
+                makeAction(this, ":/resources/menu/minimal/boolean-cut.svg", "新增开挖级");
+            auto* actQuiet =
+                makeAction(this, ":/resources/menu/minimal/load-seismic.svg", "粘弹性边界");
+            addActionToPanel(panel, actStage, 2);
+            addActionToPanel(panel, actQuiet, 2);
+            bindEvent(this, actStage, PublicConstants::kActionSlopeAddExcavationStage);
+            bindEvent(this, actQuiet, PublicConstants::kActionSlopeQuietBoundary);
+        }
     }
 
            // =========================

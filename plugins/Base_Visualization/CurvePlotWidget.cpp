@@ -1334,13 +1334,29 @@ void CurvePlotWidget::updateSummary()
         return;
     }
 
-    QString summary = tr("试算点：%1 ｜ 系数范围：%2–%3 ｜ 末次系数：%4")
-                          .arg(fosPointCount)
-                          .arg(minFos, 0, 'f', 3)
-                          .arg(maxFos, 0, 'f', 3)
-                          .arg(lastFosPoint->fos, 0, 'f', 3);
-    if (lastFosPoint->hasLoop && std::isfinite(lastFosPoint->loop))
-        summary += tr("（迭代 %1 次）").arg(lastFosPoint->loop, 0, 'f', 0);
+    const bool hasVaryingFos = fosPointCount >= 2 && (maxFos - minFos) > 1.0e-6;
+    const bool isUnitStaticFos = !hasVaryingFos && std::abs(minFos - 1.0) <= 1.0e-6;
+    QString summary;
+    if (isUnitStaticFos)
+    {
+        const TracePoint& lastPoint = m_points.back();
+        summary = tr("计算步：%1").arg(m_points.size());
+        if (lastPoint.hasMaxUr && std::isfinite(lastPoint.maxUr))
+            summary += tr(" ｜ 末步最大位移：%1 m")
+                           .arg(formatTooltipNumber(lastPoint.maxUr, QStringLiteral("MAX UR")));
+        if (lastPoint.hasLoop && std::isfinite(lastPoint.loop))
+            summary += tr("（迭代 %1 次）").arg(lastPoint.loop, 0, 'f', 0);
+    }
+    else
+    {
+        summary = tr("试算点：%1 ｜ 系数范围：%2–%3 ｜ 末次系数：%4")
+                      .arg(fosPointCount)
+                      .arg(minFos, 0, 'f', 3)
+                      .arg(maxFos, 0, 'f', 3)
+                      .arg(lastFosPoint->fos, 0, 'f', 3);
+        if (lastFosPoint->hasLoop && std::isfinite(lastFosPoint->loop))
+            summary += tr("（迭代 %1 次）").arg(lastFosPoint->loop, 0, 'f', 0);
+    }
     if (m_dualAxisActive)
         summary += tr(" ｜ 双纵轴");
 

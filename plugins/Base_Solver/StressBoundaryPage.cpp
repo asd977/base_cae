@@ -17,6 +17,7 @@
 #include <vtkCellType.h>
 #include <vtkUnstructuredGrid.h>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -360,8 +361,43 @@ StressBoundaryPage::StressBoundaryPage(const QString& pageType, const QString& b
     ui->labelBoundaryTitle->setText(boundaryTitle);
     ui->label2->hide();
     ui->labelFileNameValue->hide();
+
+    m_pickEnableCheckBox = new QCheckBox(QStringLiteral("开启点选"), this);
+    m_pickEnableCheckBox->setChecked(false);
+    m_pickEnableCheckBox->setToolTip(
+        QStringLiteral("勾选后可在视图中左键单击选择；按 Esc 暂停点选，Shift 拖拽框选，Ctrl 拖拽取消。"));
+    if (ui->contentLayout)
+    {
+        const int hintIdx = ui->contentLayout->indexOf(ui->labelPickHint);
+        ui->contentLayout->insertWidget(hintIdx >= 0 ? hintIdx + 1 : 0, m_pickEnableCheckBox);
+    }
+
     setupBatchGroupCombo();
 
+    connect(m_pickEnableCheckBox, &QCheckBox::toggled, this,
+            [this](bool on)
+            {
+                if (!m_pageActive)
+                    return;
+                PickManager& pm = PickManager::instance();
+                if (on)
+                {
+                    pm.updateStructure();
+                    pm.activate(pickDomain(), m_uuid, currentPickMode());
+                }
+                pm.setClickPickEnabled(pickDomain(), m_uuid, on);
+            });
+    connect(&PickManager::instance(), &PickManager::clickPickEnabledChanged, this,
+            [this](const QString& domain, const QString& uuid, bool enabled)
+            {
+                if (domain != pickDomain() || uuid != m_uuid || !m_pickEnableCheckBox)
+                    return;
+                if (m_pickEnableCheckBox->isChecked() != enabled)
+                {
+                    const QSignalBlocker blocker(m_pickEnableCheckBox);
+                    m_pickEnableCheckBox->setChecked(enabled);
+                }
+            });
     connect(ui->btnClear, &QPushButton::clicked, this, &StressBoundaryPage::onClearClicked);
     connect(&PickManager::instance(), &PickManager::selectionChanged, this,
             [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
@@ -387,14 +423,23 @@ QString StressBoundaryPage::pickDomain()
 
 void StressBoundaryPage::beforeLoad()
 {
+    m_pageActive = true;
     PickManager::instance().updateStructure();
     setupBatchGroupCombo();
     updateSelectionSummary();
+    if (m_pickEnableCheckBox)
+    {
+        const QSignalBlocker blocker(m_pickEnableCheckBox);
+        m_pickEnableCheckBox->setChecked(false);
+    }
     PickManager::instance().activate(pickDomain(), m_uuid, currentPickMode());
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
 }
 
 void StressBoundaryPage::beforeUnload()
 {
+    m_pageActive = false;
+    PickManager::instance().setClickPickEnabled(pickDomain(), m_uuid, false);
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
     PickManager::instance().deactivate(pickDomain(), m_uuid, currentPickMode());
 }
@@ -419,7 +464,18 @@ QVector<StressBoundaryPage::EdgeRow> StressBoundaryPage::selectedEdgeRows()
 
 int StressBoundaryPage::selectionCount()
 {
-    return selectedEdgeRows().size();
+    const PickMode mode = currentPickMode();
+    const QString domain = pickDomain();
+    PickManager& pm = PickManager::instance();
+    const GridKind primary = (mode == PickMode::Face) ? GridKind::Solid : GridKind::Line;
+    const GridKind fallback = (mode == PickMode::Face) ? GridKind::Line : GridKind::Solid;
+    const int count = pm.getIdList(domain, m_uuid, mode, primary).size();
+    return count > 0 ? count : pm.getIdList(domain, m_uuid, mode, fallback).size();
+}
+
+bool StressBoundaryPage::isFacePickMode() const
+{
+    return currentPickMode() == PickMode::Face;
 }
 
 void StressBoundaryPage::updateSelectionSummary()
@@ -430,6 +486,8 @@ void StressBoundaryPage::updateSelectionSummary()
     ui->labelBoundaryTitle->setText(
         count > 0 ? QStringLiteral("%1（已选择 %2 %3）").arg(m_boundaryTitle).arg(count).arg(unit)
                   : QStringLiteral("%1（未设置）").arg(m_boundaryTitle));
+    if (ui->btnClear)
+        ui->btnClear->setEnabled(count > 0);
     emit selectionCountChanged(count);
 }
 
@@ -547,8 +605,8 @@ void StressBoundaryPage::setupBatchGroupCombo()
     const bool selectFaces = currentPickMode() == PickMode::Face;
     ui->labelPickHint->setText(
         selectFaces
-            ? QStringLiteral("单击或 Shift 框选网格面，Ctrl 拖拽取消；也可按边界分组添加。")
-            : QStringLiteral("单击或 Shift 框选网格边，Ctrl 拖拽取消；也可按边界分组添加。"));
+            ? QStringLiteral("勾选“开启点选”后单击选面，或 Shift 拖拽框选、Ctrl 拖拽取消；也可按边界分组添加。")
+            : QStringLiteral("勾选“开启点选”后单击选边，或 Shift 拖拽框选、Ctrl 拖拽取消；也可按边界分组添加。"));
     ui->labelPickHint->setWordWrap(true);
     ui->labelPickHint->setProperty("secondary", true);
     ui->btnClear->setText(selectFaces ? QStringLiteral("清空选面") : QStringLiteral("清空选边"));
@@ -575,9 +633,15 @@ void StressBoundaryPage::setupBatchGroupCombo()
 
     ui->comboBoxGroup->blockSignals(false);
     const bool hasGroups = ui->comboBoxGroup->count() > 0;
+    const QString groupTip = QStringLiteral("选择边界分组后点击“添加”");
+    const QString emptyTip = QStringLiteral("当前维度没有可用边界分组");
     ui->comboBoxGroup->setEnabled(hasGroups);
+    ui->comboBoxGroup->setToolTip(hasGroups ? groupTip : emptyTip);
     if (ui->btnBatchAdd)
+    {
         ui->btnBatchAdd->setEnabled(hasGroups);
+        ui->btnBatchAdd->setToolTip(hasGroups ? groupTip : emptyTip);
+    }
 
     disconnect(ui->comboBoxGroup, nullptr, this, nullptr);
     disconnect(ui->btnBatchAdd, nullptr, this, nullptr);

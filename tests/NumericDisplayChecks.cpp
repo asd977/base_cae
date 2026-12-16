@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QLineEdit>
 #include <QTableWidget>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -28,6 +29,10 @@ int main(int argc,char** argv)
         }
         spin.setDecimals(9);spin.setValue(2144.214599609);
         check(spin.text()=="2144.214599609","nonzero fraction lost precision");
+        spin.setDecimals(10);spin.setRange(-1e16,1e16);spin.setValue(1234567890.0);
+        check(spin.text()=="1234567890","1e9-scale value rounded to 6 digits");
+        spin.setValue(1.234567890123e13);spin.interpretText();
+        check(std::abs(spin.value()-1.234567890123e13)/1.234567890123e13<1e-12,"1e13 scientific value lost precision");
         spin.setPrefix("x = ");spin.setSuffix(" m");spin.setValue(12.5);
         check(spin.text()=="x = 12.5 m","prefix or suffix changed");
         spin.findChild<QLineEdit*>()->setText("x = -12.125 m");spin.interpretText();

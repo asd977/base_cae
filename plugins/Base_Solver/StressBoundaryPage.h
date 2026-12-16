@@ -6,6 +6,8 @@
 #include <QJsonObject>
 #include <QString>
 
+class QCheckBox;
+
 namespace Ui
 {
 class StressBoundaryPage;
@@ -24,6 +26,7 @@ class StressBoundaryPage : public BasePage
 
     bool exportDatFile();
     int selectionCount();
+    bool isFacePickMode() const;
 
     QJsonObject saveJson() override;
     void loadJson(const QJsonObject& obj) override;
@@ -55,6 +58,8 @@ class StressBoundaryPage : public BasePage
 
   private:
     Ui::StressBoundaryPage* ui = nullptr;
+    QCheckBox* m_pickEnableCheckBox = nullptr;
     QString m_boundaryTitle;
     QString m_exportFileName;
+    bool m_pageActive = false;
 };

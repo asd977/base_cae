@@ -3789,13 +3789,26 @@ bool MeshModuleController::saveProject()
             m_importedGrid->GetCellData()->GetAbstractArray("BAR_GROUP_NAME"));
         auto* placementUuids = vtkStringArray::SafeDownCast(
             m_importedGrid->GetCellData()->GetAbstractArray("BAR_PLACEMENT_UUID"));
+        const vtkIdType nBarScan = m_importedGrid->GetNumberOfCells();
+        int barExportDim = 0;
+        for (vtkIdType cid = 0; groupIds && cid < nBarScan; ++cid)
+        {
+            barExportDim = qMax(barExportDim, meshDisplayCellDimensionFast(m_importedGrid, cid));
+            if (barExportDim >= 3)
+                break;
+        }
         QMap<int, QJsonObject> groups;
         QMap<int, QJsonArray> groupElements;
-        for (vtkIdType cid = 0; groupIds && cid < m_importedGrid->GetNumberOfCells(); ++cid)
+        QMap<int, QJsonArray> groupSnapshotElements;
+        int snapshotRow = 0;
+        for (vtkIdType cid = 0; groupIds && cid < nBarScan; ++cid)
         {
+            const int dim = meshDisplayCellDimensionFast(m_importedGrid, cid);
+            const bool exportedToSnapshot = (dim == barExportDim || dim == 1);
+            if (exportedToSnapshot)
+                ++snapshotRow;
             const int groupId = static_cast<int>(groupIds->GetTuple1(cid));
-            vtkCell* cell = m_importedGrid->GetCell(cid);
-            if (groupId <= 0 || !cell || cell->GetCellDimension() != 1)
+            if (groupId <= 0 || dim != 1)
                 continue;
             QJsonObject group = groups.value(groupId);
             group[QStringLiteral("id")] = groupId;
@@ -3809,11 +3822,14 @@ bool MeshModuleController::saveProject()
             groupElements[groupId].append(
                 elementIds ? static_cast<int>(elementIds->GetTuple1(cid))
                            : static_cast<int>(cid + 1));
+            if (exportedToSnapshot)
+                groupSnapshotElements[groupId].append(snapshotRow);
         }
         for (auto it = groups.constBegin(); it != groups.constEnd(); ++it)
         {
             QJsonObject group = it.value();
             group[QStringLiteral("element_ids")] = groupElements.value(it.key());
+            group[QStringLiteral("snapshot_element_ids")] = groupSnapshotElements.value(it.key());
             savedBarGroups.append(group);
         }
     }
@@ -4055,7 +4071,11 @@ bool MeshModuleController::loadProject()
                 const QString name = group.value(QStringLiteral("name")).toString();
                 placementByGroupId.insert(groupId,
                     group.value(QStringLiteral("placement_uuid")).toString());
-                for (const QJsonValue& element : group.value(QStringLiteral("element_ids")).toArray())
+                const QJsonArray elemArray =
+                    (rebuiltTopologyCache && group.contains(QStringLiteral("snapshot_element_ids")))
+                        ? group.value(QStringLiteral("snapshot_element_ids")).toArray()
+                        : group.value(QStringLiteral("element_ids")).toArray();
+                for (const QJsonValue& element : elemArray)
                     groupByElementId.insert(element.toInt(), qMakePair(groupId, name));
             }
             vtkDataArray* elementIds = m_importedGrid->GetCellData()->GetArray("elem_id");
@@ -5932,7 +5952,7 @@ void MeshModuleController::runQualityCheck()
         {
             outputLog(decodedLines.join(QLatin1Char('\n')));
             static const QRegularExpression badElemRe(
-                QStringLiteral("(?:IELEM|ELEMENT|ELEM|单元)\s*[=:#]?\s*(\d+)"),
+                QStringLiteral("(?:IELEM|ELEMENT|ELEM|单元)\\s*[=:#]?\\s*(\\d+)"),
                 QRegularExpression::CaseInsensitiveOption);
             for (const QString& line : decodedLines)
             {

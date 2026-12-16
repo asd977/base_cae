@@ -88,7 +88,7 @@ class CaveExcavationBodyPage : public BasePage
     QCheckBox* m_viewPickCheck = nullptr;
     QHash<int, QString> m_earlierStageByElem;
     QSet<DomainKey> m_savedDomains;
-    bool m_viewPickEnabled = true;
+    bool m_viewPickEnabled = false;
     bool m_pageActive = false;
     bool m_updatingGroupHighlight = false;
 };

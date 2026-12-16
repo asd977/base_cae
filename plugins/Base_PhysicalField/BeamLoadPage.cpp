@@ -1,5 +1,6 @@
 ﻿#include "BeamLoadPage.h"
 #include "BoundarySelectionFeedback.h"
+#include "LoadArrowPreview.h"
 
 #include <PublicConstants.h>
 #include <PublicVariables.h>
@@ -14,7 +15,10 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QTimer>
 #include <QDebug>
+
+#include <cmath>
 
 #include "PickManager.h"
 #include "ui_BeamLoadPage.h"
@@ -115,8 +119,22 @@ BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new U
     ui->formLayout->addRow(m_ldTypeNote);
 
     m_selectionBar = new PhysicalFieldUi::BoundarySelectionBar(this);
+    m_showPreviewCheckBox = new QCheckBox(QStringLiteral("显示荷载方向预览"), this);
+    m_showPreviewCheckBox->setChecked(true);
+    m_showPreviewCheckBox->setToolTip(
+        QStringLiteral("在视图中按参考方向示意非力矩类梁荷载（力偶与扭矩不绘制箭头）。"));
     if (ui->contentLayout)
+    {
         ui->contentLayout->insertWidget(0, m_selectionBar);
+        const int paramsIdx = ui->contentLayout->indexOf(ui->groupBoxParams);
+        ui->contentLayout->insertWidget(paramsIdx >= 0 ? paramsIdx + 1 : ui->contentLayout->count(),
+                                        m_showPreviewCheckBox);
+    }
+
+    m_previewTimer = new QTimer(this);
+    m_previewTimer->setSingleShot(true);
+    m_previewTimer->setInterval(60);
+    connect(m_previewTimer, &QTimer::timeout, this, &BeamLoadPage::updateArrowPreview);
 
     connect(m_selectionBar->clearButton(), &QPushButton::clicked, this,
             [this]()
@@ -129,7 +147,14 @@ BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new U
                 ui->labelZValue->clear();
                 ui->labelPrevOwnerValue->clear();
                 refreshSelectionSummary();
+                updateArrowPreview();
             });
+    connect(m_showPreviewCheckBox, &QCheckBox::toggled, this,
+            [this](bool) { updateArrowPreview(); });
+    connect(ui->doubleSpinBoxP, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double) { scheduleArrowPreview(); });
+    connect(ui->doubleSpinBoxA, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double) { scheduleArrowPreview(); });
 
     connect(m_ldTypeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int idx)
@@ -139,6 +164,7 @@ BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new U
                 const QSignalBlocker blocker(ui->spinBoxLDTYPE);
                 ui->spinBoxLDTYPE->setValue(m_ldTypeCombo->itemData(idx).toInt());
                 updateLoadTypeUi();
+                scheduleArrowPreview();
             });
     connect(ui->spinBoxLDTYPE, qOverload<int>(&QSpinBox::valueChanged), this,
             [this](int) { syncCombosFromSpinBoxes(); });
@@ -150,6 +176,7 @@ BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new U
                     return;
                 const QSignalBlocker blocker(ui->spinBoxIDIR);
                 ui->spinBoxIDIR->setValue(m_idirCombo->itemData(idx).toInt());
+                scheduleArrowPreview();
             });
     connect(ui->spinBoxIDIR, qOverload<int>(&QSpinBox::valueChanged), this,
             [this](int) { syncCombosFromSpinBoxes(); });
@@ -160,7 +187,16 @@ BeamLoadPage::BeamLoadPage(QWidget* parent) : BasePage("BeamLoadPage"), ui(new U
 
 BeamLoadPage::~BeamLoadPage()
 {
+    m_pageActive = false;
+    if (m_previewTimer)
+        m_previewTimer->stop();
+    LoadArrowPreview::clear(previewPropId(), false);
     delete ui;
+}
+
+QString BeamLoadPage::previewPropId() const
+{
+    return QStringLiteral("physical.load.preview.beam.%1").arg(m_uuid);
 }
 
 QJsonObject BeamLoadPage::saveJson()
@@ -191,6 +227,7 @@ void BeamLoadPage::syncCombosFromSpinBoxes()
             m_idirCombo->setCurrentIndex(idx);
     }
     updateLoadTypeUi();
+    scheduleArrowPreview();
 }
 
 void BeamLoadPage::updateLoadTypeUi()
@@ -236,6 +273,7 @@ void BeamLoadPage::updateLoadTypeUi()
 
 void BeamLoadPage::beforeLoad()
 {
+    m_pageActive = true;
     PickManager& pickManager = PickManager::instance();
     pickManager.updateStructure();
 
@@ -277,7 +315,10 @@ void BeamLoadPage::beforeLoad()
                      [this](const QString& domain, const QString& uuid, PickMode mode, GridKind)
                      {
                          if (domain == getPageType() && uuid == m_uuid && mode == PickMode::Node)
+                         {
                              refreshSelectionSummary();
+                             scheduleArrowPreview();
+                         }
                      });
     PhysicalFieldUi::syncPickCheckboxWithEsc(this, ui->pickEnableCheckBox, getPageType(), m_uuid);
 
@@ -298,10 +339,15 @@ void BeamLoadPage::beforeLoad()
 
     updateLoadTypeUi();
     refreshSelectionSummary();
+    updateArrowPreview();
 }
 
 void BeamLoadPage::beforeUnload()
 {
+    m_pageActive = false;
+    if (m_previewTimer)
+        m_previewTimer->stop();
+    LoadArrowPreview::clear(previewPropId(), false);
     QObject::disconnect(&PickManager::instance(), nullptr, this, nullptr);
     PickManager::instance().setClickPickEnabled(getPageType(), m_uuid, false);
     PickManager::instance().deactivate(getPageType(), m_uuid, PickMode::Node);
@@ -330,6 +376,57 @@ void BeamLoadPage::refreshSelectionSummary()
         return;
     const int count = PickManager::instance().selectedNodeIds(getPageType(), m_uuid).size();
     m_selectionBar->updateCount(count, QStringLiteral("个节点"));
+}
+
+void BeamLoadPage::scheduleArrowPreview()
+{
+    if (m_pageActive && m_previewTimer)
+        m_previewTimer->start();
+}
+
+void BeamLoadPage::updateArrowPreview()
+{
+    if (!m_pageActive || !m_showPreviewCheckBox || !m_showPreviewCheckBox->isChecked())
+    {
+        LoadArrowPreview::clear(previewPropId(), m_pageActive);
+        return;
+    }
+
+    const int ldType = ldTypeValue();
+    const double p = pValue();
+    if (ldType == 2 || ldType == 4 || !std::isfinite(p) || std::abs(p) <= 0.0)
+    {
+        LoadArrowPreview::clear(previewPropId(), true);
+        return;
+    }
+
+    const bool is2D = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt() == 2;
+    double fx = 0.0;
+    double fy = 0.0;
+    double fz = 0.0;
+    if (is2D)
+    {
+        if (ldType == 3)
+            fx = p;
+        else if (ldType == 6)
+            fy = -p;
+        else
+            fy = p;
+    }
+    else
+    {
+        const int idir = idirValue();
+        if (idir == 1)
+            fx = p;
+        else if (idir == 2)
+            fy = p;
+        else
+            fz = p;
+    }
+
+    LoadArrowPreview::showNodeVectorPreview(
+        previewPropId(), QStringLiteral("梁荷载方向预览"),
+        getPageType(), m_uuid, fx, fy, fz, {235, 112, 20}, false);
 }
 
 void BeamLoadPage::setupBatchGroupCombo()
