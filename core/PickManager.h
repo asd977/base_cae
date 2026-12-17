@@ -156,6 +156,10 @@ class CORE_EXPORT PickManager : public QObject
     {
         return m_gridLine;
     }
+    bool isDomainContextStyleActive() const
+    {
+        return m_domainContextStyleActive;
+    }
 
     void clearSelection(const QString& domain, const QString& uuid, PickMode mode);
     void setSelectedPointIds(const QString& domain, const QString& uuid, GridKind kind,

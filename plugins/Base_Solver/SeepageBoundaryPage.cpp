@@ -1575,11 +1575,31 @@ void SeepageBoundaryPage::updateWaterLevelSliderRange()
         return;
 
     double bounds[6];
-    bool hasBounds = selectedPointBounds(bounds);
+    const bool hasSelectedBounds = selectedPointBounds(bounds);
+    bool hasBounds = hasSelectedBounds;
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     int verticalAxis = meshSvc ? meshSvc->verticalAxis() - 1 : 1;
     if (verticalAxis < 0 || verticalAxis > 2)
         verticalAxis = 1;
+
+    if (hasSelectedBounds && usesWaterLevel() && !m_hasHydraulicState && ui->spinWaterLevel)
+    {
+        const double minSel = bounds[2 * verticalAxis];
+        const double maxSel = bounds[2 * verticalAxis + 1];
+        const double current = waterLevel();
+        if (std::isfinite(minSel) && std::isfinite(maxSel)
+            && (current < minSel - 1.0e-6 || current > maxSel + 1.0e-6))
+        {
+            const double ratio = (m_hydraulicRole == HydraulicRole::Upstream) ? 0.8 : 0.2;
+            const double suggested = std::round((minSel + ratio * (maxSel - minSel)) * 100.0) / 100.0;
+            {
+                const QSignalBlocker spinBlocker(ui->spinWaterLevel);
+                ui->spinWaterLevel->setValue(suggested);
+            }
+            updateHydraulicSummary();
+            emit hydraulicParametersChanged();
+        }
+    }
 
     if (!hasBounds && meshSvc)
     {

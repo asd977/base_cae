@@ -2,7 +2,9 @@
 #include <vtkCellType.h>
 #include "StressBoundaryPage.h"
 #include "SolverQuietBoundary.h"
+#include "ExteriorBoundaryHelper.h"
 #include <ServiceRegistry.h>
+#include <services/MeshModuleControllerService.h>
 #include <QVBoxLayout>
 #include <QPushButton>
 #include <QLabel>
@@ -24,6 +26,37 @@ public:
   setObjectName("quietBoundarySelector");
   auto* layout=new QVBoxLayout(this);layout->setContentsMargins(0,0,0,0);
   page=new StressBoundaryPage("QuietBoundarySelection",QStringLiteral("粘弹性边界"),"FA_DYNA.DAT",this);layout->addWidget(page);
+  page->setAutoDetectAction(
+      QStringLiteral("自动识别外边界"),
+      [this](QVector<vtkIdType>& outKeys, QString* message) -> bool
+      {
+       auto* mesh=ServiceRegistry::instance().getService<MeshModuleControllerService>();
+       if(!PickManager::instance().solidGrid())PickManager::instance().updateStructure();
+       vtkUnstructuredGrid* grid=PickManager::instance().solidGrid();
+       if(!grid&&mesh)grid=mesh->getVtkUnstructuredGridSolid();
+       if(!grid||grid->GetNumberOfCells()<=0)
+       {
+        if(message)*message=QStringLiteral("请先导入或生成网格后再自动识别外边界。");
+        return false;
+       }
+       const bool faceMode=page->isFacePickMode();
+       int vAxis=mesh?(mesh->verticalAxis()-1):1;
+       if(vAxis<0||vAxis>2)vAxis=1;
+       const auto exterior=ExteriorBoundaryHelper::collectExteriorElements(grid,faceMode);
+       for(const auto& elem:exterior)
+       {
+        if(elem.outwardNormal[vAxis]<=0.35)
+         outKeys.push_back(elem.key);
+       }
+       if(outKeys.isEmpty())
+       {
+        if(message)*message=QStringLiteral("未识别到可用的截断外边界，请手动框选或点选。");
+        return false;
+       }
+       if(message)*message=QStringLiteral("已自动识别底面与四周外边界（共 %1 %2）。")
+            .arg(outKeys.size()).arg(faceMode?QStringLiteral("个网格面"):QStringLiteral("条网格边"));
+       return true;
+      });
   status=new QLabel(this);status->setWordWrap(true);layout->addWidget(status);
   connect(page,&StressBoundaryPage::selectionCountChanged,this,[this](int){status->setText(summary());});
   status->setText(summary());

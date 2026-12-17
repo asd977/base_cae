@@ -772,6 +772,116 @@ void VisualizationWidget::resetCamera(bool renderNow)
         render();
 }
 
+void VisualizationWidget::focusBounds(const double bounds[6], double paddingFactor, bool renderNow)
+{
+    if (!m_renderer || !bounds)
+        return;
+    vtkCamera* cam = m_renderer->GetActiveCamera();
+    if (!cam)
+        return;
+    for (int i = 0; i < 6; ++i)
+    {
+        if (!std::isfinite(bounds[i]))
+            return;
+    }
+    if (bounds[1] < bounds[0] || bounds[3] < bounds[2] || bounds[5] < bounds[4])
+        return;
+
+    const double cx = 0.5 * (bounds[0] + bounds[1]);
+    const double cy = 0.5 * (bounds[2] + bounds[3]);
+    const double cz = 0.5 * (bounds[4] + bounds[5]);
+    const double hx = 0.5 * (bounds[1] - bounds[0]);
+    const double hy = 0.5 * (bounds[3] - bounds[2]);
+    const double hz = 0.5 * (bounds[5] - bounds[4]);
+    double radius = std::sqrt(hx * hx + hy * hy + hz * hz);
+    if (radius < 1.0e-3)
+        radius = 1.0;
+
+    const double pad = qBound(1.05, paddingFactor, 4.0);
+
+    double pos[3] = {0.0, 0.0, 0.0};
+    double focal[3] = {0.0, 0.0, 0.0};
+    cam->GetPosition(pos);
+    cam->GetFocalPoint(focal);
+    double dx = pos[0] - focal[0];
+    double dy = pos[1] - focal[1];
+    double dz = pos[2] - focal[2];
+    double dirLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dirLen > 1.0e-6)
+    {
+        dx /= dirLen;
+        dy /= dirLen;
+        dz /= dirLen;
+    }
+    else
+    {
+        const double inv = 1.0 / std::sqrt(1.0 + 1.0 + 0.49);
+        dx = 1.0 * inv;
+        dy = -1.0 * inv;
+        dz = 0.7 * inv;
+    }
+
+    int* sz = m_renderer->GetSize();
+    const double aspect =
+        (sz && sz[0] > 0 && sz[1] > 0) ? (static_cast<double>(sz[0]) / static_cast<double>(sz[1])) : 1.0;
+    const double aspectScale = qMin(1.0, aspect);
+
+    double sceneBounds[6] = {1.0, -1.0, 1.0, -1.0, 1.0, -1.0};
+    m_renderer->ComputeVisiblePropBounds(sceneBounds);
+    double sceneRadius = radius;
+    if (sceneBounds[1] >= sceneBounds[0] && sceneBounds[3] >= sceneBounds[2] &&
+        sceneBounds[5] >= sceneBounds[4])
+    {
+        const double shx = 0.5 * (sceneBounds[1] - sceneBounds[0]);
+        const double shy = 0.5 * (sceneBounds[3] - sceneBounds[2]);
+        const double shz = 0.5 * (sceneBounds[5] - sceneBounds[4]);
+        sceneRadius = qMax(sceneRadius, std::sqrt(shx * shx + shy * shy + shz * shz));
+    }
+
+    const double targetParallelScale = (radius * pad) / aspectScale;
+    if (cam->GetParallelProjection())
+    {
+        const double dist = qMax(radius * 4.0, sceneRadius * 2.5);
+        cam->SetFocalPoint(cx, cy, cz);
+        cam->SetPosition(cx + dx * dist, cy + dy * dist, cz + dz * dist);
+        cam->SetParallelScale(targetParallelScale);
+    }
+    else
+    {
+        const double viewAngleDeg = qBound(5.0, cam->GetViewAngle(), 120.0);
+        const double halfAngleRad = (viewAngleDeg * 0.5) * (3.14159265358979323846 / 180.0);
+        const double tanHalf = qMax(1.0e-3, std::tan(halfAngleRad) * aspectScale);
+        const double dist = (radius * pad) / tanHalf;
+        cam->SetFocalPoint(cx, cy, cz);
+        cam->SetPosition(cx + dx * dist, cy + dy * dist, cz + dz * dist);
+        // 同步更新 ParallelScale，便于用户在“定位”后切换平行/透视投影时保持同等视野范围。
+        cam->SetParallelScale(targetParallelScale);
+    }
+
+    cam->OrthogonalizeViewUp();
+    m_renderer->ResetCameraClippingRange();
+    updateScaleActorBounds();
+    if (renderNow)
+        render();
+}
+
+void VisualizationWidget::refreshTransparencyRendering()
+{
+    updateTransparencyRendering();
+}
+
+bool VisualizationWidget::isHighlightOrOverlayPropId(const QString& id)
+{
+    return id.startsWith(QStringLiteral("cave.stage.overview.")) ||
+           id.startsWith(QStringLiteral("pick.")) ||
+           id.startsWith(QStringLiteral("dam.construction.")) ||
+           id.startsWith(QStringLiteral("dam.stage.preview.")) ||
+           id.startsWith(QStringLiteral("geostress_side_pressure_")) ||
+           id.startsWith(QStringLiteral("seepage_boundary_")) ||
+           id.startsWith(QStringLiteral("seepage_natural_correction_")) ||
+           id == QStringLiteral("loadspec.pick.highlight");
+}
+
 vtkRenderer* VisualizationWidget::renderer() const
 {
     return m_renderer;
@@ -815,7 +925,9 @@ bool VisualizationWidget::addProp(const QString& id, vtkSmartPointer<vtkProp> pr
     if (auto* actor = vtkActor::SafeDownCast(prop))
     {
         it.opacity = qBound(0.0, actor->GetProperty()->GetOpacity(), 1.0);
-        actor->GetProperty()->SetOpacity(it.opacity * m_globalOpacity);
+        const double effectiveOpacity =
+            isHighlightOrOverlayPropId(id) ? it.opacity : (it.opacity * m_globalOpacity);
+        actor->GetProperty()->SetOpacity(effectiveOpacity);
     }
 
     m_renderer->AddViewProp(prop.GetPointer());
@@ -827,9 +939,13 @@ bool VisualizationWidget::addProp(const QString& id, vtkSmartPointer<vtkProp> pr
     {
         const bool dark = StyleManager::currentThemeName() == QStringLiteral("dark");
         if (id == QStringLiteral("mesh.imported.surface"))
+        {
             actor->GetProperty()->SetEdgeColor(dark ? 0.63 : 0.0,
-                                                dark ? 0.68 : 0.0,
-                                                dark ? 0.72 : 0.0);
+                                               dark ? 0.68 : 0.0,
+                                               dark ? 0.72 : 0.0);
+            m_globalOpacityEdgeSuppressed = false;
+            syncMeshEdgeVisibilityForGlobalOpacity();
+        }
         else if (id == QStringLiteral("mesh.imported.line") && dark)
             actor->GetProperty()->SetColor(0.72, 0.77, 0.81);
     }
@@ -856,7 +972,14 @@ bool VisualizationWidget::removeProp(const QString& id, bool renderNow)
     if (auto* actor = vtkActor::SafeDownCast(it.value().prop))
     {
         if (actor->GetProperty())
+        {
             actor->GetProperty()->SetOpacity(it.value().opacity);
+            if (id == QStringLiteral("mesh.imported.surface") && m_globalOpacityEdgeSuppressed)
+            {
+                actor->GetProperty()->SetEdgeVisibility(m_savedSurfaceEdgeVisibilityForOpacity);
+                m_globalOpacityEdgeSuppressed = false;
+            }
+        }
     }
 
     if (it.value().prop)
@@ -879,11 +1002,16 @@ void VisualizationWidget::clearAll(bool renderNow)
         if (auto* actor = vtkActor::SafeDownCast(it.value().prop))
         {
             if (actor->GetProperty())
+            {
                 actor->GetProperty()->SetOpacity(it.value().opacity);
+                if (it.key() == QStringLiteral("mesh.imported.surface") && m_globalOpacityEdgeSuppressed)
+                    actor->GetProperty()->SetEdgeVisibility(m_savedSurfaceEdgeVisibilityForOpacity);
+            }
         }
         if (it.value().prop)
             m_renderer->RemoveViewProp(it.value().prop);
     }
+    m_globalOpacityEdgeSuppressed = false;
     m_registry.clear();
     m_groupVisibility.clear();
 
@@ -964,7 +1092,8 @@ bool VisualizationWidget::setOpacity(const QString& id, double alpha, bool rende
         return false;
 
     const double baseOpacity = qBound(0.0, alpha, 1.0);
-    const double effectiveOpacity = baseOpacity * m_globalOpacity;
+    const double effectiveOpacity =
+        isHighlightOrOverlayPropId(id) ? baseOpacity : (baseOpacity * m_globalOpacity);
     if (std::abs(it.value().opacity - baseOpacity) < 1.0e-6 &&
         std::abs(actor->GetProperty()->GetOpacity() - effectiveOpacity) < 1.0e-6)
         return true;
@@ -985,6 +1114,37 @@ bool VisualizationWidget::setOpacity(const QString& id, double alpha, bool rende
     return true;
 }
 
+void VisualizationWidget::syncMeshEdgeVisibilityForGlobalOpacity()
+{
+    auto it = m_registry.find(QStringLiteral("mesh.imported.surface"));
+    if (it == m_registry.end())
+    {
+        m_globalOpacityEdgeSuppressed = false;
+        return;
+    }
+    auto* actor = vtkActor::SafeDownCast(it.value().prop);
+    if (!actor || !actor->GetProperty())
+    {
+        m_globalOpacityEdgeSuppressed = false;
+        return;
+    }
+
+    if (m_globalOpacity < 0.99)
+    {
+        if (!m_globalOpacityEdgeSuppressed)
+        {
+            m_savedSurfaceEdgeVisibilityForOpacity = actor->GetProperty()->GetEdgeVisibility();
+            m_globalOpacityEdgeSuppressed = true;
+        }
+        actor->GetProperty()->EdgeVisibilityOff();
+    }
+    else if (m_globalOpacityEdgeSuppressed)
+    {
+        actor->GetProperty()->SetEdgeVisibility(m_savedSurfaceEdgeVisibilityForOpacity);
+        m_globalOpacityEdgeSuppressed = false;
+    }
+}
+
 void VisualizationWidget::applyGlobalOpacity(double alpha, bool renderNow)
 {
     const double boundedOpacity = qBound(0.05, alpha, 1.0);
@@ -995,11 +1155,17 @@ void VisualizationWidget::applyGlobalOpacity(double alpha, bool renderNow)
     for (auto it = m_registry.begin(); it != m_registry.end(); ++it)
     {
         auto* actor = vtkActor::SafeDownCast(it.value().prop);
-        if (!actor)
+        if (!actor || !actor->GetProperty())
             continue;
+        if (isHighlightOrOverlayPropId(it.key()))
+        {
+            actor->GetProperty()->SetOpacity(it.value().opacity);
+            continue;
+        }
         actor->GetProperty()->SetOpacity(it.value().opacity * m_globalOpacity);
     }
 
+    syncMeshEdgeVisibilityForGlobalOpacity();
     updateTransparencyRendering();
 
     QVariantMap event;

@@ -74,10 +74,12 @@ class SlopeStabilityWidget : public BasePage
     void updateTimeHistoryVisibility();
     void updateMethodVisibility();
     void updateDampingControls();
+    void updateGravityControls();
 
   private:
     Ui::SlopeStabilityWidget* ui;
     SlopeExcavationSettings* m_excavation=nullptr;
+    QCheckBox* m_customGravityCheck = nullptr;
     QComboBox* m_dynamicExcavationShape = nullptr;
     QCheckBox* m_postExcavationReserveCheck = nullptr;
     QPointer<QCheckBox> m_quietBoundaryCheck = nullptr;

@@ -450,6 +450,18 @@ void CaveExcavationBodyPage::setExcavationLayer(int layer)
                ui->excavationLayerSpinBox->maximum()));
 }
 
+void CaveExcavationBodyPage::setSelectedDomainKeys(const QSet<DomainKey>& keys)
+{
+    setupGroupCombo();
+    m_savedDomains = keys;
+    PickManager::instance().setAppliedDomains(pickDomain(), m_uuid, keys);
+    refreshSelectedGroupList();
+    refreshGroupComboMarks();
+    if (m_pageActive)
+        updateGroupDomainHighlight();
+    emit selectionChanged();
+}
+
 QVector<int> CaveExcavationBodyPage::selectedElementIds()
 {
     std::set<int> uniq;

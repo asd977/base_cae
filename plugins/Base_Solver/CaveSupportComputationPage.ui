@@ -173,7 +173,7 @@
      <item>
       <widget class="QGroupBox" name="groupStaticControl">
        <property name="title">
-        <string>静力求解参数</string>
+        <string>静力计算</string>
        </property>
        <layout class="QFormLayout" name="formLayoutStaticControl">
         <property name="fieldGrowthPolicy">
@@ -200,7 +200,7 @@
            </sizepolicy>
           </property>
           <property name="text">
-           <string>开挖荷载来源</string>
+           <string>开挖应力释放方式</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -226,7 +226,7 @@
            </sizepolicy>
           </property>
           <property name="text">
-           <string>非线性迭代方法</string>
+           <string>迭代方法</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -280,7 +280,7 @@
            </sizepolicy>
           </property>
           <property name="text">
-           <string>加固荷载分级</string>
+           <string>锚杆安装前荷载释放比例</string>
           </property>
           <property name="wordWrap">
            <bool>false</bool>
@@ -290,7 +290,7 @@
         <item row="3" column="1">
          <widget class="QLineEdit" name="line25Edit">
           <property name="text">
-           <string>4</string>
+           <string>2</string>
           </property>
           <property name="minimumSize">
            <size>

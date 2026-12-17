@@ -114,7 +114,7 @@ class MaterialEntryWidget : public BasePage
 
     CustomComboBox* m_matypeCombo = nullptr;
     QCheckBox* m_viewPickCheck = nullptr;
-    bool m_viewPickEnabled = true;
+    bool m_viewPickEnabled = false;
     QPushButton* m_applyButton = nullptr;
 
     QListWidget* m_appliedMatypesList = nullptr;

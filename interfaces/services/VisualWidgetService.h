@@ -152,4 +152,18 @@ class VisualWidgetService
     {
         return nullptr;
     }
+
+    // Focus the active camera on a 3D bounding box while keeping current viewing angle.
+    virtual void focusBounds(const double bounds[6], double paddingFactor = 1.6,
+                             bool renderNow = true)
+    {
+        Q_UNUSED(bounds);
+        Q_UNUSED(paddingFactor);
+        Q_UNUSED(renderNow);
+    }
+
+    // Re-sync VTK depth peeling when an external module mutates actor opacity directly.
+    virtual void refreshTransparencyRendering()
+    {
+    }
 };

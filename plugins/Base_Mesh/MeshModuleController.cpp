@@ -5080,9 +5080,27 @@ void MeshModuleController::importGridFile(const QString& fileName)
     }
 
     if (ext == "dat")
+    {
         m_verticalAxis = MeshGridIO::verticalAxisOfGrid(m_importedGrid, m_verticalAxis);
+    }
     else
+    {
+        const int defaultFallback =
+            (ext == "flac3d" || ext == "f3grid" || ext == "inp" || ext == "nas" || ext == "nss")
+                ? 3
+                : 2;
+        QString detectReason;
+        m_verticalAxis =
+            MeshGridIO::detectVerticalAxis(m_importedGrid, defaultFallback, &detectReason);
         MeshGridIO::setVerticalAxis(m_importedGrid, m_verticalAxis);
+        if (auto* out = ServiceRegistry::instance().getService<OutputService>())
+        {
+            out->outputLog(QStringLiteral("[网格] 已自动识别全局竖向轴：%1（%2）；如需修改可在“网格导入”中调整。")
+                               .arg(m_verticalAxis == 3 ? QStringLiteral("Z 轴")
+                                                        : QStringLiteral("Y 轴"),
+                                    detectReason));
+        }
+    }
 
     if (m_importSettingsWidget)
     {
@@ -5169,7 +5187,11 @@ bool MeshModuleController::importGeneratedSmeshGrid(vtkSmartPointer<vtkUnstructu
         return false;
     }
 
-    MeshGridIO::setVerticalAxis(grid, 2);
+    QString detectReason;
+    m_verticalAxis = MeshGridIO::detectVerticalAxis(grid, 2, &detectReason);
+    MeshGridIO::setVerticalAxis(grid, m_verticalAxis);
+    if (m_importSettingsWidget)
+        m_importSettingsWidget->setVerticalAxis(m_verticalAxis);
     m_importedGrid = std::move(grid);
     m_hasGrid = true;
     m_sourceFileName = vtkPath;

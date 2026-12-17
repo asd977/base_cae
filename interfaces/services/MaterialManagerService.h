@@ -19,6 +19,7 @@ struct RockMaterialInfo
     bool hasExcavationState = false;
     int motherMatype = 0;    // CONMAT(:,84)
     double modulusGpa = 0.0;
+    double densityKgPerM3 = 0.0;
 };
 
 struct MaterialManagerService

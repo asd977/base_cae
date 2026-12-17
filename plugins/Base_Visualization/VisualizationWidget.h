@@ -101,6 +101,9 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     void set2DInteractionLocked(bool locked) override;
     void set2DScaleAxesVisible(bool visible, bool renderNow = true) override;
     QWidget* renderCanvasWidget() const override;
+    void focusBounds(const double bounds[6], double paddingFactor = 1.6,
+                     bool renderNow = true) override;
+    void refreshTransparencyRendering() override;
 
     void showOrientationMarker(bool on);
 
@@ -120,11 +123,13 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     void updateProjectionButtonIcon();
     void updateScaleButtonIcon();
     void applyGlobalOpacity(double alpha, bool renderNow = true);
+    void syncMeshEdgeVisibilityForGlobalOpacity();
     void updateTransparencyRendering();
     void updateScaleActorBounds();
     void applyUiTheme(const QString& themeName);
     void updateToolbarIcons();
 
+    static bool isHighlightOrOverlayPropId(const QString& id);
     static vtkMapper* actorMapper(vtkProp* prop);
 
   private:
@@ -177,6 +182,8 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     vtkSmartPointer<vtkCubeAxesActor> m_cubeAxesActor;
     bool m_isScaleVisible = false;
     double m_globalOpacity = 1.0;
+    bool m_globalOpacityEdgeSuppressed = false;
+    int m_savedSurfaceEdgeVisibilityForOpacity = 1;
     int m_defaultMultiSamples = 0;
     bool m_transparencyRenderingEnabled = false;
     bool m_postViewActive = false;

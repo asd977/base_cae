@@ -7,6 +7,7 @@
 #include <QString>
 #include <QVector>
 
+class QCheckBox;
 class QLabel;
 class QPushButton;
 class QTableWidget;
@@ -61,6 +62,8 @@ public:
     void openOverviewTab();
     void hideOverviewTab();
     void clearStageSelection();
+    bool hideSurroundingRock() const;
+    void resetHideSurroundingRock();
     bool isOverviewTabVisible() const;
     QTableWidget* overviewTable() const;
 
@@ -76,6 +79,8 @@ signals:
     void refreshRequested();
     void stageNavigationRequested(int stageIndex, bool focusCraneBeam);
     void stageHighlightRequested(int stageIndex);
+    void stageFocusRequested(int stageIndex);
+    void hideRockToggled(bool hideRock);
     void clearStageHighlightRequested();
     void overviewActivated();
     void overviewDeactivated();
@@ -84,6 +89,7 @@ private:
     void ensureOverviewPanel();
     void applyGeoStressStyle(QLabel* label, GeoStressState state) const;
     void syncOverviewPanelFromData();
+    void updateActionButtonsEnabled();
 
     Ui::CaveExcavationWidget* ui = nullptr;
     OverviewData m_lastData;
@@ -91,6 +97,8 @@ private:
     QPointer<QLabel> m_panelGeoStressLabel;
     QPointer<QLabel> m_panelFooterLabel;
     QPointer<QTableWidget> m_overviewTable;
+    QPointer<QCheckBox> m_chkHideRock;
+    QPointer<QPushButton> m_btnFocusStage;
     QPointer<QPushButton> m_btnClearHighlight;
     QPointer<QPushButton> m_btnRefreshOverview;
     bool m_updatingTable = false;

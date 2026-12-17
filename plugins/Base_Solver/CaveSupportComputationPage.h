@@ -49,7 +49,10 @@ class CaveSupportComputationPage : public BasePage
     int modalCount() const;
     bool timeHistoryEnabled() const;
     bool reinforcedTaskEnabled() const;
+    bool stagedReinforcedTaskEnabled() const;
+    bool onceReinforcedTaskEnabled() const;
     int boltDelayStep() const;
+    int boltPreInstallReleasePercent() const;
     int groundwaterModeCode() const;
     int outerWaterModeCode() const;
     double outerWaterHead() const;
@@ -86,6 +89,7 @@ class CaveSupportComputationPage : public BasePage
     void liningEnabledChanged(bool enabled);
     void craneBeamEnabledChanged(bool enabled);
     void navigateToChildRequested(const QString& pageType);
+    void autoCreateStagesFromLayerRequested();
 
   private slots:
     void onExcavationLevelCountChanged(int count);
@@ -123,11 +127,16 @@ class CaveSupportComputationPage : public BasePage
     QVector<QVariantMap> availableSeepageResults() const;
     void refreshSeepageSources();
     void updateCraneBeamInstallStages();
+    void refreshBoltSupportUi();
     void refreshCraneBeamUi();
+    bool stageHasActiveBolts(int stageIndex) const;
     QString selectedSeepageResult(QString* analysisName = nullptr) const;
     bool validateSeepageResult(const QString& path, QString* errorMessage = nullptr) const;
     void refreshLiningStatus();
     void refreshGroundwaterStatus();
+    bool modelVerticalBounds(double& zMin, double& zMax) const;
+    void refreshWaterElevationHints(bool initOuterIfUnedited = false,
+                                    bool initInnerIfUnedited = false);
 
   private:
     Ui::CaveSupportComputationPage* ui = nullptr;
@@ -158,10 +167,15 @@ class CaveSupportComputationPage : public BasePage
     QLineEdit* m_accYEdit = nullptr;
     QLineEdit* m_accZEdit = nullptr;
 
+    QGroupBox* m_boltSupportGroup = nullptr;
+    QComboBox* m_boltReleaseCombo = nullptr;
+
+    QGroupBox* m_craneBeamGroup = nullptr;
     QGroupBox* m_optionalFeaturesGroup = nullptr;
     QPointer<QCheckBox> m_quietBoundaryCheck = nullptr;
     QPointer<QuietBoundarySelector> m_quietBoundarySelection = nullptr;
     QPointer<QLabel> m_quietBoundaryStatus = nullptr;
+    QPushButton* m_btnAutoStageFromLayer = nullptr;
     QPushButton* m_btnQuietBoundary = nullptr;
     QPushButton* m_btnLiningInner = nullptr;
     QPushButton* m_btnLiningOuter = nullptr;
@@ -177,13 +191,18 @@ class CaveSupportComputationPage : public BasePage
     QDoubleSpinBox* m_outerWaterHeadSpin = nullptr;
     QDoubleSpinBox* m_outerWaterFactorSpin = nullptr;
     QLabel* m_groundwaterStatusLabel = nullptr;
+    QLabel* m_waterElevationRangeLabel = nullptr;
     QCheckBox* m_innerWaterCheck = nullptr;
     QDoubleSpinBox* m_innerWaterHeadSpin = nullptr;
     QString m_selectedSeepageUuid;
+    bool m_userEditedOuterHead = false;
+    bool m_userEditedInnerHead = false;
+    bool m_autoUpdatingWaterHead = false;
 
     QCheckBox* m_craneBeamEnabledCheck = nullptr;
     QComboBox* m_craneBeamInstallStageCombo = nullptr;
     QDoubleSpinBox* m_craneBeamReleaseSpin = nullptr;
+    QLabel* m_craneBeamBoltTimingLabel = nullptr;
     QLabel* m_craneBeamStatusLabel = nullptr;
 
     CaveReinforcementFieldPage* m_reinforcementFieldPage = nullptr;

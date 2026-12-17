@@ -261,6 +261,25 @@ void SlopeStabilityWidget::setupStableModeSections()
     appendFormRow(ui->dynamicForm, endTimeRow);
 
     ui->islopGroup->setTitle(QStringLiteral("静力参数"));
+    m_customGravityCheck = new QCheckBox(
+        QStringLiteral("自定义重力加速度"), ui->islopGroup);
+    m_customGravityCheck->setObjectName(QStringLiteral("customGravityCheck"));
+    m_customGravityCheck->setChecked(false);
+    m_customGravityCheck->setToolTip(
+        QStringLiteral("默认自动跟随网格全局竖向轴（g = -9.81 m/s²）；仅需倾斜重力或自定义数值时勾选。"));
+    {
+        int gxRow = -1;
+        QFormLayout::ItemRole gxRole = QFormLayout::FieldRole;
+        ui->formLayout->getWidgetPosition(ui->gravityXEdit, &gxRow, &gxRole);
+        if (gxRow >= 0)
+            ui->formLayout->insertRow(gxRow, QString(), m_customGravityCheck);
+        else
+            ui->formLayout->addRow(QString(), m_customGravityCheck);
+    }
+    connect(m_customGravityCheck, &QCheckBox::toggled, this,
+            [this](bool) { updateGravityControls(); });
+    updateGravityControls();
+
     m_postExcavationReserveCheck = new QCheckBox(
         QStringLiteral("计算开挖后强度储备"), ui->islopGroup);
     m_postExcavationReserveCheck->setObjectName(QStringLiteral("postExcavationReserveCheck"));
@@ -308,6 +327,8 @@ SlopeStabilityWidget::~SlopeStabilityWidget()
 
 void SlopeStabilityWidget::beforeLoad()
 {
+    if (m_customGravityCheck && !m_customGravityCheck->isChecked())
+        updateGravityControls();
     m_excavation->enter();
 }
 
@@ -467,8 +488,29 @@ void SlopeStabilityWidget::setLineValue(int lineNo, const QString& value)
         edit->setText(value);
 }
 
+void SlopeStabilityWidget::updateGravityControls()
+{
+    const bool custom = m_customGravityCheck && m_customGravityCheck->isChecked();
+    if (!custom)
+    {
+        const QStringList defaults = splitGravityComponents(defaultValueByLine(4));
+        ui->gravityXEdit->setText(defaults.value(0));
+        ui->gravityYEdit->setText(defaults.value(1));
+        ui->gravityZEdit->setText(defaults.value(2));
+    }
+    if (ui->formLayout)
+    {
+        ui->formLayout->setRowVisible(ui->gravityXEdit, custom);
+        ui->formLayout->setRowVisible(ui->gravityYEdit, custom);
+        ui->formLayout->setRowVisible(ui->gravityZEdit, custom);
+    }
+}
+
 QString SlopeStabilityWidget::gravityLineValue() const
 {
+    if (m_customGravityCheck && !m_customGravityCheck->isChecked())
+        return defaultValueByLine(4);
+
     const QStringList defaults = splitGravityComponents(defaultValueByLine(4));
     const QStringList values = {
         ui->gravityXEdit->text().trimmed().isEmpty() ? defaults.value(0) : ui->gravityXEdit->text().trimmed(),
@@ -484,6 +526,32 @@ void SlopeStabilityWidget::setGravityLineValue(const QString& value)
     ui->gravityXEdit->setText(values.value(0));
     ui->gravityYEdit->setText(values.value(1));
     ui->gravityZEdit->setText(values.value(2));
+
+    if (m_customGravityCheck)
+    {
+        const QStringList defaults = splitGravityComponents(defaultValueByLine(4));
+        bool differs = false;
+        for (int i = 0; i < 3; ++i)
+        {
+            bool okA = false;
+            bool okB = false;
+            const double a = values.value(i).toDouble(&okA);
+            const double b = defaults.value(i).toDouble(&okB);
+            if (!okA || !okB || std::abs(a - b) > 1.0e-4)
+            {
+                differs = true;
+                break;
+            }
+        }
+        const QSignalBlocker blocker(m_customGravityCheck);
+        m_customGravityCheck->setChecked(differs);
+        if (ui->formLayout)
+        {
+            ui->formLayout->setRowVisible(ui->gravityXEdit, differs);
+            ui->formLayout->setRowVisible(ui->gravityYEdit, differs);
+            ui->formLayout->setRowVisible(ui->gravityZEdit, differs);
+        }
+    }
 }
 
 QString SlopeStabilityWidget::defaultValueByLine(int lineNo) const

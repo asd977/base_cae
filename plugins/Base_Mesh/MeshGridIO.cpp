@@ -3667,6 +3667,235 @@ int MeshGridIO::verticalAxisOfGrid(vtkUnstructuredGrid* grid, int fallback)
     return normalizedVerticalAxis(axisArr->GetValue(0), safeFallback);
 }
 
+int MeshGridIO::detectVerticalAxis(vtkUnstructuredGrid* grid, int fallback, QString* reason)
+{
+    const int safeFallback = normalizedVerticalAxis(fallback);
+    auto finish = [reason](int axis, const QString& text)
+    {
+        if (reason)
+            *reason = text;
+        return axis;
+    };
+
+    if (!grid || grid->GetNumberOfPoints() <= 0 || grid->GetNumberOfCells() <= 0)
+        return finish(safeFallback, QStringLiteral("默认竖向轴"));
+
+    if (grid->GetFieldData())
+    {
+        if (auto* axisArr = vtkIntArray::SafeDownCast(
+                grid->GetFieldData()->GetArray(kIiinVerticalAxisArrayName));
+            axisArr && axisArr->GetNumberOfTuples() > 0)
+        {
+            const int explicitAxis = normalizedVerticalAxis(axisArr->GetValue(0), safeFallback);
+            return finish(explicitAxis, QStringLiteral("网格文件已指定竖向轴"));
+        }
+    }
+
+    int maxDim = 0;
+    const vtkIdType numCells = grid->GetNumberOfCells();
+    for (vtkIdType c = 0; c < numCells; ++c)
+    {
+        vtkCell* cell = grid->GetCell(c);
+        if (!cell)
+            continue;
+        maxDim = std::max(maxDim, cell->GetCellDimension());
+        if (maxDim >= 3)
+            break;
+    }
+
+    double bounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    grid->GetBounds(bounds);
+    const double span[3] = {
+        std::max(0.0, bounds[1] - bounds[0]),
+        std::max(0.0, bounds[3] - bounds[2]),
+        std::max(0.0, bounds[5] - bounds[4])
+    };
+    const double maxSpan = std::max({span[0], span[1], span[2], 1.0});
+    if (maxDim <= 2 || span[2] <= 1.0e-6 * maxSpan)
+        return finish(2, QStringLiteral("二维平面网格默认 Y 轴为竖向"));
+
+    struct FaceEntry
+    {
+        std::array<vtkIdType, 4> sortedIds;
+        vtkIdType cellId = -1;
+        int localFace = -1;
+    };
+    std::vector<FaceEntry> faces;
+    faces.reserve(static_cast<std::size_t>(numCells) * 4u);
+
+    for (vtkIdType c = 0; c < numCells; ++c)
+    {
+        vtkCell* cell = grid->GetCell(c);
+        if (!cell || cell->GetCellDimension() != 3)
+            continue;
+        const int nf = cell->GetNumberOfFaces();
+        for (int f = 0; f < nf; ++f)
+        {
+            vtkCell* face = cell->GetFace(f);
+            if (!face)
+                continue;
+            vtkIdList* ids = face->GetPointIds();
+            const int npts = ids ? int(ids->GetNumberOfIds()) : 0;
+            if (npts < 3 || npts > 4)
+                continue;
+            FaceEntry entry;
+            entry.sortedIds = {
+                ids->GetId(0),
+                ids->GetId(1),
+                ids->GetId(2),
+                npts == 4 ? ids->GetId(3) : vtkIdType(-1)
+            };
+            std::sort(entry.sortedIds.begin(), entry.sortedIds.end());
+            entry.cellId = c;
+            entry.localFace = f;
+            faces.push_back(entry);
+        }
+    }
+
+    std::sort(faces.begin(), faces.end(), [](const FaceEntry& a, const FaceEntry& b)
+    {
+        return a.sortedIds < b.sortedIds;
+    });
+
+    double totalArea = 0.0;
+    double flatBottomArea[3] = {0.0, 0.0, 0.0};
+    double flatTopArea[3] = {0.0, 0.0, 0.0};
+    double nonFlatUpArea[3] = {0.0, 0.0, 0.0};
+    double nonFlatDownArea[3] = {0.0, 0.0, 0.0};
+
+    for (std::size_t i = 0; i < faces.size();)
+    {
+        std::size_t j = i + 1;
+        while (j < faces.size() && faces[j].sortedIds == faces[i].sortedIds)
+            ++j;
+        const bool isExterior = (j - i == 1);
+        const FaceEntry& e = faces[i];
+        i = j;
+        if (!isExterior)
+            continue;
+
+        vtkCell* cell = grid->GetCell(e.cellId);
+        vtkCell* face = cell ? cell->GetFace(e.localFace) : nullptr;
+        vtkIdList* fids = face ? face->GetPointIds() : nullptr;
+        if (!fids || fids->GetNumberOfIds() < 3)
+            continue;
+
+        const int npts = int(fids->GetNumberOfIds());
+        double pts[4][3] = {};
+        double faceCenter[3] = {0.0, 0.0, 0.0};
+        for (int k = 0; k < npts; ++k)
+        {
+            grid->GetPoint(fids->GetId(k), pts[k]);
+            faceCenter[0] += pts[k][0];
+            faceCenter[1] += pts[k][1];
+            faceCenter[2] += pts[k][2];
+        }
+        faceCenter[0] /= npts;
+        faceCenter[1] /= npts;
+        faceCenter[2] /= npts;
+
+        auto crossAdd = [](const double a[3], const double b[3], const double c[3], double out[3])
+        {
+            const double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+            const double vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+            out[0] += 0.5 * (uy * vz - uz * vy);
+            out[1] += 0.5 * (uz * vx - ux * vz);
+            out[2] += 0.5 * (ux * vy - uy * vx);
+        };
+        double areaVec[3] = {0.0, 0.0, 0.0};
+        crossAdd(pts[0], pts[1], pts[2], areaVec);
+        if (npts == 4)
+            crossAdd(pts[0], pts[2], pts[3], areaVec);
+        const double area = std::sqrt(areaVec[0] * areaVec[0]
+                                      + areaVec[1] * areaVec[1]
+                                      + areaVec[2] * areaVec[2]);
+        if (!(area > 1.0e-18))
+            continue;
+
+        double normal[3] = {areaVec[0] / area, areaVec[1] / area, areaVec[2] / area};
+
+        vtkIdList* cids = cell->GetPointIds();
+        const int cn = cids ? int(cids->GetNumberOfIds()) : 0;
+        if (cn > 0)
+        {
+            double cellCenter[3] = {0.0, 0.0, 0.0};
+            for (int k = 0; k < cn; ++k)
+            {
+                double cp[3] = {0.0, 0.0, 0.0};
+                grid->GetPoint(cids->GetId(k), cp);
+                cellCenter[0] += cp[0];
+                cellCenter[1] += cp[1];
+                cellCenter[2] += cp[2];
+            }
+            cellCenter[0] /= cn;
+            cellCenter[1] /= cn;
+            cellCenter[2] /= cn;
+            const double dot = normal[0] * (faceCenter[0] - cellCenter[0])
+                               + normal[1] * (faceCenter[1] - cellCenter[1])
+                               + normal[2] * (faceCenter[2] - cellCenter[2]);
+            if (dot < 0.0)
+            {
+                normal[0] = -normal[0];
+                normal[1] = -normal[1];
+                normal[2] = -normal[2];
+            }
+        }
+
+        totalArea += area;
+        for (int c = 1; c <= 2; ++c)
+        {
+            const double minC = bounds[2 * c];
+            const double maxC = bounds[2 * c + 1];
+            const double tolC = std::max(span[c] * 0.03, maxSpan * 1.0e-4);
+            if (normal[c] < -0.92 && std::abs(faceCenter[c] - minC) <= tolC)
+                flatBottomArea[c] += area;
+            else if (normal[c] > 0.92 && std::abs(faceCenter[c] - maxC) <= tolC)
+                flatTopArea[c] += area;
+            else if (normal[c] > 0.20)
+                nonFlatUpArea[c] += area;
+            else if (normal[c] < -0.20)
+                nonFlatDownArea[c] += area;
+        }
+    }
+
+    if (totalArea > 1.0e-18)
+    {
+        const bool hasBottomY = flatBottomArea[1] > totalArea * 0.02;
+        const bool hasBottomZ = flatBottomArea[2] > totalArea * 0.02;
+        const double scoreY = hasBottomY
+            ? std::max(0.0, (nonFlatUpArea[1] - 0.5 * nonFlatDownArea[1]) / flatBottomArea[1])
+            : 0.0;
+        const double scoreZ = hasBottomZ
+            ? std::max(0.0, (nonFlatUpArea[2] - 0.5 * nonFlatDownArea[2]) / flatBottomArea[2])
+            : 0.0;
+
+        if (scoreZ > 0.12 && scoreZ > scoreY * 1.4)
+            return finish(3, QStringLiteral("三维模型 Z 轴呈底平顶起伏特征"));
+        if (scoreY > 0.12 && scoreY > scoreZ * 1.4)
+            return finish(2, QStringLiteral("三维模型 Y 轴呈底平顶起伏特征"));
+
+        const bool narrowTopZ = hasBottomZ && flatTopArea[2] > 0.0
+                                && flatBottomArea[2] > flatTopArea[2] * 1.25;
+        const bool narrowTopY = hasBottomY && flatTopArea[1] > 0.0
+                                && flatBottomArea[1] > flatTopArea[1] * 1.25;
+        if (narrowTopZ && !narrowTopY)
+            return finish(3, QStringLiteral("三维模型 Z 轴呈底宽顶窄特征"));
+        if (narrowTopY && !narrowTopZ)
+            return finish(2, QStringLiteral("三维模型 Y 轴呈底宽顶窄特征"));
+    }
+
+    const bool zHighElev = (bounds[4] > 50.0) && (bounds[2] <= 10.0);
+    const bool yHighElev = (bounds[2] > 50.0) && (bounds[4] <= 10.0);
+    if (zHighElev && !yHighElev)
+        return finish(3, QStringLiteral("三维模型 Z 坐标呈工程高程特征"));
+    if (yHighElev && !zHighElev)
+        return finish(2, QStringLiteral("三维模型 Y 坐标呈工程高程特征"));
+
+    return finish(safeFallback,
+                  safeFallback == 3 ? QStringLiteral("三维外部网格默认 Z 轴为竖向")
+                                    : QStringLiteral("默认 Y 轴为竖向"));
+}
+
 void MeshGridIO::setVerticalAxis(vtkUnstructuredGrid* grid, int axis)
 {
     if (!grid)

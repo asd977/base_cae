@@ -581,6 +581,78 @@ void testQuadraticAnd2D()
     require(!err.isEmpty(), "FLAC3D rejection must provide an error message");
 }
 
+void testDetectVerticalAxis()
+{
+    // 1. 2D XY surface mesh must always detect Y (2), even with fallback=3
+    auto grid2d = makeSurface2DFixture();
+    QString reason;
+    require(MeshGridIO::detectVerticalAxis(grid2d, 3, &reason) == 2,
+            "2D mesh must auto-detect Y axis (2)");
+
+    // Helper to build a single hexahedron from 8 points
+    auto makeSingleHex = [](const double pts[8][3]) -> vtkSmartPointer<vtkUnstructuredGrid>
+    {
+        auto g = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        auto vp = vtkSmartPointer<vtkPoints>::New();
+        for (int i = 0; i < 8; ++i)
+            vp->InsertNextPoint(pts[i]);
+        g->SetPoints(vp);
+        vtkIdType conn[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        g->InsertNextCell(VTK_HEXAHEDRON, 8, conn);
+        return g;
+    };
+
+    // 2. 3D Z-up sloped terrain/dam (flat bottom at z=0, sloped top z=10..20, flat +/-Y walls) -> Z (3)
+    {
+        const double pts[8][3] = {
+            {0, 0, 0}, {40, 0, 0}, {40, 20, 0}, {0, 20, 0},
+            {0, 0, 10}, {40, 0, 22}, {40, 20, 22}, {0, 20, 10}
+        };
+        auto zSlope = makeSingleHex(pts);
+        require(MeshGridIO::detectVerticalAxis(zSlope, 2, &reason) == 3,
+                "3D Z-up sloped model must auto-detect Z axis (3)");
+    }
+
+    // 3. 3D Y-up extruded slope (flat bottom at y=0, sloped top y=10..22, flat +/-Z caps) -> Y (2)
+    {
+        const double pts[8][3] = {
+            {0, 0, 0}, {40, 0, 0}, {40, 0, 20}, {0, 0, 20},
+            {0, 10, 0}, {40, 22, 0}, {40, 22, 20}, {0, 10, 20}
+        };
+        auto ySlope = makeSingleHex(pts);
+        require(MeshGridIO::detectVerticalAxis(ySlope, 3, &reason) == 2,
+                "3D Y-up extruded slope must auto-detect Y axis (2)");
+    }
+
+    // 4. 3D rectangular block at high engineering Z elevation [1500, 1800] -> Z (3)
+    {
+        const double pts[8][3] = {
+            {-100, -100, 1500}, {100, -100, 1500}, {100, 100, 1500}, {-100, 100, 1500},
+            {-100, -100, 1800}, {100, -100, 1800}, {100, 100, 1800}, {-100, 100, 1800}
+        };
+        auto zElevBox = makeSingleHex(pts);
+        require(MeshGridIO::detectVerticalAxis(zElevBox, 2, &reason) == 3,
+                "3D box with Z elevation [1500,1800] must auto-detect Z axis (3)");
+    }
+
+    // 5. Symmetric cube [0,10]^3 preserves fallback (2 or 3)
+    {
+        const double pts[8][3] = {
+            {0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0},
+            {0, 0, 10}, {10, 0, 10}, {10, 10, 10}, {0, 10, 10}
+        };
+        auto cube = makeSingleHex(pts);
+        require(MeshGridIO::detectVerticalAxis(cube, 2, &reason) == 2,
+                "Symmetric cube with fallback=2 must keep Y (2)");
+        require(MeshGridIO::detectVerticalAxis(cube, 3, &reason) == 3,
+                "Symmetric cube with fallback=3 must keep Z (3)");
+        // 6. Explicit IIIN_IVERTICAL overrides geometry/fallback
+        MeshGridIO::setVerticalAxis(cube, 3);
+        require(MeshGridIO::detectVerticalAxis(cube, 2, &reason) == 3,
+                "Explicit IIIN_IVERTICAL=3 must always be respected");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -591,6 +663,7 @@ int main(int argc, char** argv)
         testPathResolution();
         testAllFormatsHybrid3D();
         testQuadraticAnd2D();
+        testDetectVerticalAxis();
         std::cout << "MeshExportChecks PASSED\n";
         return 0;
     }

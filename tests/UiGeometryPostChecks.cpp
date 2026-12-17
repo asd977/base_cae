@@ -628,7 +628,7 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
     auto* stack=workspace->findChild<QStackedWidget*>("projectSettingStackWidget");check(stack,"real settings stack");
     QMap<QString,ProjectNode*> pages;
     const QStringList classes{"MaterialModelWidget","MaterialEntryWidget","SolverSettingWidget","GeneralStaticWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel","NephogramSettingWidget",
-        "DamAnalysisWidget","SeepageWidget","CaveExcavationWidget","GeoStressMeasurePointPage","CaveSupportComputationPage","CaveCraneBeamAreaPage","CaveExcavationBodyPage","DisplacementConstraintWidget",
+        "DamAnalysisWidget","SeepageWidget","CaveExcavationWidget","GeoStressMeasurePointPage","GeoStressSideFacePage","GeoStressOuterForcePage","CaveSupportComputationPage","CaveCraneBeamAreaPage","CaveExcavationBodyPage","DisplacementConstraintWidget",
         "BodyForcePage","PointForcePage","LinearForcePage","FaceLoadPage","TemperatureLoadPage","BeamLoadPage","SeismicAndAddedMassPage"};
     for(QTreeWidgetItemIterator it(tree);*it;++it)
         if(auto* node=dynamic_cast<ProjectNode*>(*it);node && node->getPage())
@@ -658,6 +658,81 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
             check(!creepChk || !creepChk->isVisibleTo(page),"solver-ignored creep schedule must stay hidden");
             check(page->findChild<QComboBox*>("comboLiningOuterWaterMode")!=nullptr,"lining outer water mode combo present");
             check(page->findChild<QCheckBox*>("checkLiningInnerWater")!=nullptr,"lining inner water check present");
+            auto* autoStageBtn=page->findChild<QPushButton*>("btnAutoStageFromLayer");
+            check(autoStageBtn && autoStageBtn->isVisibleTo(page),"cavern LAYER auto-stage button present");
+            auto* loadCombo=page->findChild<QComboBox*>("comboExcavationLoadMethod");
+            check(loadCombo && loadCombo->currentText()==QStringLiteral("单元应力释放法")
+                  && loadCombo->currentData().toString()==QStringLiteral("2"),
+                  "excavation stress release defaults to element stress release method");
+            auto* iterCombo=page->findChild<QComboBox*>("comboIterationMethod");
+            check(iterCombo && iterCombo->currentText()==QStringLiteral("初应力法"),
+                  "iteration method defaults to initial stress method");
+            auto* boltCombo=page->findChild<QComboBox*>("comboBoltReleaseRatio");
+            check(boltCombo && boltCombo->count()==4 && boltCombo->currentText()==QStringLiteral("40%")
+                  && boltCombo->currentData().toInt()==2,
+                  "bolt pre-install release ratio defaults to 40% (LOAD_JA=2)");
+            auto* craneSpin=page->findChild<QDoubleSpinBox*>("spinCraneBeamReleasePercent");
+            check(craneSpin && std::abs(craneSpin->value()-60.0)<1e-6 && craneSpin->suffix().contains('%'),
+                  "crane beam pre-install release ratio uses percent and defaults to 60%");
+            auto* rfMode=page->findChild<QComboBox*>("comboReinforcementFieldMode");
+            auto* rfNotice=page->findChild<QLabel*>("labelReinforcementOverlapNotice");
+            check(rfMode && rfMode->count()==3 && rfMode->currentData().toInt()==0
+                  && rfMode->currentText()==QStringLiteral("不使用"),
+                  "equivalent rock reinforcement defaults to disabled (不使用)");
+            // 临时切到逐级开挖加固 + 基于实际杆单元，验证提示联动与截图
+            auto* chkJ1=page->findChild<QCheckBox*>("chkIfJ1toa");
+            auto* chkJall=page->findChild<QCheckBox*>("chkIfJall");
+            if (chkJ1) {
+                const bool prevJ1 = chkJ1->isChecked();
+                const bool prevJall = chkJall ? chkJall->isChecked() : false;
+                chkJ1->setChecked(true);
+                if (chkJall) chkJall->setChecked(false);
+                app.processEvents();
+                check(boltCombo->isVisibleTo(page), "bolt release ratio visible for staged reinforced excavation");
+                rfMode->setCurrentIndex(1);
+                app.processEvents();
+                check(rfNotice && rfNotice->isVisibleTo(page), "equivalent reinforcement overlap notice visible when enabled");
+                page->getWidget()->grab().save(output + "/cave-support-settings.png");
+                rfMode->setCurrentIndex(0);
+                // 仅选一次成洞加固时隐藏 5 步比例下拉框
+                chkJ1->setChecked(false);
+                if (chkJall) chkJall->setChecked(true);
+                app.processEvents();
+                check(!boltCombo->isVisibleTo(page), "bolt 5-step ratio combo hidden when only once-excavation reinforced is checked");
+                if (chkJall) chkJall->setChecked(prevJall);
+                chkJ1->setChecked(prevJ1);
+                app.processEvents();
+            }
+        }
+        if(cls=="DamAnalysisWidget") {
+            auto* ifIso=page->findChild<QComboBox*>("comboIfIso");
+            check(ifIso && !ifIso->isVisibleTo(page),"single-option comboIfIso must stay hidden");
+            auto* axisUp=page->findChild<QComboBox*>("comboAxisUp");
+            check(axisUp && axisUp->findData(QStringLiteral("3"))<0,"invalid Z upstream axis must be excluded");
+        }
+        if(cls=="SlopeStabilityWidget") {
+            auto* customGrav=page->findChild<QCheckBox*>("customGravityCheck");
+            auto* gx=page->findChild<QLineEdit*>("gravityXEdit");
+            check(customGrav && !customGrav->isChecked(),"slope customGravityCheck defaults unchecked");
+            check(gx && !gx->isVisibleTo(page),"slope raw gravity edits hidden when following vertical axis");
+        }
+        if(cls=="GeoStressSideFacePage") {
+            auto* autoBtn=page->findChild<QPushButton*>("btnAutoDetectSideFace");
+            check(autoBtn && autoBtn->isVisibleTo(page),"geostress side face auto-detect button present");
+            auto* heightSpin=page->findChild<QDoubleSpinBox*>("heightSpinBox");
+            if (heightSpin) {
+                const double prev = heightSpin->value();
+                heightSpin->setValue(prev + 2500.0);
+                app.processEvents();
+                check(std::abs(heightSpin->value() - (prev + 2500.0)) < 1e-3,
+                      "geostress side face height is not clamped by slider range");
+                heightSpin->setValue(prev);
+                app.processEvents();
+            }
+        }
+        if(cls=="GeoStressOuterForcePage") {
+            auto* autoBtn=page->findChild<QPushButton*>("btnAutoDetectRoof");
+            check(autoBtn && autoBtn->isVisibleTo(page),"geostress roof auto-detect button present");
         }
         if(cls=="CaveExcavationWidget") {
             auto* summary=page->findChild<QLabel*>("stageSummaryLabel");
@@ -665,7 +740,14 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
             check(summary && !summary->text().trimmed().isEmpty(),"cave stage summary label populated");
             check(openBtn!=nullptr,"cave open overview tab button present");
             auto* bottomTable=frame->findChild<QTableWidget*>("caveStageOverviewTable");
+            auto* hideRock=frame->findChild<QCheckBox*>("checkHideSurroundingRock");
+            auto* focusBtn=frame->findChild<QPushButton*>("btnFocusCaveStage");
             check(bottomTable && bottomTable->columnCount()==5 && bottomTable->rowCount()>=1,"bottom cave stage overview table populated");
+            check(hideRock && !hideRock->isChecked(),"bottom cave overview hide-rock check present");
+            check(focusBtn && !focusBtn->isEnabled(),"bottom cave overview focus button present");
+            if (auto* panel = frame->findChild<QWidget*>("caveStageOverviewPanel")) {
+                panel->grab().save(output + "/cave-overview-bottom-tab.png");
+            }
         }
         if(cls=="SeismicAndAddedMassPage") {
             auto* table=page->findChild<QTableWidget*>("tableSeismic");check(table,"seismic numeric table");
@@ -685,6 +767,14 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
         if(cls=="MaterialEntryWidget") {
             for(const char* name:{"materialInfoGroup","materialAssignmentSection","materialBasicGroup","materialAdvancedGroup"})
                 check(page->findChild<QGroupBox*>(name),"material native group");
+            bool foundViewPickCheck = false;
+            for (auto* cb : page->findChildren<QCheckBox*>()) {
+                if (cb->text().contains(QStringLiteral("启用视图点选"))) {
+                    foundViewPickCheck = true;
+                    check(!cb->isChecked(), "MaterialEntryWidget view-pick checkbox defaults unchecked");
+                }
+            }
+            check(foundViewPickCheck, "MaterialEntryWidget view-pick checkbox present");
             materialBefore=materialSnapshot();
         }
         const QList<int> widths{220,260,300,380,520,260,520};
@@ -753,6 +843,132 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
             }
         }
         page->setStyleSheet(originalStyle);app.processEvents();
+        if(cls=="GeoStressSideFacePage") {
+            // Populate a real 1-cell 3D box [0,10]x[0,12]x[0,8] with node_id/elem_id
+            // (verticalAxis=2 -> Y max = 12). Intentionally use inverted hex winding on top/bottom
+            // so exportDatFile() must correct inward face normals to strictly outward (TRAN3D).
+            auto boxGrid=vtkSmartPointer<vtkUnstructuredGrid>::New();
+            auto pts=vtkSmartPointer<vtkPoints>::New();
+            const double coords[8][3]={{0,0,0},{10,0,0},{10,12,0},{0,12,0},{0,0,8},{10,0,8},{10,12,8},{0,12,8}};
+            for(int i=0;i<8;++i)pts->InsertNextPoint(coords[i]);
+            boxGrid->SetPoints(pts);
+            auto nodeIds=vtkSmartPointer<vtkIntArray>::New();nodeIds->SetName("node_id");
+            for(int i=0;i<8;++i)nodeIds->InsertNextValue(i+1);
+            boxGrid->GetPointData()->AddArray(nodeIds);
+            auto elemIds=vtkSmartPointer<vtkIntArray>::New();elemIds->SetName("elem_id");
+            elemIds->InsertNextValue(1);
+            boxGrid->GetCellData()->AddArray(elemIds);
+            // Inverted hex vertex order (swap top and bottom rings) -> every VTK local face has inward winding
+            vtkIdType invertedHex[8]={4,5,6,7,0,1,2,3};boxGrid->InsertNextCell(VTK_HEXAHEDRON,8,invertedHex);
+            mesh.solid=boxGrid;
+            PickManager::instance().updateStructure();
+            const bool wasEnabled=page->isEnabled();
+            page->setEnabled(true);
+            auto* autoBtn=page->findChild<QPushButton*>("btnAutoDetectSideFace");
+            auto* idirCombo=page->findChild<QComboBox*>("idirCombo");
+            auto* heightSpin=page->findChild<QDoubleSpinBox*>("heightSpinBox");
+            auto* statusLbl=page->findChild<QLabel*>("labelAutoDetectSideFaceStatus");
+            if(autoBtn && idirCombo && heightSpin) {
+                // 1) Opposite-side guard: select both -X (face 0) and +X (face 1) simultaneously
+                QJsonObject bothSides=state;
+                bothSides["idir"]=QStringLiteral("1");
+                bothSides["height"]=QStringLiteral("12");
+                bothSides["picked_faces"]=QJsonArray{qint64(PickManager::instance().packFaceKey(0,0)),
+                                                     qint64(PickManager::instance().packFaceKey(0,1))};
+                page->loadJson(bothSides);
+                for(int tick=0;tick<3;++tick)app.processEvents();
+                check(statusLbl && statusLbl->isVisibleTo(page) && statusLbl->text().contains(QStringLiteral("相对两侧")),
+                      "selecting opposite +/-X sides must show inline rigid-body warning");
+                bool validOpposite=true;QString oppErr;
+                check(QMetaObject::invokeMethod(page,"validatePressure",Qt::DirectConnection,
+                      Q_RETURN_ARG(bool,validOpposite),Q_ARG(int,2),Q_ARG(QString*,&oppErr)),
+                      "invoke validatePressure on opposite sides");
+                check(!validOpposite && oppErr.contains(QStringLiteral("相对两侧")),
+                      "validatePressure must reject opposite +/-X sides");
+
+                // 2) Auto-detect selects single +X side, clears warning, passes validation,
+                //    and exports FA_SIDE1.DAT with strictly outward TRAN3D normal (+X) even on inverted hex!
+                autoBtn->click();
+                for(int tick=0;tick<4;++tick)app.processEvents();
+                check(idirCombo->currentData().toString()==QStringLiteral("1"),"side face 1 auto-detect infers X direction");
+                check(std::abs(heightSpin->value()-12.0)<1.0e-3,"side face auto-detect updates H from hardcoded 2000 to mesh vertical max 12");
+                bool validSingle=false;QString singleErr;
+                check(QMetaObject::invokeMethod(page,"validatePressure",Qt::DirectConnection,
+                      Q_RETURN_ARG(bool,validSingle),Q_ARG(int,2),Q_ARG(QString*,&singleErr)),
+                      "invoke validatePressure on single side");
+                check(validSingle,qPrintable("single side must pass validatePressure: "+singleErr));
+                bool exported=false;
+                check(QMetaObject::invokeMethod(page,"exportDatFile",Qt::DirectConnection,
+                      Q_RETURN_ARG(bool,exported)),"invoke exportDatFile");
+                check(exported,"side face exportDatFile succeeded");
+                QFile sideDat(QDir(project.path()+QStringLiteral("/工程数据/计算输入")).filePath(QStringLiteral("FA_SIDE1.DAT")));
+                check(sideDat.open(QIODevice::ReadOnly|QIODevice::Text),"open exported FA_SIDE1.DAT");
+                QTextStream sideStream(&sideDat);
+                sideStream.readLine();sideStream.readLine();
+                const QStringList rowToks=sideStream.readLine().simplified().split(QLatin1Char(' '),Qt::SkipEmptyParts);
+                check(rowToks.size()>=7,"exported FA_SIDE1.DAT has face node row");
+                const int j1=rowToks[3].toInt()-1,j2=rowToks[4].toInt()-1,j3=rowToks[5].toInt()-1;
+                check(j1>=0&&j1<8&&j2>=0&&j2<8&&j3>=0&&j3<8,"exported node indices valid");
+                const double ux=coords[j2][0]-coords[j1][0],uy=coords[j2][1]-coords[j1][1],uz=coords[j2][2]-coords[j1][2];
+                const double vx=coords[j3][0]-coords[j1][0],vy=coords[j3][1]-coords[j1][1],vz=coords[j3][2]-coords[j1][2];
+                const double nx=uy*vz-uz*vy;
+                check(nx>0.0,"exported +X side face must have strictly outward TRAN3D normal (+X) even for inverted cell");
+
+                check(layoutOverlaps(page)==0,"geostress side face overlap after auto-detect");
+                check(workspace->grab().save(output+"/geostress-sideface-autodetect.png"),"geostress sideface screenshot");
+                page->loadJson(state);app.processEvents();
+            }
+            page->setEnabled(wasEnabled);
+            mesh.solid=vtkSmartPointer<vtkUnstructuredGrid>::New();
+            PickManager::instance().updateStructure();
+        }
+        if(cls=="GeoStressOuterForcePage") {
+            auto boxGrid=vtkSmartPointer<vtkUnstructuredGrid>::New();
+            auto pts=vtkSmartPointer<vtkPoints>::New();
+            const double coords[8][3]={{0,0,0},{10,0,0},{10,12,0},{0,12,0},{0,0,8},{10,0,8},{10,12,8},{0,12,8}};
+            for(int i=0;i<8;++i)pts->InsertNextPoint(coords[i]);
+            boxGrid->SetPoints(pts);
+            vtkIdType hex[8]={0,1,2,3,4,5,6,7};boxGrid->InsertNextCell(VTK_HEXAHEDRON,8,hex);
+            mesh.solid=boxGrid;
+            PickManager::instance().updateStructure();
+            auto* forceGroup=page->findChild<QGroupBox*>("forceGroup");
+            auto* autoBtn=page->findChild<QPushButton*>("btnAutoDetectRoof");
+            check(forceGroup && forceGroup->isVisibleTo(page),"geostress gravity mode shows outer forceGroup");
+            if(auto* parentGeo=dynamic_cast<ProjectNode*>(pages[cls]->parent()); parentGeo && parentGeo->getPage()) {
+                if(auto* modeCombo=parentGeo->getPage()->findChild<QComboBox*>("calcModeCombo")) {
+                    modeCombo->setCurrentIndex(1);
+                    for(int tick=0;tick<3;++tick)app.processEvents();
+                    check(!forceGroup->isVisibleTo(page),"geostress regression mode hides outer forceGroup");
+                    if(autoBtn) {
+                        autoBtn->click();
+                        for(int tick=0;tick<4;++tick)app.processEvents();
+                        const auto afterDetect=page->saveJson();
+                        check(afterDetect.value(QStringLiteral("picked_faces")).toArray().size()==1,"roof auto-detect selects the 1 upward top face of the 3D box");
+                        check(layoutOverlaps(page)==0,"geostress roof overlap after auto-detect");
+                        check(workspace->grab().save(output+"/geostress-roof-autodetect.png"),"geostress roof screenshot");
+                        page->loadJson(state);app.processEvents();
+                    }
+                    modeCombo->setCurrentIndex(0);
+                    for(int tick=0;tick<3;++tick)app.processEvents();
+                    check(forceGroup->isVisibleTo(page),"returning to gravity mode restores outer forceGroup");
+                }
+            }
+            mesh.solid=vtkSmartPointer<vtkUnstructuredGrid>::New();
+            PickManager::instance().updateStructure();
+        }
+        if(cls=="SlopeStabilityWidget") {
+            auto* customGrav=page->findChild<QCheckBox*>("customGravityCheck");
+            auto* gx=page->findChild<QLineEdit*>("gravityXEdit");
+            if(customGrav && gx) {
+                customGrav->setChecked(true);
+                for(int tick=0;tick<3;++tick)app.processEvents();
+                check(gx->isVisibleTo(page),"checking customGravityCheck reveals gravityXEdit");
+                check(layoutOverlaps(page)==0,"slope custom gravity overlap");
+                customGrav->setChecked(false);app.processEvents();
+                check(!gx->isVisibleTo(page),"unchecking customGravityCheck hides gravityXEdit again");
+                page->loadJson(state);app.processEvents();
+            }
+        }
         if(cls=="CaveSupportComputationPage") {
             QCheckBox* liningChk=nullptr;
             for(auto* cb:page->findChildren<QCheckBox*>())
@@ -1771,6 +1987,74 @@ static void integrationChecks(QApplication& app, const QString& output, const QS
     postFieldDisplayStyle("S").thresholdEnabled=true;postFieldDisplayStyle("S").threshold=.25;controls->syncFromState();
     frame->resize(1600,950);frame->show();
     for(int i=0;i<5;++i)app.processEvents();
+    // 验证全局透明度：降低整体透明度时自动隐藏网格黑线，但高亮/预览对象不受全局透明度衰减，且 focusBounds 可精准聚焦目标包围盒。
+    {
+        auto surfActor = vtkSmartPointer<vtkActor>::New();
+        surfActor->GetProperty()->SetOpacity(1.0);
+        surfActor->GetProperty()->EdgeVisibilityOn();
+        auto hlActor = vtkSmartPointer<vtkActor>::New();
+        hlActor->GetProperty()->SetOpacity(1.0);
+        check(visual->addProp(QStringLiteral("mesh.imported.surface"), surfActor,
+                              QStringLiteral("网格"), QStringLiteral("测试网格"), false, false),
+              "add synthetic mesh surface for opacity check");
+        check(visual->addProp(QStringLiteral("cave.stage.overview.excavation"), hlActor,
+                              QStringLiteral("cave.stage.overview"), QStringLiteral("测试开挖高亮"), false, false),
+              "add synthetic cave highlight for opacity check");
+        QSlider* opacitySlider = nullptr;
+        for (QWidget* w : QApplication::allWidgets())
+        {
+            if (auto* s = qobject_cast<QSlider*>(w);
+                s && s->objectName() == QStringLiteral("visualizationOpacitySlider"))
+            {
+                opacitySlider = s;
+                break;
+            }
+        }
+        check(opacitySlider != nullptr, "visualizationOpacitySlider exists");
+        opacitySlider->setValue(30);
+        app.processEvents();
+        check(std::abs(surfActor->GetProperty()->GetOpacity() - 0.30) < 1e-3,
+              "mesh.imported.surface scales with global opacity");
+        check(surfActor->GetProperty()->GetEdgeVisibility() == 0,
+              "mesh.imported.surface hides black wireframe edges when translucent");
+        check(std::abs(hlActor->GetProperty()->GetOpacity() - 1.0) < 1e-3,
+              "cave.stage.overview highlight stays 100% opaque regardless of global opacity");
+        opacitySlider->setValue(100);
+        app.processEvents();
+        check(std::abs(surfActor->GetProperty()->GetOpacity() - 1.0) < 1e-3,
+              "mesh.imported.surface restores full opacity at 100%");
+        check(surfActor->GetProperty()->GetEdgeVisibility() == 1,
+              "mesh.imported.surface restores wireframe edges at 100%");
+
+        const double targetBounds[6] = {10.0, 30.0, 20.0, 40.0, 5.0, 15.0};
+        visual->focusBounds(targetBounds, 1.45, false);
+        double focal[3] = {0.0, 0.0, 0.0};
+        double pos[3] = {0.0, 0.0, 0.0};
+        auto* cam = visual->renderer()->GetActiveCamera();
+        cam->GetFocalPoint(focal);
+        cam->GetPosition(pos);
+        const double camDist = std::sqrt((pos[0] - focal[0]) * (pos[0] - focal[0]) +
+                                         (pos[1] - focal[1]) * (pos[1] - focal[1]) +
+                                         (pos[2] - focal[2]) * (pos[2] - focal[2]));
+        check(std::abs(focal[0] - 20.0) < 1e-4 &&
+                  std::abs(focal[1] - 30.0) < 1e-4 &&
+                  std::abs(focal[2] - 10.0) < 1e-4,
+              "focusBounds centers camera focal point on target bounding box");
+        check(camDist > 20.0 && camDist < 200.0,
+              "focusBounds positions perspective camera cleanly around target bounding box");
+        check(cam->GetParallelScale() > 15.0 && cam->GetParallelScale() < 40.0,
+              "focusBounds syncs parallel scale in perspective mode");
+
+        const bool wasParallel = visual->isParallelProjection();
+        visual->setParallelProjection(true, false);
+        visual->focusBounds(targetBounds, 1.45, false);
+        check(cam->GetParallelScale() > 15.0 && cam->GetParallelScale() < 40.0,
+              "focusBounds zooms parallel scale cleanly to target bounding box");
+        visual->setParallelProjection(wasParallel, false);
+
+        visual->removeProp(QStringLiteral("cave.stage.overview.excavation"), false);
+        visual->removeProp(QStringLiteral("mesh.imported.surface"), false);
+    }
     visual->renderer()->GetActiveCamera()->SetPosition(-2,-3,2);
     visual->renderer()->GetActiveCamera()->SetFocalPoint(.25,.25,.25);
     visual->resetCamera(false);visual->render();

@@ -4,6 +4,7 @@
 #include <PickManager.h>
 
 class QLabel;
+class QPushButton;
 
 namespace Ui
 {
@@ -36,6 +37,7 @@ class GeoStressOuterForcePage : public BasePage
   private slots:
     void onClearClicked();
     void onBatchAddClicked();
+    void onAutoDetectClicked();
     void onGroupHovered(int row);
 
   private:
@@ -47,4 +49,6 @@ class GeoStressOuterForcePage : public BasePage
   private:
     Ui::GeoStressOuterForcePage* ui = nullptr;
     QLabel* m_selectionSummaryLabel = nullptr;
+    QPushButton* m_autoDetectButton = nullptr;
+    QLabel* m_autoDetectStatusLabel = nullptr;
 };

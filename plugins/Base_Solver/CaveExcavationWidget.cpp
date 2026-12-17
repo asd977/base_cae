@@ -4,6 +4,7 @@
 #include <services/UiFrameService.h>
 
 #include <QAbstractItemView>
+#include <QCheckBox>
 #include <QColor>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -82,7 +83,7 @@ void CaveExcavationWidget::ensureOverviewPanel()
 
     auto* topBar = new QHBoxLayout;
     topBar->setContentsMargins(0, 0, 0, 0);
-    topBar->setSpacing(10);
+    topBar->setSpacing(8);
 
     auto* geoLabel = new QLabel(QStringLiteral("地应力：未计算"), panel);
     geoLabel->setObjectName(QStringLiteral("cavePanelGeoStressLabel"));
@@ -91,17 +92,21 @@ void CaveExcavationWidget::ensureOverviewPanel()
     m_panelGeoStressLabel = geoLabel;
     topBar->addWidget(geoLabel, 1);
 
-    auto* legendLabel = new QLabel(
-        QStringLiteral(
-            "<span style='color:#d97706;'>■</span> 开挖体&nbsp;&nbsp;"
-            "<span style='color:#2563eb;'>■</span> 锚杆&nbsp;&nbsp;"
-            "<span style='color:#0d9488;'>■</span> 吊车梁"),
-        panel);
-    legendLabel->setTextFormat(Qt::RichText);
-    legendLabel->setObjectName(QStringLiteral("cavePanelLegendLabel"));
-    legendLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    legendLabel->setToolTip(QStringLiteral("单击行高亮三维模型，双击跳转编辑"));
-    topBar->addWidget(legendLabel);
+    auto* hideRockCheck = new QCheckBox(QStringLiteral("隐藏围岩"), panel);
+    hideRockCheck->setObjectName(QStringLiteral("checkHideSurroundingRock"));
+    hideRockCheck->setChecked(false);
+    hideRockCheck->setToolTip(
+        QStringLiteral("隐藏外围山体围岩，仅显示洞室群轮廓与当前级开挖体、锚杆及吊车梁"));
+    m_chkHideRock = hideRockCheck;
+    topBar->addWidget(hideRockCheck);
+
+    auto* focusBtn = new QPushButton(QStringLiteral("定位"), panel);
+    focusBtn->setObjectName(QStringLiteral("btnFocusCaveStage"));
+    focusBtn->setEnabled(false);
+    focusBtn->setMinimumHeight(24);
+    focusBtn->setToolTip(QStringLiteral("将三维镜头聚焦到当前高亮的开挖体与锚杆"));
+    m_btnFocusStage = focusBtn;
+    topBar->addWidget(focusBtn);
 
     auto* clearBtn = new QPushButton(QStringLiteral("清除高亮"), panel);
     clearBtn->setObjectName(QStringLiteral("btnClearCaveHighlight"));
@@ -132,7 +137,7 @@ void CaveExcavationWidget::ensureOverviewPanel()
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setWordWrap(false);
     table->setToolTip(
-        QStringLiteral("单击或上下键选择施工级可在三维视图中高亮对应开挖体、锚杆与吊车梁；双击跳转到对应编辑页。"));
+        QStringLiteral("单击或上下键选择施工级可在三维视图中高亮对应开挖体、锚杆与吊车梁；双击行或点击“定位”拉近视角。"));
 
     auto* header = table->horizontalHeader();
     header->setMinimumSectionSize(64);
@@ -144,11 +149,30 @@ void CaveExcavationWidget::ensureOverviewPanel()
     m_overviewTable = table;
     rootLayout->addWidget(table, 1);
 
+    auto* footerBar = new QHBoxLayout;
+    footerBar->setContentsMargins(0, 0, 0, 0);
+    footerBar->setSpacing(10);
+
     auto* footerLabel = new QLabel(panel);
     footerLabel->setObjectName(QStringLiteral("cavePanelFooterLabel"));
-    footerLabel->setWordWrap(true);
+    footerLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    footerLabel->setMinimumWidth(0);
     m_panelFooterLabel = footerLabel;
-    rootLayout->addWidget(footerLabel);
+    footerBar->addWidget(footerLabel, 1);
+
+    auto* legendLabel = new QLabel(
+        QStringLiteral(
+            "<span style='color:#d97706;'>■</span> 开挖体&nbsp;&nbsp;"
+            "<span style='color:#2563eb;'>■</span> 锚杆&nbsp;&nbsp;"
+            "<span style='color:#0d9488;'>■</span> 吊车梁"),
+        panel);
+    legendLabel->setTextFormat(Qt::RichText);
+    legendLabel->setObjectName(QStringLiteral("cavePanelLegendLabel"));
+    legendLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    legendLabel->setToolTip(QStringLiteral("单击行高亮三维模型，双击行或点击“定位”拉近视角"));
+    footerBar->addWidget(legendLabel);
+
+    rootLayout->addLayout(footerBar);
 
     auto highlightRow = [this](int row)
     {
@@ -157,6 +181,8 @@ void CaveExcavationWidget::ensureOverviewPanel()
             return;
         QTableWidgetItem* first = m_overviewTable->item(row, 0);
         const int stageIndex = first ? first->data(Qt::UserRole).toInt() : (row + 1);
+        if (m_btnFocusStage)
+            m_btnFocusStage->setEnabled(true);
         if (m_btnClearHighlight)
             m_btnClearHighlight->setEnabled(true);
         emit stageHighlightRequested(stageIndex);
@@ -171,18 +197,45 @@ void CaveExcavationWidget::ensureOverviewPanel()
                     highlightRow(currentRow);
             });
     connect(table, &QTableWidget::cellDoubleClicked, this,
-            [this](int row, int col)
+            [this](int row, int)
             {
                 if (!m_overviewTable || row < 0 || row >= m_overviewTable->rowCount())
                     return;
                 QTableWidgetItem* first = m_overviewTable->item(row, 0);
                 const int stageIndex = first ? first->data(Qt::UserRole).toInt() : (row + 1);
-                const bool hasCrane = first && first->data(Qt::UserRole + 1).toBool();
-                emit stageNavigationRequested(stageIndex, col == 3 && hasCrane);
+                if (m_btnFocusStage)
+                    m_btnFocusStage->setEnabled(true);
+                if (m_btnClearHighlight)
+                    m_btnClearHighlight->setEnabled(true);
+                emit stageFocusRequested(stageIndex);
+            });
+    connect(hideRockCheck, &QCheckBox::toggled, this,
+            [this](bool checked)
+            {
+                updateActionButtonsEnabled();
+                emit hideRockToggled(checked);
+            });
+    connect(focusBtn, &QPushButton::clicked, this,
+            [this]()
+            {
+                if (m_overviewTable && m_overviewTable->currentRow() >= 0)
+                {
+                    QTableWidgetItem* first =
+                        m_overviewTable->item(m_overviewTable->currentRow(), 0);
+                    const int stageIndex = first
+                        ? first->data(Qt::UserRole).toInt()
+                        : (m_overviewTable->currentRow() + 1);
+                    emit stageFocusRequested(stageIndex);
+                }
+                else if (hideSurroundingRock())
+                {
+                    emit stageFocusRequested(0);
+                }
             });
     connect(clearBtn, &QPushButton::clicked, this,
             [this]()
             {
+                resetHideSurroundingRock();
                 clearStageSelection();
                 emit clearStageHighlightRequested();
             });
@@ -200,6 +253,10 @@ void CaveExcavationWidget::ensureOverviewPanel()
                         : (m_overviewTable->currentRow() + 1);
                     emit stageHighlightRequested(stageIndex);
                 }
+                else if (hideSurroundingRock())
+                {
+                    emit hideRockToggled(true);
+                }
             });
 }
 
@@ -216,7 +273,7 @@ void CaveExcavationWidget::syncOverviewPanelFromData()
     }
 
     const int previousRow = m_overviewTable->currentRow();
-    const bool hadSelection = m_btnClearHighlight && m_btnClearHighlight->isEnabled();
+    const bool hadSelection = previousRow >= 0 && m_btnClearHighlight && m_btnClearHighlight->isEnabled();
 
     m_updatingTable = true;
     const QSignalBlocker blocker(m_overviewTable);
@@ -260,6 +317,7 @@ void CaveExcavationWidget::syncOverviewPanelFromData()
         m_overviewTable->setCurrentCell(-1, -1);
     }
     m_updatingTable = false;
+    updateActionButtonsEnabled();
 
     if (m_panelFooterLabel)
     {
@@ -305,6 +363,7 @@ void CaveExcavationWidget::openOverviewTab()
 
 void CaveExcavationWidget::hideOverviewTab()
 {
+    resetHideSurroundingRock();
     clearStageSelection();
     if (!isOverviewTabVisible())
         return;
@@ -322,8 +381,32 @@ void CaveExcavationWidget::clearStageSelection()
         m_overviewTable->setCurrentCell(-1, -1);
         m_updatingTable = false;
     }
+    updateActionButtonsEnabled();
+}
+
+bool CaveExcavationWidget::hideSurroundingRock() const
+{
+    return m_chkHideRock && m_chkHideRock->isChecked();
+}
+
+void CaveExcavationWidget::resetHideSurroundingRock()
+{
+    if (m_chkHideRock)
+    {
+        const QSignalBlocker blocker(m_chkHideRock);
+        m_chkHideRock->setChecked(false);
+    }
+    updateActionButtonsEnabled();
+}
+
+void CaveExcavationWidget::updateActionButtonsEnabled()
+{
+    const bool hasRow = m_overviewTable && m_overviewTable->currentRow() >= 0;
+    const bool active = hasRow || hideSurroundingRock();
+    if (m_btnFocusStage)
+        m_btnFocusStage->setEnabled(active);
     if (m_btnClearHighlight)
-        m_btnClearHighlight->setEnabled(false);
+        m_btnClearHighlight->setEnabled(active);
 }
 
 bool CaveExcavationWidget::isOverviewTabVisible() const

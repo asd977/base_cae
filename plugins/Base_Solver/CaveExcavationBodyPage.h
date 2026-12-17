@@ -34,6 +34,7 @@ class CaveExcavationBodyPage : public BasePage
 
     int excavationLayer() const;
     void setExcavationLayer(int layer);
+    void setSelectedDomainKeys(const QSet<DomainKey>& keys);
     QVector<int> selectedElementIds();
     QStringList staleSelectedGroupNames() const;
     void setEarlierStageElementOwners(const QHash<int, QString>& earlierStageByElem);

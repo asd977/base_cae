@@ -180,8 +180,8 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
     m_calculationTypeCombo->addItem(QStringLiteral("静力开挖后继续动力计算"), QStringLiteral("3"));
 
     m_excavationLoadMethodCombo->clear();
-    m_excavationLoadMethodCombo->addItem(QStringLiteral("按开挖面计算"), QStringLiteral("1"));
-    m_excavationLoadMethodCombo->addItem(QStringLiteral("按开挖单元计算"), QStringLiteral("2"));
+    m_excavationLoadMethodCombo->addItem(QStringLiteral("边界面应力释放法"), QStringLiteral("1"));
+    m_excavationLoadMethodCombo->addItem(QStringLiteral("单元应力释放法"), QStringLiteral("2"));
     m_excavationLoadMethodCombo->setCurrentIndex(1);
 
     m_iterationMethodCombo->clear();
@@ -189,7 +189,7 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
     m_iterationMethodCombo->addItem(QStringLiteral("初应变法"), QStringLiteral("1"));
     m_iterationMethodCombo->addItem(QStringLiteral("初应力法"), QStringLiteral("2"));
     m_iterationMethodCombo->addItem(QStringLiteral("变刚度法（切线刚度法）"), QStringLiteral("3"));
-    m_iterationMethodCombo->setCurrentIndex(1);
+    m_iterationMethodCombo->setCurrentIndex(2);
     m_iterationCountSpin->setValue(100);
 
     m_jaMethodCombo->clear();
@@ -316,6 +316,15 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
 
 void CaveSupportComputationPage::setupBusinessUi()
 {
+    m_btnAutoStageFromLayer = new QPushButton(QStringLiteral("按网格分层生成开挖级"), ui->groupAnalysisType);
+    m_btnAutoStageFromLayer->setObjectName(QStringLiteral("btnAutoStageFromLayer"));
+    m_btnAutoStageFromLayer->setToolTip(
+        QStringLiteral("扫描网格中已有的负 LAYER 分层（-1、-2、…），一键创建并分配各开挖级选区。"));
+    if (ui->formLayoutAnalysisType)
+        ui->formLayoutAnalysisType->addRow(m_btnAutoStageFromLayer);
+    connect(m_btnAutoStageFromLayer, &QPushButton::clicked, this,
+            &CaveSupportComputationPage::autoCreateStagesFromLayerRequested);
+
     m_quietBoundaryCheck = new QCheckBox(QStringLiteral("考虑粘弹性边界"), ui->groupDyna);
     m_quietBoundaryCheck->setObjectName(QStringLiteral("quietBoundaryCheck"));
     m_quietBoundaryCheck->setToolTip(QStringLiteral("用于吸收人工截断边界的波动；启用后在模型中选择边界区域。"));
@@ -340,7 +349,92 @@ void CaveSupportComputationPage::setupBusinessUi()
                 enabled && (calculationTypeCode() == 2 || calculationTypeCode() == 3));
     });
 
-    m_optionalFeaturesGroup = new QGroupBox(QStringLiteral("衬砌与吊车梁"), this);
+    // ===== 锚杆加固分组（位于静力计算之后、围岩等效加固之前）=====
+    m_boltSupportGroup = new QGroupBox(QStringLiteral("锚杆加固"), this);
+    m_boltSupportGroup->setObjectName(QStringLiteral("groupBoltSupport"));
+    auto* boltForm = new QFormLayout(m_boltSupportGroup);
+    boltForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    boltForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    boltForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    boltForm->setHorizontalSpacing(14);
+    boltForm->setVerticalSpacing(8);
+
+    m_boltReleaseCombo = new QComboBox(m_boltSupportGroup);
+    m_boltReleaseCombo->setObjectName(QStringLiteral("comboBoltReleaseRatio"));
+    m_boltReleaseCombo->addItem(QStringLiteral("20%"), 1);
+    m_boltReleaseCombo->addItem(QStringLiteral("40%"), 2);
+    m_boltReleaseCombo->addItem(QStringLiteral("60%"), 3);
+    m_boltReleaseCombo->addItem(QStringLiteral("80%"), 4);
+    m_boltReleaseCombo->setCurrentIndex(1); // 默认 40%（LOAD_JA = 2）
+    m_boltReleaseCombo->setToolTip(
+        QStringLiteral("普通逐级开挖加固固定为 5 个荷载步；选择锚杆激活前先释放的荷载比例（对应 LOAD_JA = 1～4）。"));
+    boltForm->addRow(QStringLiteral("锚杆安装前荷载释放比例"), m_boltReleaseCombo);
+    ui->contentLayout->insertWidget(2, m_boltSupportGroup);
+
+    connect(m_boltReleaseCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int)
+            {
+                if (ui->line25Edit && m_boltReleaseCombo)
+                    ui->line25Edit->setText(QString::number(m_boltReleaseCombo->currentData().toInt()));
+                if (!m_isUpdatingUi)
+                    refreshBoltSupportUi();
+            });
+
+    // ===== 吊车梁施工分组 =====
+    m_craneBeamGroup = new QGroupBox(QStringLiteral("吊车梁施工"), this);
+    m_craneBeamGroup->setObjectName(QStringLiteral("groupCraneBeam"));
+    auto* craneForm = new QFormLayout(m_craneBeamGroup);
+    craneForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    craneForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    craneForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    craneForm->setHorizontalSpacing(14);
+    craneForm->setVerticalSpacing(8);
+
+    m_craneBeamEnabledCheck = new QCheckBox(QStringLiteral("考虑吊车梁施工"), m_craneBeamGroup);
+    craneForm->addRow(m_craneBeamEnabledCheck);
+
+    m_craneBeamInstallStageCombo = new QComboBox(m_craneBeamGroup);
+    m_craneBeamInstallStageCombo->setObjectName(QStringLiteral("comboCraneBeamInstallStage"));
+    m_craneBeamInstallStageCombo->setToolTip(
+        QStringLiteral("先完成前 N-1 级开挖，在第 N 级开挖过程中按释放比例浇筑吊车梁。"));
+    craneForm->addRow(QStringLiteral("吊车梁安装开挖级"), m_craneBeamInstallStageCombo);
+
+    m_craneBeamReleaseSpin = new CompactDoubleSpinBox(m_craneBeamGroup);
+    m_craneBeamReleaseSpin->setObjectName(QStringLiteral("spinCraneBeamReleasePercent"));
+    m_craneBeamReleaseSpin->setRange(0.0, 100.0);
+    m_craneBeamReleaseSpin->setDecimals(1);
+    m_craneBeamReleaseSpin->setSingleStep(5.0);
+    m_craneBeamReleaseSpin->setValue(60.0);
+    m_craneBeamReleaseSpin->setSuffix(QStringLiteral(" %"));
+    m_craneBeamReleaseSpin->setToolTip(
+        QStringLiteral("吊车梁安装前先释放的围岩荷载比例（剩余部分由安装后的吊车梁与围岩共同承担），范围 0%～100%。"));
+    craneForm->addRow(QStringLiteral("吊车梁安装前荷载释放比例"), m_craneBeamReleaseSpin);
+
+    m_craneBeamBoltTimingLabel = new QLabel(
+        QStringLiteral("注：吊车梁安装级的锚杆不支持延迟，立即生效。"),
+        m_craneBeamGroup);
+    m_craneBeamBoltTimingLabel->setObjectName(QStringLiteral("labelCraneBeamBoltTiming"));
+    m_craneBeamBoltTimingLabel->setWordWrap(true);
+    m_craneBeamBoltTimingLabel->setStyleSheet(QStringLiteral("color: #c26400;"));
+    m_craneBeamBoltTimingLabel->setToolTip(
+        QStringLiteral(
+            "当前求解器在吊车梁安装所在的开挖级不支持锚杆延迟安装，"
+            "本级锚杆将从荷载释放开始即参与计算，其他普通开挖级仍按锚杆安装前荷载释放比例计算。"));
+    craneForm->addRow(m_craneBeamBoltTimingLabel);
+
+    m_craneBeamStatusLabel = new QLabel(m_craneBeamGroup);
+    m_craneBeamStatusLabel->setWordWrap(true);
+    craneForm->addRow(m_craneBeamStatusLabel);
+
+    m_btnCraneBeamArea = new QPushButton(QStringLiteral("选择吊车梁区域 →"), m_craneBeamGroup);
+    craneForm->addRow(m_btnCraneBeamArea);
+    connect(m_btnCraneBeamArea, &QPushButton::clicked, this,
+            [this]() { emit navigateToChildRequested(QStringLiteral("CaveCraneBeamArea")); });
+
+    ui->contentLayout->insertWidget(4, m_craneBeamGroup);
+
+    // ===== 衬砌专项分组 =====
+    m_optionalFeaturesGroup = new QGroupBox(QStringLiteral("衬砌专项"), this);
     auto* form = new QFormLayout(m_optionalFeaturesGroup);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
@@ -395,6 +489,12 @@ void CaveSupportComputationPage::setupBusinessUi()
     m_groundwaterStatusLabel->setWordWrap(true);
     form->addRow(m_groundwaterStatusLabel);
 
+    m_waterElevationRangeLabel = new QLabel(m_optionalFeaturesGroup);
+    m_waterElevationRangeLabel->setObjectName(QStringLiteral("waterElevationRangeLabel"));
+    m_waterElevationRangeLabel->setWordWrap(true);
+    m_waterElevationRangeLabel->setProperty("secondary", true);
+    form->addRow(m_waterElevationRangeLabel);
+
     m_btnLiningOuter = new QPushButton(QStringLiteral("选择衬砌外边界 →"), m_optionalFeaturesGroup);
     m_btnLiningOuter->setObjectName(QStringLiteral("btnLiningOuterBoundary"));
     form->addRow(m_btnLiningOuter);
@@ -425,34 +525,7 @@ void CaveSupportComputationPage::setupBusinessUi()
     connect(m_btnLiningInner, &QPushButton::clicked, this,
             [this]() { emit navigateToChildRequested(QStringLiteral("CaveLiningInnerBoundary")); });
 
-    m_craneBeamEnabledCheck = new QCheckBox(QStringLiteral("考虑吊车梁施工"),
-                                            m_optionalFeaturesGroup);
-    form->addRow(m_craneBeamEnabledCheck);
-
-    m_craneBeamInstallStageCombo = new QComboBox(m_optionalFeaturesGroup);
-    m_craneBeamInstallStageCombo->setToolTip(
-        QStringLiteral("先完成前 N-1 级开挖，在第 N 级开挖过程中按释放系数分步浇筑吊车梁。"));
-    form->addRow(QStringLiteral("安装阶段"), m_craneBeamInstallStageCombo);
-
-    m_craneBeamReleaseSpin = new CompactDoubleSpinBox(m_optionalFeaturesGroup);
-    m_craneBeamReleaseSpin->setRange(0.0, 1.0);
-    m_craneBeamReleaseSpin->setDecimals(4);
-    m_craneBeamReleaseSpin->setSingleStep(0.05);
-    m_craneBeamReleaseSpin->setValue(1.0);
-    m_craneBeamReleaseSpin->setToolTip(
-        QStringLiteral("吊车梁浇筑前先释放的围岩荷载比例 α（剩余 1-α 由安装后的吊车梁与围岩共同承担），范围 0～1。"));
-    form->addRow(QStringLiteral("围岩荷载释放系数"), m_craneBeamReleaseSpin);
-
-    m_craneBeamStatusLabel = new QLabel(m_optionalFeaturesGroup);
-    m_craneBeamStatusLabel->setWordWrap(true);
-    form->addRow(m_craneBeamStatusLabel);
-
-    m_btnCraneBeamArea = new QPushButton(QStringLiteral("选择吊车梁区域 →"), m_optionalFeaturesGroup);
-    form->addRow(m_btnCraneBeamArea);
-    connect(m_btnCraneBeamArea, &QPushButton::clicked, this,
-            [this]() { emit navigateToChildRequested(QStringLiteral("CaveCraneBeamArea")); });
-
-    ui->contentLayout->insertWidget(3, m_optionalFeaturesGroup);
+    ui->contentLayout->insertWidget(5, m_optionalFeaturesGroup);
 
     connect(m_liningEnabledCheck, &QCheckBox::toggled, this,
             [this](bool enabled)
@@ -488,10 +561,17 @@ void CaveSupportComputationPage::setupBusinessUi()
                     return;
                 if (outerWaterModeCode() == 3)
                     refreshSeepageSources();
+                refreshWaterElevationHints(outerWaterModeCode() == 2, false);
                 refreshLiningStatus();
                 refreshGroundwaterStatus();
                 updateStaticDependenciesUi();
                 emit liningEnabledChanged(liningEnabled());
+            });
+    connect(m_outerWaterHeadSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double)
+            {
+                if (!m_isUpdatingUi && !m_autoUpdatingWaterHead)
+                    m_userEditedOuterHead = true;
             });
     connect(m_seepageSourceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this](int)
@@ -503,13 +583,20 @@ void CaveSupportComputationPage::setupBusinessUi()
                 refreshGroundwaterStatus();
             });
     connect(m_innerWaterCheck, &QCheckBox::toggled, this,
-            [this](bool)
+            [this](bool checked)
             {
                 if (m_isUpdatingUi)
                     return;
+                refreshWaterElevationHints(false, checked);
                 refreshLiningStatus();
                 updateStaticDependenciesUi();
                 emit liningEnabledChanged(liningEnabled());
+            });
+    connect(m_innerWaterHeadSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double)
+            {
+                if (!m_isUpdatingUi && !m_autoUpdatingWaterHead)
+                    m_userEditedInnerHead = true;
             });
     connect(m_craneBeamEnabledCheck, &QCheckBox::toggled, this,
             [this](bool enabled)
@@ -546,7 +633,10 @@ void CaveSupportComputationPage::hideInternalControls()
 
     // 吊车梁业务设置会在计算前自动映射到内部控制字段。
     ui->line10Edit->setText(QStringLiteral("0"));
-    ui->line11Edit->setText(QStringLiteral("1.0"));
+    ui->line11Edit->setText(QStringLiteral("0.6"));
+    // 旧整数输入框 line25Edit 改由「锚杆加固」分组中的百分比下拉框驱动，这里保持隐藏同步。
+    if (ui->formLayoutStaticControl && ui->line25Edit)
+        ui->formLayoutStaticControl->setRowVisible(ui->line25Edit, false);
     // 当前地下水采用渗流节点场；洞内默认无水，外侧压力来自节点孔压。
     ui->line5Edit->setText(QStringLiteral("0.0"));
     ui->line7Edit->setText(QStringLiteral("0.0"));
@@ -581,6 +671,7 @@ void CaveSupportComputationPage::beforeLoad()
 {
     updateCraneBeamInstallStages();
     refreshSeepageSources();
+    refreshWaterElevationHints(false, false);
     refreshLiningStatus();
     refreshGroundwaterStatus();
     refreshCraneBeamUi();
@@ -606,7 +697,7 @@ void CaveSupportComputationPage::updateCraneBeamInstallStages()
     for (int stage = minStage; stage <= stageCount; ++stage)
     {
         m_craneBeamInstallStageCombo->addItem(
-            QStringLiteral("第 %1 级开挖时").arg(stage), stage);
+            QStringLiteral("第 %1 级").arg(stage), stage);
     }
 
     const int targetIndex = m_craneBeamInstallStageCombo->findData(targetStage);
@@ -678,16 +769,33 @@ bool CaveSupportComputationPage::timeHistoryEnabled() const
 
 bool CaveSupportComputationPage::reinforcedTaskEnabled() const
 {
-    return (m_ifJallCombo && m_ifJallCombo->currentData().toString() == QStringLiteral("1"))
-           || (m_ifJ1toaCombo
-               && m_ifJ1toaCombo->currentData().toString() == QStringLiteral("1"));
+    return onceReinforcedTaskEnabled() || stagedReinforcedTaskEnabled();
+}
+
+bool CaveSupportComputationPage::stagedReinforcedTaskEnabled() const
+{
+    return m_ifJ1toaCombo &&
+           m_ifJ1toaCombo->currentData().toString() == QStringLiteral("1");
+}
+
+bool CaveSupportComputationPage::onceReinforcedTaskEnabled() const
+{
+    return m_ifJallCombo &&
+           m_ifJallCombo->currentData().toString() == QStringLiteral("1");
 }
 
 int CaveSupportComputationPage::boltDelayStep() const
 {
+    if (m_boltReleaseCombo)
+        return qBound(1, m_boltReleaseCombo->currentData().toInt(), 4);
     bool ok = false;
     const int step = controlFieldValue(25).trimmed().toInt(&ok);
-    return ok ? step : 0;
+    return ok ? qBound(1, step, 4) : 2;
+}
+
+int CaveSupportComputationPage::boltPreInstallReleasePercent() const
+{
+    return boltDelayStep() * 20;
 }
 
 int CaveSupportComputationPage::groundwaterModeCode() const
@@ -751,7 +859,9 @@ int CaveSupportComputationPage::craneBeamInstallStage() const
 
 double CaveSupportComputationPage::craneBeamReleaseFactor() const
 {
-    return m_craneBeamReleaseSpin ? m_craneBeamReleaseSpin->value() : 1.0;
+    return m_craneBeamReleaseSpin
+        ? qBound(0.0, m_craneBeamReleaseSpin->value() / 100.0, 1.0)
+        : 0.6;
 }
 
 CaveReinforcementFieldPage* CaveSupportComputationPage::reinforcementFieldPage() const
@@ -776,23 +886,75 @@ QJsonObject CaveSupportComputationPage::legacyCraneBeamAreaState() const
 
 
 
+bool CaveSupportComputationPage::stageHasActiveBolts(int stageIndex) const
+{
+    if (stageIndex < 1)
+        return false;
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!meshSvc)
+        return false;
+    vtkUnstructuredGrid* grid = meshSvc->getVtkUnstructuredGrid();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+        return false;
+
+    vtkDataArray* matArr = grid->GetCellData() ? grid->GetCellData()->GetArray("MATYPE") : nullptr;
+    vtkDataArray* layerArr = grid->GetCellData() ? grid->GetCellData()->GetArray("LAYER") : nullptr;
+    vtkDataArray* keArr = grid->GetCellData() ? grid->GetCellData()->GetArray("KETYPE") : nullptr;
+    const vtkIdType nCells = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < nCells; ++cid)
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (!cell || cell->GetCellDimension() != 1)
+            continue;
+        if (matArr && static_cast<int>(matArr->GetTuple1(cid)) == 1)
+            continue;
+        if (keArr && static_cast<int>(keArr->GetTuple1(cid)) == 21)
+            continue;
+        const int install = layerArr ? qMax(1, -static_cast<int>(layerArr->GetTuple1(cid))) : 1;
+        if (install == stageIndex)
+            return true;
+    }
+    return false;
+}
+
+void CaveSupportComputationPage::refreshBoltSupportUi()
+{
+    const bool showStatic = calculationTypeCode() == 1 || calculationTypeCode() == 3;
+    const bool stagedReinf = showStatic && stagedReinforcedTaskEnabled();
+
+    if (m_boltSupportGroup)
+    {
+        m_boltSupportGroup->setVisible(stagedReinf);
+        m_boltSupportGroup->setEnabled(stagedReinf);
+    }
+    if (m_boltReleaseCombo)
+        m_boltReleaseCombo->setEnabled(stagedReinf);
+}
+
 void CaveSupportComputationPage::refreshCraneBeamUi()
 {
     const bool staticEnabled = calculationTypeCode() == 1 || calculationTypeCode() == 3;
     const bool enabled = staticEnabled && craneBeamEnabled();
+    if (m_craneBeamGroup)
+        m_craneBeamGroup->setVisible(staticEnabled);
     if (m_craneBeamInstallStageCombo)
         m_craneBeamInstallStageCombo->setEnabled(enabled);
     if (m_craneBeamReleaseSpin)
         m_craneBeamReleaseSpin->setEnabled(enabled);
 
-    if (auto* form = m_optionalFeaturesGroup
-                         ? qobject_cast<QFormLayout*>(m_optionalFeaturesGroup->layout())
+    const bool showBoltTimingNotice =
+        enabled && reinforcedTaskEnabled() && stageHasActiveBolts(craneBeamInstallStage());
+
+    if (auto* form = m_craneBeamGroup
+                         ? qobject_cast<QFormLayout*>(m_craneBeamGroup->layout())
                          : nullptr)
     {
         if (m_craneBeamInstallStageCombo)
             form->setRowVisible(m_craneBeamInstallStageCombo, enabled);
         if (m_craneBeamReleaseSpin)
             form->setRowVisible(m_craneBeamReleaseSpin, enabled);
+        if (m_craneBeamBoltTimingLabel)
+            form->setRowVisible(m_craneBeamBoltTimingLabel, showBoltTimingNotice);
         if (m_craneBeamStatusLabel)
             form->setRowVisible(m_craneBeamStatusLabel, enabled);
         if (m_btnCraneBeamArea)
@@ -1225,6 +1387,79 @@ void CaveSupportComputationPage::refreshGroundwaterStatus()
     m_groundwaterStatusLabel->setStyleSheet(QString());
 }
 
+bool CaveSupportComputationPage::modelVerticalBounds(double& zMin, double& zMax) const
+{
+    auto* meshService =
+        ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!meshService)
+        return false;
+    vtkUnstructuredGrid* grid = meshService->getVtkUnstructuredGridSolid();
+    if (!grid)
+        grid = meshService->getVtkUnstructuredGrid();
+    if (!grid || grid->GetNumberOfPoints() <= 0)
+        return false;
+
+    int vAxis = meshService->verticalAxis() - 1;
+    if (vAxis < 0 || vAxis > 2)
+        vAxis = 1;
+    double bounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    grid->GetBounds(bounds);
+    zMin = bounds[2 * vAxis];
+    zMax = bounds[2 * vAxis + 1];
+    return std::isfinite(zMin) && std::isfinite(zMax) && zMax >= zMin;
+}
+
+void CaveSupportComputationPage::refreshWaterElevationHints(bool initOuterIfUnedited,
+                                                            bool initInnerIfUnedited)
+{
+    double zMin = 0.0;
+    double zMax = 0.0;
+    const bool hasBounds = modelVerticalBounds(zMin, zMax);
+    if (m_waterElevationRangeLabel)
+    {
+        if (hasBounds)
+        {
+            m_waterElevationRangeLabel->setText(
+                QStringLiteral("模型高程范围：%1 ～ %2 m（高于边界高程的静水压才起作用）。")
+                    .arg(zMin, 0, 'g', 10)
+                    .arg(zMax, 0, 'g', 10));
+        }
+        else
+        {
+            m_waterElevationRangeLabel->setText(QString());
+        }
+    }
+
+    if (!hasBounds)
+        return;
+
+    const double span = zMax - zMin;
+    if (initOuterIfUnedited && !m_userEditedOuterHead && m_outerWaterHeadSpin)
+    {
+        const double current = m_outerWaterHeadSpin->value();
+        if (current < zMin - 1.0e-6 || current > zMax + 1.0e-6 || std::abs(current) <= 1.0e-6)
+        {
+            const double suggested = std::round((zMin + 0.7 * span) * 10.0) / 10.0;
+            m_autoUpdatingWaterHead = true;
+            m_outerWaterHeadSpin->setValue(suggested);
+            m_autoUpdatingWaterHead = false;
+        }
+    }
+    if (initInnerIfUnedited && !m_userEditedInnerHead && m_innerWaterHeadSpin)
+    {
+        const double current = m_innerWaterHeadSpin->value();
+        if (current < zMin - 1.0e-6 || current > zMax + 1.0e-6 || std::abs(current - 100.0) <= 1.0e-6)
+        {
+            double suggested = std::round((zMin + 0.5 * span) * 10.0) / 10.0;
+            if (std::abs(suggested) <= 1.0e-3)
+                suggested = (std::abs(zMax) > 1.0e-3) ? std::round(zMax * 10.0) / 10.0 : 1.0;
+            m_autoUpdatingWaterHead = true;
+            m_innerWaterHeadSpin->setValue(suggested);
+            m_autoUpdatingWaterHead = false;
+        }
+    }
+}
+
 bool CaveSupportComputationPage::prepareAuxiliaryInputFiles(
     const QString& inputDirectory, QString* errorMessage) const
 {
@@ -1357,11 +1592,15 @@ void CaveSupportComputationPage::updateAnalysisModeUi()
 
     if (ui->formLayoutAnalysisType && ui->widgetExcavationTasks)
         ui->formLayoutAnalysisType->setRowVisible(ui->widgetExcavationTasks, showStatic);
+    if (ui->formLayoutAnalysisType && m_btnAutoStageFromLayer)
+        ui->formLayoutAnalysisType->setRowVisible(m_btnAutoStageFromLayer, showStatic);
     if (ui->groupStaticControl)
     {
         ui->groupStaticControl->setVisible(showStatic);
         ui->groupStaticControl->setEnabled(showStatic);
     }
+    if (m_craneBeamGroup)
+        m_craneBeamGroup->setVisible(showStatic);
     if (m_optionalFeaturesGroup)
         m_optionalFeaturesGroup->setVisible(showStatic);
 
@@ -1406,11 +1645,13 @@ void CaveSupportComputationPage::updateStaticDependenciesUi()
     const bool support = showStatic && reinforcedTaskEnabled();
     if (ui->formLayoutStaticControl)
     {
-        ui->formLayoutStaticControl->setRowVisible(ui->line25Edit, support);
+        // line25Edit 已由独立的「锚杆加固」百分比下拉框替代，原行永久隐藏。
+        ui->formLayoutStaticControl->setRowVisible(ui->line25Edit, false);
         // 洞室求解器 Z05_AUTOCAVE 未消费 MDATE/IDAY_CASE，隐藏界面入口避免误导，保留旧工程读写兼容。
         ui->formLayoutStaticControl->setRowVisible(ui->checkCreepSchedule, false);
         ui->formLayoutStaticControl->setRowVisible(ui->widgetCreepSchedule, false);
     }
+    refreshBoltSupportUi();
     if (m_reinforcementFieldPage)
     {
         m_reinforcementFieldPage->setVisible(support);
@@ -1439,6 +1680,12 @@ void CaveSupportComputationPage::updateStaticDependenciesUi()
             form->setRowVisible(m_outerWaterFactorSpin, lining && outerMode == 2);
         if (m_groundwaterStatusLabel)
             form->setRowVisible(m_groundwaterStatusLabel, lining && outerMode == 3);
+        if (m_waterElevationRangeLabel)
+        {
+            const bool showRange = lining && (outerMode == 2 || innerWater)
+                                   && !m_waterElevationRangeLabel->text().isEmpty();
+            form->setRowVisible(m_waterElevationRangeLabel, showRange);
+        }
         if (m_btnLiningOuter)
             form->setRowVisible(m_btnLiningOuter, lining && outerMode != 0);
         if (m_innerWaterCheck)
@@ -1546,7 +1793,7 @@ bool CaveSupportComputationPage::validateInputs(QString* errorMessage) const
                 return fail(QStringLiteral("吊车梁安装阶段必须位于第 2 级至末级开挖范围内（第 1 级会触发求解器 EXNAME 断言）。"));
             const double release = craneBeamReleaseFactor();
             if (release < 0.0 || release > 1.0)
-                return fail(QStringLiteral("吊车梁围岩荷载释放系数必须在 0～1 之间。"));
+                return fail(QStringLiteral("吊车梁安装前荷载释放比例必须在 0%～100% 之间。"));
         }
 
         if (creepScheduleEnabled())
@@ -1888,6 +2135,8 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
         const QSignalBlocker blocker(m_outerWaterHeadSpin);
         m_outerWaterHeadSpin->setValue(outerHead);
     }
+    if (obj.contains(QStringLiteral("outer_water_head")) || legacyHwWaiOk)
+        m_userEditedOuterHead = true;
     if (m_outerWaterFactorSpin)
     {
         const QSignalBlocker blocker(m_outerWaterFactorSpin);
@@ -1903,6 +2152,8 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
         const QSignalBlocker blocker(m_innerWaterHeadSpin);
         m_innerWaterHeadSpin->setValue(innerHead);
     }
+    if (obj.contains(QStringLiteral("inner_water_head")) || (legacyHwNeiOk && std::abs(legacyHwNei) > 1e-6))
+        m_userEditedInnerHead = true;
 
     m_legacyCraneBeamAreaState = QJsonObject();
     const QJsonArray legacyCraneGroups =
@@ -1937,9 +2188,9 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
     }
     if (m_craneBeamReleaseSpin)
     {
-        m_craneBeamReleaseSpin->setValue(
-            obj.value(QStringLiteral("crane_beam_release_factor"))
-                .toDouble(legacyReleaseOk ? legacyRelease : 1.0));
+        const double savedFactor = obj.value(QStringLiteral("crane_beam_release_factor"))
+                                       .toDouble(legacyReleaseOk ? legacyRelease : 0.6);
+        m_craneBeamReleaseSpin->setValue(qBound(0.0, savedFactor * 100.0, 100.0));
     }
 
     if (m_reinforcementFieldPage)
@@ -2075,8 +2326,10 @@ QString CaveSupportComputationPage::controlFieldValue(int fieldNo) const
             ? QStringLiteral("1") : QStringLiteral("0");
     case 24:
         return QStringLiteral("%1 %2")
-            .arg(comboValue(m_iterationMethodCombo, QStringLiteral("1")))
+            .arg(comboValue(m_iterationMethodCombo, QStringLiteral("2")))
             .arg(m_iterationCountSpin ? m_iterationCountSpin->value() : 100);
+    case 25:
+        return QString::number(boltDelayStep());
     default:
         break;
     }
@@ -2132,11 +2385,28 @@ void CaveSupportComputationPage::setControlFieldValue(int fieldNo, const QString
     case 24:
     {
         const QStringList parts = value.simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        setCombo(m_iterationMethodCombo, parts.value(0, QStringLiteral("1")));
+        setCombo(m_iterationMethodCombo, parts.value(0, QStringLiteral("2")));
         bool ok = false;
         const int count = parts.value(1, QStringLiteral("100")).toInt(&ok);
         if (m_iterationCountSpin)
             m_iterationCountSpin->setValue(ok ? qMax(1, count) : 100);
+        return;
+    }
+    case 25:
+    {
+        bool ok = false;
+        const int raw = value.trimmed().toInt(&ok);
+        const int clamped = ok ? qBound(1, raw, 4) : 2;
+        if (m_boltReleaseCombo)
+        {
+            const QSignalBlocker blocker(m_boltReleaseCombo);
+            const int idx = m_boltReleaseCombo->findData(clamped);
+            if (idx >= 0)
+                m_boltReleaseCombo->setCurrentIndex(idx);
+        }
+        if (ui->line25Edit)
+            ui->line25Edit->setText(QString::number(clamped));
+        refreshBoltSupportUi();
         return;
     }
     default:

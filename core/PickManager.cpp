@@ -236,7 +236,7 @@ struct RgbColor
 static const RgbColor kPickNormalColor   = {199, 199, 199, 255};
 static const RgbColor kPickPreviewColor  = {255, 153, 0, 255};
 static const RgbColor kPickSelectedColor  = {64, 170, 64, 255};
-constexpr double kDomainContextOpacity = 0.20;
+constexpr double kDomainContextOpacity = 0.12;
 static const RgbColor kDomainAppliedColor   = {103, 156, 193, 255};
 static const RgbColor kDomainSelectedColor  = {40, 121, 175, 255};
 static const RgbColor kDomainPreviewColor   = {235, 151, 45, 255};
@@ -1546,6 +1546,8 @@ void PickManager::applyDomainContextStyle()
         if (auto* mapper = lineActor->GetMapper())
             mapper->ScalarVisibilityOff();
     }
+    if (m_visual)
+        m_visual->refreshTransparencyRendering();
 }
 
 void PickManager::restoreDomainContextStyle()
@@ -1575,6 +1577,8 @@ void PickManager::restoreDomainContextStyle()
     m_domainContextSolidActor = nullptr;
     m_domainContextLineActor = nullptr;
     m_domainContextStyleActive = false;
+    if (m_visual)
+        m_visual->refreshTransparencyRendering();
 }
 
 void PickManager::clearDomainFocusOverlay()

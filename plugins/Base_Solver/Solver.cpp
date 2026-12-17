@@ -8,6 +8,7 @@
 #include <ServiceRegistry.h>
 #include <services/MaterialManagerService.h>
 #include <services/MeshModuleControllerService.h>
+#include <services/OutputService.h>
 #include <services/PhysicalFieldService.h>
 #include <services/ProjectManagerService.h>
 #include <services/VisualWidgetService.h>
@@ -29,6 +30,7 @@
 #include <QMap>
 #include <QMessageBox>
 #include <QMenu>
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QRegularExpression>
@@ -65,7 +67,9 @@
 #include <vtkExtractCells.h>
 #include <vtkGeometryFilter.h>
 #include <vtkIdList.h>
+#include <vtkMapper.h>
 #include <vtkPointData.h>
+#include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkProperty.h>
 #include <vtkSmartPointer.h>
@@ -80,6 +84,7 @@
 #include "CaveExcavationWidget.h"
 #include "CaveSupportComputationPage.h"
 #include "CaveExcavationProtocol.h"
+#include "ExteriorBoundaryHelper.h"
 #include "ThermalLoadProtocol.h"
 #include "CaveReinforcementFieldPage.h"
 #include "SeepageBoundaryPage.h"
@@ -97,6 +102,7 @@
 #include "SlopeStandardMethodDialog.h"
 #include "SolverSettingWidget.h"
 #include "SolverDirectoryProtocol.h"
+#include "SolverLogFormatter.h"
 #include "SolverMeshProtocol.h"
 #include "QuietBoundaryPage.h"
 #include "../../solver/SolverErrorLog.h"
@@ -134,18 +140,36 @@ QMessageBox::StandardButton solverWarning(QWidget* parent, const QString& title,
     return QMessageBox::warning(parent,title,text,buttons,defaultButton);
 }
 
-void printSolverOutput(const QString& workspace, const QString& text)
+QMessageBox::StandardButton solverInfo(QWidget* parent, const QString& title, const QString& text,
+    QMessageBox::StandardButtons buttons=QMessageBox::Ok, QMessageBox::StandardButton defaultButton=QMessageBox::NoButton)
 {
-    qInfo().noquote() << (QStringLiteral("__RAW__") + text);
-    if (workspace.isEmpty()) return;
+    qCInfo(caeSolverLog).noquote()<<title+QStringLiteral(": ")+text;
+    if (g_solverBatchSuppressModal)
+        return defaultButton != QMessageBox::NoButton ? defaultButton : QMessageBox::Ok;
+    return QMessageBox::information(parent,title,text,buttons,defaultButton);
+}
+
+void appendSolverRawDiskLog(const QString& workspace, const QString& text,
+                            bool ensureTrailingNewline = false)
+{
+    if (workspace.isEmpty() || text.isEmpty())
+        return;
     QFile log(QDir(workspace).filePath(QStringLiteral("求解日志.txt")));
     if (!log.open(QIODevice::WriteOnly | QIODevice::Append))
     {
-        qCWarning(caeSolverLog).noquote() << QStringLiteral("无法保存求解日志：%1；%2").arg(log.fileName(),log.errorString());
+        qCWarning(caeSolverLog).noquote()
+            << QStringLiteral("无法保存求解日志：%1；%2").arg(log.fileName(), log.errorString());
         return;
     }
     log.write(text.toUtf8());
-    if (!text.endsWith(QLatin1Char('\n'))) log.write("\n");
+    if (ensureTrailingNewline && !text.endsWith(QLatin1Char('\n')))
+        log.write("\n");
+}
+
+void printSolverOutput(const QString& workspace, const QString& text)
+{
+    qInfo().noquote() << (QStringLiteral("__RAW__") + text);
+    appendSolverRawDiskLog(workspace, text, true);
 }
 constexpr int kSolverCustomTitleRole = Qt::UserRole + 104;
 constexpr int kSlopeExcavationStageIndexRole = Qt::UserRole + 105;
@@ -764,6 +788,65 @@ bool replaceDirectoryTree(const QString& sourcePath, const QString& targetPath)
     return copyDirectoryTree(sourcePath, targetPath);
 }
 
+struct AsciiIntToken
+{
+    int start = 0;
+    int length = 0;
+    int value = 0;
+};
+
+void scanAsciiIntTokens(const QString& line, QVector<AsciiIntToken>& out, int maxCount = 0)
+{
+    out.clear();
+    const QChar* data = line.constData();
+    const int n = line.size();
+    int i = 0;
+    while (i < n)
+    {
+        const ushort ch = data[i].unicode();
+        if ((ch >= '0' && ch <= '9') ||
+            ((ch == '-' || ch == '+') && i + 1 < n && data[i + 1].unicode() >= '0' &&
+             data[i + 1].unicode() <= '9'))
+        {
+            const int start = i;
+            bool neg = false;
+            if (ch == '-')
+            {
+                neg = true;
+                ++i;
+            }
+            else if (ch == '+')
+            {
+                ++i;
+            }
+            long long val = 0;
+            while (i < n && data[i].unicode() >= '0' && data[i].unicode() <= '9')
+            {
+                val = val * 10 + (data[i].unicode() - '0');
+                ++i;
+            }
+            out.push_back(AsciiIntToken{start, i - start, static_cast<int>(neg ? -val : val)});
+            if (maxCount > 0 && out.size() >= maxCount)
+                return;
+        }
+        else
+        {
+            ++i;
+        }
+    }
+}
+
+QStringList splitLinesFast(const QByteArray& bytes)
+{
+    QStringList lines = QString::fromLocal8Bit(bytes).split(QLatin1Char('\n'), Qt::KeepEmptyParts);
+    for (QString& line : lines)
+    {
+        if (line.endsWith(QLatin1Char('\r')))
+            line.chop(1);
+    }
+    return lines;
+}
+
 bool patchIiinElementLayers(const QString& filePath,
                             const QHash<int, int>& layerByElementId,
                             int forcedObjectType = 0,
@@ -776,45 +859,36 @@ bool patchIiinElementLayers(const QString& filePath,
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
         return false;
 
-    QStringList lines =
-        QString::fromLocal8Bit(file.readAll())
-            .split(QRegularExpression(QStringLiteral("\\r?\\n")), Qt::KeepEmptyParts);
+    QStringList lines = splitLinesFast(file.readAll());
     file.close();
 
     if (lines.size() < 2)
         return false;
 
-    static const QRegularExpression intRe(QStringLiteral("[-+]?\\d+"));
-    auto integerMatches = [](const QString& line)
-    {
-        QVector<QRegularExpressionMatch> matches;
-        auto it = intRe.globalMatch(line);
-        while (it.hasNext())
-            matches.push_back(it.next());
-        return matches;
-    };
-
-    const QVector<QRegularExpressionMatch> headerMatches = integerMatches(lines.at(0));
-    if (headerMatches.size() < 4)
+    QVector<AsciiIntToken> tokens;
+    tokens.reserve(32);
+    scanAsciiIntTokens(lines.at(0), tokens, 8);
+    if (tokens.size() < 4)
         return false;
+
+    const int numnp = tokens.at(0).value;
+    const int nelem = tokens.at(2).value;
+    const int manod = tokens.at(3).value;
 
     if (forcedObjectType > 0)
     {
-        const QVector<QRegularExpressionMatch> objMatches = integerMatches(lines.at(1));
-        if (!objMatches.isEmpty())
+        scanAsciiIntTokens(lines.at(1), tokens, 2);
+        if (!tokens.isEmpty())
         {
             QString objLine = lines.at(1);
-            const QRegularExpressionMatch& m = objMatches.at(0);
-            const QString replacement = QString::number(forcedObjectType)
-                .rightJustified(m.capturedLength(), QLatin1Char(' '));
-            objLine.replace(m.capturedStart(), m.capturedLength(), replacement);
+            const AsciiIntToken& m = tokens.at(0);
+            const QString replacement =
+                QString::number(forcedObjectType).rightJustified(m.length, QLatin1Char(' '));
+            objLine.replace(m.start, m.length, replacement);
             lines[1] = objLine;
         }
     }
 
-    const int numnp = headerMatches.at(0).captured().toInt();
-    const int nelem = headerMatches.at(2).captured().toInt();
-    const int manod = headerMatches.at(3).captured().toInt();
     const int firstElemLine = 2 + numnp;
     const int layerTokenIndex = manod + 3;
     if (numnp < 0 || nelem <= 0 || manod <= 0 ||
@@ -824,23 +898,26 @@ bool patchIiinElementLayers(const QString& filePath,
     int changed = 0;
     for (int i = 0; i < nelem; ++i)
     {
+        if ((i & 16383) == 0 && i > 0)
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         QString& line = lines[firstElemLine + i];
-        const QVector<QRegularExpressionMatch> matches = integerMatches(line);
-        if (matches.size() <= layerTokenIndex)
+        scanAsciiIntTokens(line, tokens, layerTokenIndex + 1);
+        if (tokens.size() <= layerTokenIndex)
             return false;
 
-        const int elementId = matches.at(0).captured().toInt();
+        const int elementId = tokens.at(0).value;
         const auto layerIt = layerByElementId.constFind(elementId);
         if (layerIt == layerByElementId.constEnd())
             continue;
 
+        // 从后往前替换（先 layer 再 material），避免前段替换改变后续字符偏移。
         auto replaceValue = [&](int index, int value) {
-            const auto& match = matches.at(index);
-            if (match.captured().toInt() == value)
+            const AsciiIntToken& match = tokens.at(index);
+            if (match.value == value)
                 return;
-            const QString replacement = QString::number(value).rightJustified(
-                match.capturedLength(), QLatin1Char(' '));
-            line.replace(match.capturedStart(), match.capturedLength(), replacement);
+            const QString replacement =
+                QString::number(value).rightJustified(match.length, QLatin1Char(' '));
+            line.replace(match.start, match.length, replacement);
         };
         replaceValue(layerTokenIndex, layerIt.value());
         if (const auto material = materialByElementId.constFind(elementId);
@@ -883,29 +960,19 @@ bool readDamLayerSummary(const QString& filePath, DamLayerSummary* summary,
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
         return fail(QStringLiteral("无法读取当前网格。请重新导入或重新生成网格后重试。"));
 
-    const QStringList lines =
-        QString::fromLocal8Bit(file.readAll())
-            .split(QRegularExpression(QStringLiteral("\\r?\\n")), Qt::KeepEmptyParts);
+    const QStringList lines = splitLinesFast(file.readAll());
     if (lines.size() < 2)
         return fail(QStringLiteral("当前网格数据不完整。请重新导入或重新生成网格后重试。"));
 
-    static const QRegularExpression intRe(QStringLiteral("[-+]?\\d+"));
-    auto integerMatches = [](const QString& line)
-    {
-        QVector<QRegularExpressionMatch> matches;
-        auto it = intRe.globalMatch(line);
-        while (it.hasNext())
-            matches.push_back(it.next());
-        return matches;
-    };
-
-    const QVector<QRegularExpressionMatch> header = integerMatches(lines.at(0));
-    if (header.size() < 4)
+    QVector<AsciiIntToken> tokens;
+    tokens.reserve(32);
+    scanAsciiIntTokens(lines.at(0), tokens, 8);
+    if (tokens.size() < 4)
         return fail(QStringLiteral("当前网格数据无法识别。请重新导入或重新生成网格后重试。"));
 
-    const int nodeCount = header.at(0).captured().toInt();
-    const int elementCount = header.at(2).captured().toInt();
-    const int maximumNodeCount = header.at(3).captured().toInt();
+    const int nodeCount = tokens.at(0).value;
+    const int elementCount = tokens.at(2).value;
+    const int maximumNodeCount = tokens.at(3).value;
     const int firstElementLine = 2 + nodeCount;
     const int materialTokenIndex = maximumNodeCount + 2;
     const int layerTokenIndex = maximumNodeCount + 3;
@@ -918,15 +985,14 @@ bool readDamLayerSummary(const QString& filePath, DamLayerSummary* summary,
     DamLayerSummary parsed;
     for (int i = 0; i < elementCount; ++i)
     {
-        const QVector<QRegularExpressionMatch> matches =
-            integerMatches(lines.at(firstElementLine + i));
-        if (matches.size() <= layerTokenIndex)
+        scanAsciiIntTokens(lines.at(firstElementLine + i), tokens, layerTokenIndex + 1);
+        if (tokens.size() <= layerTokenIndex)
         {
             return fail(QStringLiteral("部分网格区域缺少材料或施工层信息。请重新设置网格分区和施工分层。"));
         }
 
-        const int material = matches.at(materialTokenIndex).captured().toInt();
-        const int layer = matches.at(layerTokenIndex).captured().toInt();
+        const int material = tokens.at(materialTokenIndex).value;
+        const int layer = tokens.at(layerTokenIndex).value;
         if (layer <= 0)
         {
             return fail(QStringLiteral("部分网格区域没有有效的施工层。土石坝施工层必须使用正整数。"));
@@ -1030,29 +1096,19 @@ bool readIiinMaterialNumbers(const QString& filePath, QSet<int>* materials,
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
         return fail(QStringLiteral("无法读取当前网格。请重新导入或重新生成网格后重试。"));
 
-    const QStringList lines =
-        QString::fromLocal8Bit(file.readAll())
-            .split(QRegularExpression(QStringLiteral("\\r?\\n")), Qt::KeepEmptyParts);
+    const QStringList lines = splitLinesFast(file.readAll());
     if (lines.size() < 2)
         return fail(QStringLiteral("当前网格数据不完整。请重新导入或重新生成网格后重试。"));
 
-    static const QRegularExpression intRe(QStringLiteral("[-+]?\\d+"));
-    auto integerMatches = [](const QString& line)
-    {
-        QVector<QRegularExpressionMatch> matches;
-        auto it = intRe.globalMatch(line);
-        while (it.hasNext())
-            matches.push_back(it.next());
-        return matches;
-    };
-
-    const QVector<QRegularExpressionMatch> header = integerMatches(lines.at(0));
-    if (header.size() < 4)
+    QVector<AsciiIntToken> tokens;
+    tokens.reserve(32);
+    scanAsciiIntTokens(lines.at(0), tokens, 8);
+    if (tokens.size() < 4)
         return fail(QStringLiteral("当前网格数据无法识别。请重新导入或重新生成网格后重试。"));
 
-    const int nodeCount = header.at(0).captured().toInt();
-    const int elementCount = header.at(2).captured().toInt();
-    const int maximumNodeCount = header.at(3).captured().toInt();
+    const int nodeCount = tokens.at(0).value;
+    const int elementCount = tokens.at(2).value;
+    const int maximumNodeCount = tokens.at(3).value;
     const int firstElementLine = 2 + nodeCount;
     const int materialTokenIndex = maximumNodeCount + 2;
     if (nodeCount < 0 || elementCount <= 0 || maximumNodeCount <= 0 ||
@@ -1064,14 +1120,13 @@ bool readIiinMaterialNumbers(const QString& filePath, QSet<int>* materials,
     QSet<int> parsed;
     for (int i = 0; i < elementCount; ++i)
     {
-        const QVector<QRegularExpressionMatch> matches =
-            integerMatches(lines.at(firstElementLine + i));
-        if (matches.size() <= materialTokenIndex)
+        scanAsciiIntTokens(lines.at(firstElementLine + i), tokens, materialTokenIndex + 1);
+        if (tokens.size() <= materialTokenIndex)
         {
             return fail(QStringLiteral("部分网格区域缺少材料分区信息。请重新设置网格材料分区。"));
         }
 
-        const int material = matches.at(materialTokenIndex).captured().toInt();
+        const int material = tokens.at(materialTokenIndex).value;
         if (material < 1 || material > 300)
         {
             return fail(QStringLiteral("部分网格区域使用了无效的材料分区。请重新设置材料分区。"));
@@ -2340,6 +2395,12 @@ bool Solver::loadProject()
                         [this, node](const QString& pageType)
                         {
                             navigateToChildByPageType(node, pageType);
+                        });
+                connect(supportPage, &CaveSupportComputationPage::autoCreateStagesFromLayerRequested,
+                        this,
+                        [this, node]()
+                        {
+                            autoCreateCaveExcavationStagesFromLayers(node);
                         });
                 connectStopRequest(supportPage);
             }
@@ -3974,12 +4035,25 @@ void Solver::connectCaveOverview(CaveExcavationWidget* page,
             {
                 clearCaveStageHighlight(true);
                 if (page)
+                {
+                    page->resetHideSurroundingRock();
                     page->clearStageSelection();
+                }
             });
     connect(page, &CaveExcavationWidget::stageHighlightRequested, this,
             [this, analysisNode](int stageIndex)
             {
                 highlightCaveStageIn3D(analysisNode, stageIndex);
+            });
+    connect(page, &CaveExcavationWidget::stageFocusRequested, this,
+            [this, analysisNode](int stageIndex)
+            {
+                focusCaveStageIn3D(analysisNode, stageIndex);
+            });
+    connect(page, &CaveExcavationWidget::hideRockToggled, this,
+            [this, analysisNode](bool hideRock)
+            {
+                setCaveOverviewHideSurroundingRock(analysisNode, hideRock);
             });
     connect(page, &CaveExcavationWidget::clearStageHighlightRequested, this,
             [this]() { clearCaveStageHighlight(true); });
@@ -4277,9 +4351,9 @@ void Solver::refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analys
                         badCrane << QString::number(cid);
                     }
                 }
-                row.craneBeamText = QStringLiteral("浇筑 MAT %1（α=%2）")
+                row.craneBeamText = QStringLiteral("浇筑 MAT %1（安装前释放 %2%）")
                                         .arg(cParts.join(QStringLiteral("/")))
-                                        .arg(craneAlpha, 0, 'g', 3);
+                                        .arg(QString::number(qBound(0.0, craneAlpha * 100.0, 100.0), 'g', 4));
                 if (!badCrane.isEmpty())
                 {
                     issues << QStringLiteral("吊车梁材料 %1 需设为再生材料（1）")
@@ -4337,7 +4411,18 @@ void Solver::refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analys
 
     QStringList footerParts;
     if (reinforced)
-        footerParts << QStringLiteral("锚杆延迟步：LOAD_JA = %1").arg(supportPage->boltDelayStep());
+    {
+        if (supportPage->stagedReinforcedTaskEnabled())
+        {
+            footerParts << QStringLiteral("锚杆安装前释放：%1%（LOAD_JA = %2）")
+                               .arg(supportPage->boltPreInstallReleasePercent())
+                               .arg(supportPage->boltDelayStep());
+        }
+        else if (supportPage->onceReinforcedTaskEnabled())
+        {
+            footerParts << QStringLiteral("一次成洞加固：求解器固定 3 步加载");
+        }
+    }
     if (supportPage->liningEnabled())
     {
         const int outerMode = supportPage->outerWaterModeCode();
@@ -4437,36 +4522,121 @@ void Solver::onTreeCurrentItemChanged(QTreeWidgetItem* current, QTreeWidgetItem*
     {
         // 切换至同工程下的开挖级/吊车梁等子节点时清除总览临时高亮，避免与子节点拾取高亮重叠，但保留下方总览标签页。
         clearCaveStageHighlight(true);
+        m_activeCaveOverviewPage->resetHideSurroundingRock();
         m_activeCaveOverviewPage->clearStageSelection();
     }
 }
 
 void Solver::clearCaveStageHighlight(bool renderNow) const
 {
+    m_caveHideSurroundingRock = false;
+    m_caveHighlightedStage = 0;
+    m_hasCaveHighlightBounds = false;
+
     auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
     if (!visual)
+    {
+        m_caveOverviewContext = {};
         return;
+    }
 
+    visual->removeProp(QStringLiteral("cave.stage.overview.context"), false);
     visual->removeProp(QStringLiteral("cave.stage.overview.excavation"), false);
     visual->removeProp(QStringLiteral("cave.stage.overview.bolts"), false);
     visual->removeProp(QStringLiteral("cave.stage.overview.cranebeam"), false);
+
+    if (m_caveOverviewContext.active)
+    {
+        const bool restoreStyleProps = !m_caveOverviewContext.savedWhilePickDomainActive;
+        if (m_caveOverviewContext.hasSurf)
+        {
+            if (auto* surfActor = vtkActor::SafeDownCast(
+                    visual->getProp(QStringLiteral("mesh.imported.surface"))))
+            {
+                if (restoreStyleProps)
+                {
+                    if (vtkProperty* prop = surfActor->GetProperty())
+                    {
+                        prop->SetOpacity(m_caveOverviewContext.surfOpacity);
+                        prop->SetColor(m_caveOverviewContext.surfColor);
+                        prop->SetEdgeVisibility(m_caveOverviewContext.surfEdgeVis);
+                    }
+                    if (vtkMapper* mapper = surfActor->GetMapper())
+                        mapper->SetScalarVisibility(m_caveOverviewContext.surfScalarVis);
+                }
+                surfActor->SetVisibility(m_caveOverviewContext.surfVisibility);
+            }
+        }
+        if (m_caveOverviewContext.hasLine)
+        {
+            if (auto* lineActor = vtkActor::SafeDownCast(
+                    visual->getProp(QStringLiteral("mesh.imported.line"))))
+            {
+                if (restoreStyleProps)
+                {
+                    if (vtkProperty* prop = lineActor->GetProperty())
+                        prop->SetOpacity(m_caveOverviewContext.lineOpacity);
+                }
+                lineActor->SetVisibility(m_caveOverviewContext.lineVisibility);
+            }
+        }
+        m_caveOverviewContext = {};
+    }
+
+    visual->refreshTransparencyRendering();
     if (renderNow)
         visual->render();
 }
 
+void Solver::setCaveOverviewHideSurroundingRock(ProjectNode* analysisNode, bool hide) const
+{
+    m_caveHideSurroundingRock = hide;
+    if (!hide && m_caveHighlightedStage < 1)
+    {
+        clearCaveStageHighlight(true);
+        return;
+    }
+    highlightCaveStageIn3D(analysisNode, m_caveHighlightedStage);
+}
+
+void Solver::focusCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const
+{
+    auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (!visual || !analysisNode)
+        return;
+    if (stageIndex != m_caveHighlightedStage || !m_hasCaveHighlightBounds)
+        highlightCaveStageIn3D(analysisNode, stageIndex);
+    if (m_hasCaveHighlightBounds)
+        visual->focusBounds(m_caveHighlightBounds, 1.45, true);
+}
+
 void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const
 {
-    clearCaveStageHighlight(false);
+    if (stageIndex < 1 && !m_caveHideSurroundingRock)
+    {
+        clearCaveStageHighlight(true);
+        return;
+    }
+
     auto* visual = ServiceRegistry::instance().getService<VisualWidgetService>();
     auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
-    if (!visual || !meshSvc || !analysisNode || stageIndex < 1)
+    if (!visual || !meshSvc || !analysisNode)
         return;
+
+    visual->removeProp(QStringLiteral("cave.stage.overview.context"), false);
+    visual->removeProp(QStringLiteral("cave.stage.overview.excavation"), false);
+    visual->removeProp(QStringLiteral("cave.stage.overview.bolts"), false);
+    visual->removeProp(QStringLiteral("cave.stage.overview.cranebeam"), false);
+
+    m_caveHighlightedStage = (stageIndex >= 1) ? stageIndex : 0;
+    m_hasCaveHighlightBounds = false;
 
     vtkUnstructuredGrid* grid = meshSvc->getVtkUnstructuredGrid();
     if (!grid || grid->GetNumberOfCells() <= 0)
         grid = meshSvc->getVtkUnstructuredGridSolid();
     if (!grid || grid->GetNumberOfCells() <= 0)
     {
+        visual->refreshTransparencyRendering();
         visual->render();
         return;
     }
@@ -4478,6 +4648,7 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
         : nullptr;
     if (!supportNode || !supportPage)
     {
+        visual->refreshTransparencyRendering();
         visual->render();
         return;
     }
@@ -4505,8 +4676,20 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
             craneElemIds.insert(eid);
     }
 
+    QSet<int> allExcavationElemIds;
+    if (m_caveHideSurroundingRock)
+    {
+        for (CaveExcavationBodyPage* body : bodyPages)
+        {
+            if (!body)
+                continue;
+            for (int eid : body->selectedElementIds())
+                allExcavationElemIds.insert(eid);
+        }
+    }
+
     QSet<int> stageExcaElemIds;
-    if (stageIndex - 1 < bodyPages.size() && bodyPages.at(stageIndex - 1))
+    if (stageIndex >= 1 && stageIndex - 1 < bodyPages.size() && bodyPages.at(stageIndex - 1))
     {
         for (int eid : bodyPages.at(stageIndex - 1)->selectedElementIds())
         {
@@ -4514,7 +4697,8 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
                 stageExcaElemIds.insert(eid);
         }
     }
-    const bool showCraneThisStage = craneEnabled && stageIndex == craneStage && !craneElemIds.isEmpty();
+    const bool showCraneThisStage =
+        stageIndex >= 1 && craneEnabled && stageIndex == craneStage && !craneElemIds.isEmpty();
 
     vtkDataArray* matArr = grid->GetCellData() ? grid->GetCellData()->GetArray("MATYPE") : nullptr;
     vtkDataArray* elemArr = grid->GetCellData() ? grid->GetCellData()->GetArray("elem_id") : nullptr;
@@ -4524,6 +4708,7 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
     auto excaCellIds = vtkSmartPointer<vtkIdList>::New();
     auto craneCellIds = vtkSmartPointer<vtkIdList>::New();
     auto boltCellIds = vtkSmartPointer<vtkIdList>::New();
+    auto contextCellIds = vtkSmartPointer<vtkIdList>::New();
 
     const vtkIdType nCells = grid->GetNumberOfCells();
     for (vtkIdType cid = 0; cid < nCells; ++cid)
@@ -4534,7 +4719,7 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
         const int mat = matArr ? static_cast<int>(matArr->GetTuple1(cid)) : 0;
         if (cell->GetCellDimension() == 1)
         {
-            if (!reinforced || mat == 1)
+            if (stageIndex < 1 || !reinforced || mat == 1)
                 continue;
             if (keArr && static_cast<int>(keArr->GetTuple1(cid)) == 21)
                 continue;
@@ -4548,13 +4733,107 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
                                     : static_cast<int>(cid + 1);
             if (showCraneThisStage && craneElemIds.contains(eid))
                 craneCellIds->InsertNextId(cid);
-            else if (stageExcaElemIds.contains(eid))
+            else if (stageIndex >= 1 && stageExcaElemIds.contains(eid))
                 excaCellIds->InsertNextId(cid);
+            else if (m_caveHideSurroundingRock &&
+                     (allExcavationElemIds.contains(eid) || craneElemIds.contains(eid)))
+                contextCellIds->InsertNextId(cid);
         }
     }
 
+    auto* surfActor = vtkActor::SafeDownCast(visual->getProp(QStringLiteral("mesh.imported.surface")));
+    auto* lineActor = vtkActor::SafeDownCast(visual->getProp(QStringLiteral("mesh.imported.line")));
+    if (!m_caveOverviewContext.active)
+    {
+        m_caveOverviewContext = {};
+        m_caveOverviewContext.active = true;
+        m_caveOverviewContext.savedWhilePickDomainActive =
+            PickManager::instance().isDomainContextStyleActive();
+        if (surfActor)
+        {
+            m_caveOverviewContext.hasSurf = true;
+            m_caveOverviewContext.surfVisibility = surfActor->GetVisibility();
+            if (vtkProperty* prop = surfActor->GetProperty())
+            {
+                m_caveOverviewContext.surfOpacity = prop->GetOpacity();
+                prop->GetColor(m_caveOverviewContext.surfColor);
+                m_caveOverviewContext.surfEdgeVis = prop->GetEdgeVisibility();
+            }
+            if (vtkMapper* mapper = surfActor->GetMapper())
+                m_caveOverviewContext.surfScalarVis = mapper->GetScalarVisibility();
+        }
+        if (lineActor)
+        {
+            m_caveOverviewContext.hasLine = true;
+            m_caveOverviewContext.lineVisibility = lineActor->GetVisibility();
+            if (vtkProperty* prop = lineActor->GetProperty())
+                m_caveOverviewContext.lineOpacity = prop->GetOpacity();
+        }
+    }
+
+    const bool hasStageGeometry = excaCellIds->GetNumberOfIds() > 0 ||
+                                  craneCellIds->GetNumberOfIds() > 0 ||
+                                  boltCellIds->GetNumberOfIds() > 0;
+    const bool hasContextGeometry = contextCellIds->GetNumberOfIds() > 0;
+    const bool hideRockEffective = m_caveHideSurroundingRock && (hasStageGeometry || hasContextGeometry);
+
+    // 围岩透明幽灵上下文：关闭致密黑色网格线、淡化外壳透明度，或按需完全隐藏围岩。
+    if (surfActor)
+    {
+        if (hideRockEffective)
+        {
+            surfActor->SetVisibility(0);
+        }
+        else
+        {
+            surfActor->SetVisibility(m_caveOverviewContext.surfVisibility);
+            if (vtkProperty* prop = surfActor->GetProperty())
+            {
+                prop->SetColor(0.74, 0.78, 0.82);
+                prop->SetOpacity(0.10);
+                prop->EdgeVisibilityOff();
+            }
+            if (vtkMapper* mapper = surfActor->GetMapper())
+                mapper->ScalarVisibilityOff();
+        }
+    }
+    // 隐藏非当前级的海量灰线锚杆，避免遮挡洞室与当前激活锚杆。
+    if (lineActor)
+        lineActor->SetVisibility(0);
+
+    double stageBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    bool hasStageBounds = false;
+    double contextBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    bool hasContextBounds = false;
+
+    auto mergeBounds = [](double target[6], bool& hasTarget, vtkPolyData* pd)
+    {
+        if (!pd || pd->GetNumberOfPoints() <= 0)
+            return;
+        pd->ComputeBounds();
+        double b[6] = {1.0, -1.0, 1.0, -1.0, 1.0, -1.0};
+        pd->GetBounds(b);
+        if (b[1] < b[0] || b[3] < b[2] || b[5] < b[4])
+            return;
+        if (!hasTarget)
+        {
+            for (int i = 0; i < 6; ++i)
+                target[i] = b[i];
+            hasTarget = true;
+            return;
+        }
+        target[0] = qMin(target[0], b[0]);
+        target[1] = qMax(target[1], b[1]);
+        target[2] = qMin(target[2], b[2]);
+        target[3] = qMax(target[3], b[3]);
+        target[4] = qMin(target[4], b[4]);
+        target[5] = qMax(target[5], b[5]);
+    };
+
     auto addSurfaceActor = [&](const QString& id, const QString& name, vtkIdList* cellIds,
-                               double r, double g, double b, double opacity)
+                               double r, double g, double b, double opacity,
+                               bool showEdges, double edgeR, double edgeG, double edgeB,
+                               double polyOffset, double outBounds[6], bool& outHasBounds)
     {
         if (!cellIds || cellIds->GetNumberOfIds() <= 0)
             return;
@@ -4565,33 +4844,53 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
         surface->SetInputConnection(extract->GetOutputPort());
         surface->Update();
 
+        mergeBounds(outBounds, outHasBounds, surface->GetOutput());
+
         auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
         mapper->SetInputConnection(surface->GetOutputPort());
         mapper->ScalarVisibilityOff();
         mapper->SetResolveCoincidentTopologyToPolygonOffset();
-        mapper->SetRelativeCoincidentTopologyPolygonOffsetParameters(-2.0, -2.0);
+        mapper->SetRelativeCoincidentTopologyPolygonOffsetParameters(polyOffset, polyOffset);
 
         auto actor = vtkSmartPointer<vtkActor>::New();
         actor->SetMapper(mapper);
         actor->PickableOff();
         actor->GetProperty()->SetColor(r, g, b);
         actor->GetProperty()->SetOpacity(opacity);
-        actor->GetProperty()->SetEdgeVisibility(true);
-        actor->GetProperty()->SetEdgeColor(r * 0.65, g * 0.65, b * 0.65);
-        actor->GetProperty()->SetLineWidth(1.0);
+        actor->GetProperty()->SetEdgeVisibility(showEdges ? 1 : 0);
+        if (showEdges)
+        {
+            actor->GetProperty()->SetEdgeColor(edgeR, edgeG, edgeB);
+            actor->GetProperty()->SetLineWidth(1.0);
+        }
         visual->addProp(id, actor, QStringLiteral("cave.stage.overview"), name, false, false);
     };
 
-    // 开挖体：暖琥珀色半透明表面
+    // 隐藏围岩模式下，保留全部洞室群的干净半透明轮廓作空间参照。
+    if (hideRockEffective && hasContextGeometry)
+    {
+        const double ctxR = (stageIndex >= 1) ? 0.74 : 0.64;
+        const double ctxG = (stageIndex >= 1) ? 0.79 : 0.72;
+        const double ctxB = (stageIndex >= 1) ? 0.86 : 0.82;
+        const double ctxOpacity = (stageIndex >= 1) ? 0.16 : 0.50;
+        addSurfaceActor(QStringLiteral("cave.stage.overview.context"),
+                        QStringLiteral("洞室群轮廓"),
+                        contextCellIds, ctxR, ctxG, ctxB, ctxOpacity,
+                        false, 0.0, 0.0, 0.0, -0.5, contextBounds, hasContextBounds);
+    }
+
+    // 开挖体：100% 不透明暖琥珀色实体高亮
     addSurfaceActor(QStringLiteral("cave.stage.overview.excavation"),
                     QStringLiteral("第 %1 级开挖体").arg(stageIndex),
-                    excaCellIds, 0.90, 0.49, 0.13, 0.78);
-    // 吊车梁：青绿色高亮表面
+                    excaCellIds, 0.93, 0.48, 0.10, 1.0,
+                    true, 0.58, 0.28, 0.04, -2.0, stageBounds, hasStageBounds);
+    // 吊车梁：100% 不透明青绿色高亮
     addSurfaceActor(QStringLiteral("cave.stage.overview.cranebeam"),
                     QStringLiteral("第 %1 级吊车梁").arg(stageIndex),
-                    craneCellIds, 0.06, 0.60, 0.42, 0.88);
+                    craneCellIds, 0.06, 0.66, 0.46, 1.0,
+                    true, 0.03, 0.40, 0.28, -2.5, stageBounds, hasStageBounds);
 
-    // 激活锚杆：钴蓝色加粗线段
+    // 激活锚杆：100% 不透明钴蓝色加粗线段
     if (boltCellIds->GetNumberOfIds() > 0)
     {
         auto extract = vtkSmartPointer<vtkExtractCells>::New();
@@ -4601,23 +4900,40 @@ void Solver::highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) c
         geom->SetInputConnection(extract->GetOutputPort());
         geom->Update();
 
+        mergeBounds(stageBounds, hasStageBounds, geom->GetOutput());
+
         auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
         mapper->SetInputConnection(geom->GetOutputPort());
         mapper->ScalarVisibilityOff();
         mapper->SetResolveCoincidentTopologyToPolygonOffset();
-        mapper->SetRelativeCoincidentTopologyLineOffsetParameters(-2.0, -2.0);
+        mapper->SetRelativeCoincidentTopologyLineOffsetParameters(-3.0, -3.0);
 
         auto actor = vtkSmartPointer<vtkActor>::New();
         actor->SetMapper(mapper);
         actor->PickableOff();
         actor->GetProperty()->LightingOff();
-        actor->GetProperty()->SetColor(0.11, 0.44, 0.85);
-        actor->GetProperty()->SetLineWidth(2.8);
+        actor->GetProperty()->SetColor(0.08, 0.44, 0.92);
+        actor->GetProperty()->SetOpacity(1.0);
+        actor->GetProperty()->SetLineWidth(3.0);
         visual->addProp(QStringLiteral("cave.stage.overview.bolts"),
                         actor, QStringLiteral("cave.stage.overview"),
                         QStringLiteral("第 %1 级激活锚杆").arg(stageIndex), false, false);
     }
 
+    if (hasStageBounds)
+    {
+        for (int i = 0; i < 6; ++i)
+            m_caveHighlightBounds[i] = stageBounds[i];
+        m_hasCaveHighlightBounds = true;
+    }
+    else if (hasContextBounds)
+    {
+        for (int i = 0; i < 6; ++i)
+            m_caveHighlightBounds[i] = contextBounds[i];
+        m_hasCaveHighlightBounds = true;
+    }
+
+    visual->refreshTransparencyRendering();
     visual->render();
 }
 
@@ -5265,6 +5581,11 @@ void Solver::addCaveSupportComputationNode(ProjectNode* analysisNode, bool setCu
             {
                 navigateToChildByPageType(node, pageType);
             });
+    connect(page, &CaveSupportComputationPage::autoCreateStagesFromLayerRequested, this,
+            [this, node]()
+            {
+                autoCreateCaveExcavationStagesFromLayers(node);
+            });
     connectStopRequest(page);
     addCaveLiningBoundaryNode(node, true, false);
     addCaveLiningBoundaryNode(node, false, false);
@@ -5413,6 +5734,140 @@ void Solver::addCaveExcavationBodyNode(ProjectNode* supportNode, bool setCurrent
     {
         if (auto* pm = ServiceRegistry::instance().getService<ProjectManagerService>())
             pm->setCurrentItem(node);
+    }
+}
+
+void Solver::autoCreateCaveExcavationStagesFromLayers(ProjectNode* supportNode) const
+{
+    if (!supportNode)
+        return;
+
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    vtkUnstructuredGrid* grid = meshSvc ? meshSvc->getVtkUnstructuredGridSolid() : nullptr;
+    if (!grid && meshSvc)
+        grid = meshSvc->getVtkUnstructuredGrid();
+    if (!meshSvc || !grid || grid->GetNumberOfCells() <= 0)
+    {
+        solverInfo(nullptr, QStringLiteral("按网格分层生成开挖级"),
+                   QStringLiteral("请先导入或生成网格。"));
+        return;
+    }
+
+    const QString excCategory = meshSvc->domainCategoryForUse(MeshDomainUse::ExcavationRegion);
+    if (excCategory.compare(QStringLiteral("LAYER"), Qt::CaseInsensitive) != 0)
+    {
+        solverInfo(nullptr, QStringLiteral("按网格分层生成开挖级"),
+                   QStringLiteral("当前网格未按 LAYER 分层组织开挖区域（当前开挖分组：%1），"
+                                  "请手动添加开挖体并选择对应分组。")
+                       .arg(excCategory.isEmpty() ? QStringLiteral("无") : excCategory));
+        return;
+    }
+
+    vtkDataArray* layerArr = grid->GetCellData() ? grid->GetCellData()->GetArray("LAYER") : nullptr;
+    if (!layerArr)
+    {
+        solverInfo(nullptr, QStringLiteral("按网格分层生成开挖级"),
+                   QStringLiteral("当前网格不包含 LAYER 分层字段。"));
+        return;
+    }
+
+    const int meshDim = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt();
+    const int targetDim = (meshDim == 2) ? 2 : 3;
+    QSet<int> negativeLayers;
+    const vtkIdType numCells = grid->GetNumberOfCells();
+    for (vtkIdType c = 0; c < numCells; ++c)
+    {
+        vtkCell* cell = grid->GetCell(c);
+        if (!cell || cell->GetCellDimension() != targetDim)
+            continue;
+        const int layer = static_cast<int>(std::llround(layerArr->GetTuple1(c)));
+        if (layer < 0)
+            negativeLayers.insert(layer);
+    }
+
+    if (negativeLayers.isEmpty())
+    {
+        solverInfo(nullptr, QStringLiteral("按网格分层生成开挖级"),
+                   QStringLiteral("当前网格未包含负值开挖分层（LAYER < 0），"
+                                  "请手动添加开挖体并选择开挖区域。"));
+        return;
+    }
+
+    QList<int> sortedLayers = negativeLayers.values();
+    std::sort(sortedLayers.begin(), sortedLayers.end(), std::greater<int>()); // -1, -2, -3...
+
+    QHash<int, CaveExcavationBodyPage*> existingByLayer;
+    QVector<CaveExcavationBodyPage*> reusableEmptyPages;
+    for (ProjectNode* child : supportNode->getChildren())
+    {
+        if (auto* bodyPage = child ? dynamic_cast<CaveExcavationBodyPage*>(child->getPage()) : nullptr)
+        {
+            if (bodyPage->selectedElementIds().isEmpty())
+                reusableEmptyPages.push_back(bodyPage);
+            else
+                existingByLayer.insert(bodyPage->excavationLayer(), bodyPage);
+        }
+    }
+
+    int configuredCount = 0;
+    for (int layer : sortedLayers)
+    {
+        CaveExcavationBodyPage* targetPage = existingByLayer.value(layer, nullptr);
+        if (!targetPage && !reusableEmptyPages.isEmpty())
+        {
+            targetPage = reusableEmptyPages.takeFirst();
+            targetPage->setExcavationLayer(layer);
+        }
+        if (!targetPage)
+        {
+            addCaveExcavationBodyNode(supportNode, false);
+            for (ProjectNode* child : supportNode->getChildren())
+            {
+                if (auto* bodyPage = child
+                        ? dynamic_cast<CaveExcavationBodyPage*>(child->getPage())
+                        : nullptr)
+                {
+                    if (!existingByLayer.values().contains(bodyPage)
+                        && bodyPage->selectedElementIds().isEmpty())
+                    {
+                        targetPage = bodyPage;
+                        break;
+                    }
+                }
+            }
+            if (targetPage)
+                targetPage->setExcavationLayer(layer);
+        }
+        if (!targetPage)
+            continue;
+
+        existingByLayer.insert(layer, targetPage);
+        QSet<DomainKey> domains;
+        domains.insert(DomainKey{QStringLiteral("LAYER"), targetDim, layer});
+        targetPage->setSelectedDomainKeys(domains);
+        ++configuredCount;
+    }
+
+    normalizeChildNodeOrder(supportNode);
+    syncChildNodeNames(supportNode);
+    if (auto* supportPage = dynamic_cast<CaveSupportComputationPage*>(supportNode->getPage()))
+    {
+        int bodyCount = 0;
+        for (ProjectNode* c : supportNode->getChildren())
+            if (c && c->getPage()
+                && c->getPage()->getPageType() == QStringLiteral("CaveExcavationBody"))
+                ++bodyCount;
+        supportPage->setExcavationLevelCount(qMax(1, bodyCount));
+    }
+    syncCavernExcavationCoverageHints(supportNode);
+    supportNode->setExpanded(true);
+
+    if (auto* out = ServiceRegistry::instance().getService<OutputService>())
+    {
+        out->outputLog(QStringLiteral("[洞室开挖] 已按网格 LAYER 分层自动生成/配置 %1 级开挖体（层号 %2 ～ %3）。")
+                           .arg(configuredCount)
+                           .arg(sortedLayers.first())
+                           .arg(sortedLayers.last()));
     }
 }
 
@@ -6919,7 +7374,9 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
 
     // ICAVE 中的 IEXCA_MAX、IEXCA_STA、IEXCA_END 与实际开挖体数量保持一致。
     supportPage->setExcavationLevelCount(excavationBodies.size());
-    if (!beginCommonCompute(analysisNode, "洞室开挖"))
+    const bool deferInouseToCaveCheck =
+        caveStaticActive && supportPage->reinforcedTaskEnabled();
+    if (!beginCommonCompute(analysisNode, "洞室开挖", {}, deferInouseToCaveCheck))
         return;
     if (needsDynamicFiles)
     {
@@ -7410,30 +7867,19 @@ void Solver::onComputeCaveExcavation(ProjectNode* analysisNode)
             const bool materialConflict = !error.isEmpty();
             if (!materialConflict && reinforced)
             {
-                // 若存在被选入开挖体但材料 ITAG_EX>=0 的实体单元，按实际开挖移除集合重算一次 INOUSE 宿主，
-                // 避免杆端绑定到即将挖除的单元。
+                // 按实际开挖移除集合生成一次 INOUSE 宿主，既避免重复全量构树与定位，
+                // 也避免杆端绑定到即将挖除的单元。
                 QSet<qint64> excludedCells;
                 excludedCells.reserve(removalLevelByCell.size());
-                bool needsRebind = false;
-                QVector<QVector<double>> imatValues;
-                const bool hasImat =
-                    readImatValues(inputDir.filePath(QStringLiteral("IMAT.DAT")), &imatValues, nullptr);
-                vtkDataArray* matArr =
-                    caveCtx.grid->GetCellData() ? caveCtx.grid->GetCellData()->GetArray("MATYPE") : nullptr;
                 for (auto it = removalLevelByCell.constBegin(); it != removalLevelByCell.constEnd(); ++it)
-                {
                     excludedCells.insert(static_cast<qint64>(it.key()));
-                    if (!needsRebind && hasImat && matArr)
-                    {
-                        const int mat = int(matArr->GetTuple1(it.key()));
-                        const int rockClass = mat > 0 && mat <= imatValues.size()
-                            ? int(imatValues.at(mat - 1).value(99)) : 0;
-                        if (mat != 1 && rockClass >= 0)
-                            needsRebind = true;
-                    }
+                if (!exportInouseDatFile(excludedCells))
+                {
+                    clearSolverRunDirectory();
+                    solverWarning(nullptr, QStringLiteral("无法开始计算"),
+                                  QStringLiteral("模型区域与杆单元关联文件 INOUSE.DAT 生成失败，请检查网格后重试。"));
+                    return;
                 }
-                if (needsRebind)
-                    exportInouseDatFile(excludedCells);
                 error = caveBoltSupportError(inputDir, caveCtx.grid, caveCtx.exportedCells,
                                              removalLevelByCell, excavationBodies.size());
             }
@@ -8629,7 +9075,21 @@ void Solver::consumeSolverOutput()
     if (!m_solverProcess) return;
     const QString rawOutput = QString::fromLocal8Bit(m_solverProcess->readAllStandardOutput());
     if (rawOutput.isEmpty()) return;
-    printSolverOutput(m_activeAnalysisWorkspace, rawOutput);
+    // 磁盘求解日志保留 Fortran 原始输出，便于故障追溯与错误尾部提取；
+    // 前端界面日志按行做字段映射显示，避免半行截断和空行刷屏。
+    appendSolverRawDiskLog(m_activeAnalysisWorkspace, rawOutput);
+    const SolverLogFormatter::AnalysisMode logMode =
+        SolverLogFormatter::modeFromAnalysis(m_activeAnalysisKind, m_activeAnalysisType);
+    m_solverStdoutBuffer += rawOutput;
+    int newlinePos = -1;
+    while ((newlinePos = m_solverStdoutBuffer.indexOf(QLatin1Char('\n'))) >= 0)
+    {
+        const QString oneLine = m_solverStdoutBuffer.left(newlinePos);
+        m_solverStdoutBuffer.remove(0, newlinePos + 1);
+        const QString formatted = SolverLogFormatter::formatLine(oneLine, logMode);
+        if (!formatted.isEmpty())
+            qInfo().noquote() << (QStringLiteral("__RAW__") + formatted);
+    }
     if (!nativeSolverErrorTail(rawOutput.toLocal8Bit().toStdString()).empty())
         m_solverErrorOutputSeen = true;
 
@@ -8657,9 +9117,23 @@ void Solver::handleSolverProcessFinished(int exitCode, QProcess::ExitStatus exit
     const QString remaining = QString::fromLocal8Bit(m_solverProcess->readAllStandardOutput());
     if (!remaining.isEmpty())
     {
-        printSolverOutput(m_activeAnalysisWorkspace, remaining);
+        appendSolverRawDiskLog(m_activeAnalysisWorkspace, remaining);
+        m_solverStdoutBuffer += remaining;
         if (!nativeSolverErrorTail(remaining.toLocal8Bit().toStdString()).empty())
             m_solverErrorOutputSeen = true;
+    }
+    if (!m_solverStdoutBuffer.isEmpty())
+    {
+        const SolverLogFormatter::AnalysisMode logMode =
+            SolverLogFormatter::modeFromAnalysis(m_activeAnalysisKind, m_activeAnalysisType);
+        const QStringList tailLines = m_solverStdoutBuffer.split(QLatin1Char('\n'));
+        m_solverStdoutBuffer.clear();
+        for (const QString& line : tailLines)
+        {
+            const QString formatted = SolverLogFormatter::formatLine(line, logMode);
+            if (!formatted.isEmpty())
+                qInfo().noquote() << (QStringLiteral("__RAW__") + formatted);
+        }
     }
     // Replay native diagnostics that were written only to unit 110. They are
     // displayed as logs and never used to override the process exit status.
@@ -8800,6 +9274,7 @@ void Solver::finishSolverProcess(bool terminateProcess)
     m_activeAnalysisKind.clear();
     m_activeAnalysisType.clear();
     m_solverFailureDetail.clear();
+    m_solverStdoutBuffer.clear();
     m_solverErrorOutputSeen=false;
     m_solverStartedAtMs = 0;
     m_seepageContinuationUuid.clear();
@@ -9666,6 +10141,7 @@ void Solver::syncDamConditionalNodes(ProjectNode* analysisNode) const
     page->setModalAnalysisRequired(dynamicEnabled && usesModal);
     const bool coreDam = page->damType() == 2 || page->damType() == 3;
     page->setUpliftReductionRequired(usesLinearUplift || (staticEnabled && coreDam));
+    int suggestedUpstreamAxis = 0;
     for (ProjectNode* child : analysisNode->getChildren())
     {
         if (auto* boundary = child ? dynamic_cast<StressBoundaryPage*>(child->getPage()) : nullptr)
@@ -9677,6 +10153,27 @@ void Solver::syncDamConditionalNodes(ProjectNode* analysisNode) const
                 pageType == QStringLiteral("StressBoundaryDamBase");
             const bool enabled = upstreamBoundary ? usesFace
                                                   : (baseBoundary ? usesBaseUplift : false);
+            if (upstreamBoundary && boundary->selectionCount() > 0)
+            {
+                auto* meshSvc =
+                    ServiceRegistry::instance().getService<MeshModuleControllerService>();
+                vtkUnstructuredGrid* grid = meshSvc ? meshSvc->getVtkUnstructuredGridSolid() : nullptr;
+                if (grid)
+                {
+                    const QJsonObject st = boundary->saveJson();
+                    const bool faceMode = boundary->isFacePickMode();
+                    const QJsonArray arr = st.value(faceMode ? QStringLiteral("face_solid")
+                                                             : QStringLiteral("edge_solid")).toArray();
+                    QVector<vtkIdType> keys;
+                    keys.reserve(arr.size());
+                    for (const QJsonValue& v : arr)
+                        keys.push_back(v.toVariant().toLongLong());
+                    const int inferred =
+                        ExteriorBoundaryHelper::inferDominantNormalAxis(grid, keys, faceMode);
+                    if (inferred == 1 || inferred == 2)
+                        suggestedUpstreamAxis = inferred;
+                }
+            }
 
             QString reason;
             if (upstreamBoundary)
@@ -9713,6 +10210,7 @@ void Solver::syncDamConditionalNodes(ProjectNode* analysisNode) const
                                      QStringLiteral("结冰区域变形未启用"));
         }
     }
+    page->syncUpstreamAxisWithModel(suggestedUpstreamAxis);
 }
 
 void Solver::syncCaveSupportConditionalNodes(ProjectNode* supportNode) const
@@ -10346,8 +10844,27 @@ void Solver::stopSolverExecutable()
 
 bool Solver::beginCommonCompute(
     ProjectNode* analysisNode, const QString& analysisType,
-    const QMap<int, int>& damDynamicSourceMappings)
+    const QMap<int, int>& damDynamicSourceMappings,
+    bool deferInouseExport)
 {
+    struct WaitCursorGuard
+    {
+        bool active = false;
+        WaitCursorGuard()
+        {
+            if (QApplication::instance())
+            {
+                QApplication::setOverrideCursor(Qt::WaitCursor);
+                active = true;
+            }
+        }
+        ~WaitCursorGuard()
+        {
+            if (active && QApplication::instance())
+                QApplication::restoreOverrideCursor();
+        }
+    } waitCursor;
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     try
     {
     clearSolverRunDirectory();
@@ -10601,7 +11118,7 @@ bool Solver::beginCommonCompute(
     }
 
     QStringList failedInputs;
-    if (!exportInouseDatFile())
+    if (!deferInouseExport && !exportInouseDatFile())
         failedInputs << QStringLiteral("模型区域设置");
     if (!exportMaMaskDatFile())
         failedInputs << QStringLiteral("材料分区设置");
@@ -10739,6 +11256,7 @@ bool Solver::launchCaveBlockSolverExecutable(ProjectNode* analysisNode)
     m_activeAnalysisKind = owner->data(0, ProjectNode::RoleKind).toString();
     m_activeAnalysisType = QStringLiteral("块体稳定分析");
     m_solverFailureDetail.clear();
+    m_solverStdoutBuffer.clear();
     m_solverErrorOutputSeen=false;
     m_solverStartedAtMs = QDateTime::currentMSecsSinceEpoch();
     writeAnalysisManifest(m_activeAnalysisWorkspace, m_activeAnalysisUuid,
@@ -10882,6 +11400,7 @@ bool Solver::launchSolverExecutable(ProjectNode* analysisNode, const QString& an
     m_activeAnalysisKind = owner->data(0, ProjectNode::RoleKind).toString();
     m_activeAnalysisType = analysisType;
     m_solverFailureDetail.clear();
+    m_solverStdoutBuffer.clear();
     m_solverErrorOutputSeen=false;
     m_solverStartedAtMs = QDateTime::currentMSecsSinceEpoch();
     writeAnalysisManifest(m_activeAnalysisWorkspace, m_activeAnalysisUuid,
@@ -11098,33 +11617,25 @@ bool Solver::updatePrepDatFiles(const QString& projectDir, int solverMode, int v
     if (!file.exists() || !file.open(QIODevice::ReadOnly | QIODevice::Text))
         return fail(file.exists()?file.errorString():QStringLiteral("文件不存在"));
 
-    QString content = QString::fromLocal8Bit(file.readAll());
+    QStringList lines = splitLinesFast(file.readAll());
     file.close();
-    QStringList lines = content.split(QRegularExpression("\\r?\\n"), Qt::KeepEmptyParts);
     if (lines.size() < 2)
         return fail(QStringLiteral("网格头缺失"));
 
-    if(!SolverMeshProtocol::completeFaceDimensions(lines,
-        QDir(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("solver/Runtime")))))
+    if (!SolverMeshProtocol::completeFaceDimensions(
+            lines,
+            QDir(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("solver/Runtime")))))
         return fail(QStringLiteral("单元面维数无效，或 solver/Runtime 单元定义表缺失"));
 
-    static const QRegularExpression intRe(QStringLiteral("[-+]?\\d+"));
-    auto integerMatches = [](const QString& line)
-    {
-        QVector<QRegularExpressionMatch> matches;
-        QRegularExpressionMatchIterator it = intRe.globalMatch(line);
-        while (it.hasNext())
-            matches.push_back(it.next());
-        return matches;
-    };
-
-    const QVector<QRegularExpressionMatch> header = integerMatches(lines.at(0));
-    if (header.size() < 4)
+    QVector<AsciiIntToken> tokens;
+    tokens.reserve(32);
+    scanAsciiIntTokens(lines.at(0), tokens, 8);
+    if (tokens.size() < 4)
         return fail(QStringLiteral("网格头应包含节点数、维数、单元数及节点宽度"));
-    const int numnp = header.at(0).captured().toInt();
-    const int madim = header.at(1).captured().toInt();
-    const int nelem = header.at(2).captured().toInt();
-    const int manod = header.at(3).captured().toInt();
+    const int numnp = tokens.at(0).value;
+    const int madim = tokens.at(1).value;
+    const int nelem = tokens.at(2).value;
+    const int manod = tokens.at(3).value;
     const int firstElemLine = 2 + numnp;
     if (numnp < 0 || nelem < 0 || manod <= 0 || firstElemLine < 0 ||
         lines.size() < firstElemLine + nelem)
@@ -11134,53 +11645,54 @@ bool Solver::updatePrepDatFiles(const QString& projectDir, int solverMode, int v
     // Older project snapshots padded three-node triangles with node 0, which
     // becomes a negative displacement index in MODDIS. Use a degenerate fourth
     // node, matching the solver's original sample files.
+    const int ketypeTokenIndex = manod + 1;
+    const int layerTokenIndex = manod + 3;
     if (madim == 2 && manod > 3)
     {
-        const int ketypeTokenIndex = manod + 1;
         for (int i = 0; i < nelem; ++i)
         {
             QString& line = lines[firstElemLine + i];
-            const QVector<QRegularExpressionMatch> matches = integerMatches(line);
-            if (matches.size() <= ketypeTokenIndex)
+            scanAsciiIntTokens(line, tokens, ketypeTokenIndex + 1);
+            if (tokens.size() <= ketypeTokenIndex)
                 return false;
-            if (matches.at(ketypeTokenIndex).captured().toInt() != 31)
+            if (tokens.at(ketypeTokenIndex).value != 31)
                 continue;
 
-            const QString repeatedNode = matches.at(3).captured();
+            const QString repeatedNode = line.mid(tokens.at(3).start, tokens.at(3).length);
             for (int tokenIndex = manod; tokenIndex >= 4; --tokenIndex)
             {
-                const QRegularExpressionMatch& nodeMatch = matches.at(tokenIndex);
-                if (nodeMatch.captured().toInt() != 0)
+                const AsciiIntToken& nodeMatch = tokens.at(tokenIndex);
+                if (nodeMatch.value != 0)
                     continue;
                 QString replacement = repeatedNode;
-                if (nodeMatch.capturedLength() > replacement.size())
-                    replacement = replacement.rightJustified(nodeMatch.capturedLength(),
-                                                              QLatin1Char(' '));
-                line.replace(nodeMatch.capturedStart(), nodeMatch.capturedLength(), replacement);
+                if (nodeMatch.length > replacement.size())
+                    replacement = replacement.rightJustified(nodeMatch.length, QLatin1Char(' '));
+                line.replace(nodeMatch.start, nodeMatch.length, replacement);
             }
         }
     }
 
     // 杆单元安装级次在求解器协议中必须写成负 LAYER。旧工程和直接导入的
     // IIIN.DAT 可能仍保存正数，这里只修正本次计算副本，不改用户源文件。
-    const int ketypeTokenIndex = manod + 1;
-    const int layerTokenIndex = manod + 3;
     for (int i = 0; i < nelem; ++i)
     {
+        if ((i & 16383) == 0 && i > 0)
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         QString& line = lines[firstElemLine + i];
-        const QVector<QRegularExpressionMatch> matches = integerMatches(line);
-        if (matches.size() <= layerTokenIndex)
+        scanAsciiIntTokens(line, tokens, layerTokenIndex + 1);
+        if (tokens.size() <= layerTokenIndex)
             return false;
-        if (matches.at(ketypeTokenIndex).captured().toInt() != 1)
+        if (tokens.at(ketypeTokenIndex).value != 1)
             continue;
 
-        const QRegularExpressionMatch& layerMatch = matches.at(layerTokenIndex);
-        const int layer = layerMatch.captured().toInt();
-        QString replacement = QString::number(-qMax(1, qAbs(layer)));
-        if (layerMatch.capturedLength() > replacement.size())
-            replacement = replacement.rightJustified(layerMatch.capturedLength(),
-                                                       QLatin1Char(' '));
-        line.replace(layerMatch.capturedStart(), layerMatch.capturedLength(), replacement);
+        const AsciiIntToken& layerMatch = tokens.at(layerTokenIndex);
+        const int targetLayer = -qMax(1, qAbs(layerMatch.value));
+        if (layerMatch.value == targetLayer)
+            continue;
+        QString replacement = QString::number(targetLayer);
+        if (layerMatch.length > replacement.size())
+            replacement = replacement.rightJustified(layerMatch.length, QLatin1Char(' '));
+        line.replace(layerMatch.start, layerMatch.length, replacement);
     }
 
     const int safeVerticalAxis = (verticalAxis == 2 || verticalAxis == 3) ? verticalAxis : 2;
@@ -11208,37 +11720,20 @@ bool Solver::forceIiinLayersToOne(const QString& analysisDir) const
     if (!file.exists() || !file.open(QIODevice::ReadOnly | QIODevice::Text))
         return false;
 
-    QString content = QString::fromLocal8Bit(file.readAll());
+    QStringList lines = splitLinesFast(file.readAll());
     file.close();
-
-    QStringList lines = content.split(QRegularExpression("\\r?\\n"), Qt::KeepEmptyParts);
     if (lines.size() < 2)
         return false;
 
-    static const QRegularExpression intRe(QStringLiteral("[-+]?\\d+"));
-    auto intsInLine = [](const QString& line) -> QVector<int>
-    {
-        QVector<int> values;
-        QRegularExpressionMatchIterator it = intRe.globalMatch(line);
-        while (it.hasNext())
-        {
-            bool ok = false;
-            const int value = it.next().captured(0).toInt(&ok);
-            if (ok)
-                values.push_back(value);
-            if (values.size() >= 5)
-                break;
-        }
-        return values;
-    };
-
-    const QVector<int> header = intsInLine(lines.at(0));
-    if (header.size() < 4)
+    QVector<AsciiIntToken> tokens;
+    tokens.reserve(32);
+    scanAsciiIntTokens(lines.at(0), tokens, 8);
+    if (tokens.size() < 4)
         return false;
 
-    const int numnp = header.at(0);
-    const int nelem = header.at(2);
-    const int manod = header.at(3);
+    const int numnp = tokens.at(0).value;
+    const int nelem = tokens.at(2).value;
+    const int manod = tokens.at(3).value;
     if (numnp < 0 || nelem < 0 || manod <= 0)
         return false;
 
@@ -11249,21 +11744,20 @@ bool Solver::forceIiinLayersToOne(const QString& analysisDir) const
     const int layerTokenIndex = manod + 3; // elem id + manod nodes + KETYPE + MATYPE + LAYER
     for (int i = 0; i < nelem; ++i)
     {
+        if ((i & 16383) == 0 && i > 0)
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         QString& line = lines[firstElemLine + i];
-
-        QVector<QRegularExpressionMatch> matches;
-        QRegularExpressionMatchIterator it = intRe.globalMatch(line);
-        while (it.hasNext())
-            matches.push_back(it.next());
-
-        if (matches.size() <= layerTokenIndex)
+        scanAsciiIntTokens(line, tokens, layerTokenIndex + 1);
+        if (tokens.size() <= layerTokenIndex)
             return false;
 
-        const QRegularExpressionMatch& layerMatch = matches.at(layerTokenIndex);
+        const AsciiIntToken& layerMatch = tokens.at(layerTokenIndex);
+        if (layerMatch.value == 1)
+            continue;
         QString replacement = QStringLiteral("1");
-        if (layerMatch.capturedLength(0) > replacement.size())
-            replacement = replacement.rightJustified(layerMatch.capturedLength(0), QLatin1Char(' '));
-        line.replace(layerMatch.capturedStart(0), layerMatch.capturedLength(0), replacement);
+        if (layerMatch.length > replacement.size())
+            replacement = replacement.rightJustified(layerMatch.length, QLatin1Char(' '));
+        line.replace(layerMatch.start, layerMatch.length, replacement);
     }
 
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
@@ -11463,14 +11957,27 @@ bool Solver::exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells)
     vtkSmartPointer<vtkUnstructuredGrid> retainedSolidGrid;
     QVector<int> retainedLocalToGlobal;
     vtkSmartPointer<vtkStaticCellLocator> retainedLocator;
-    buildSolidLocator(retainedSolidCellIds, retainedSolidGrid, retainedLocalToGlobal, retainedLocator);
+    bool retainedLocatorBuilt = false;
+    auto ensureRetainedLocator = [&]()
+    {
+        if (retainedLocatorBuilt)
+            return;
+        retainedLocatorBuilt = true;
+        buildSolidLocator(retainedSolidCellIds, retainedSolidGrid, retainedLocalToGlobal, retainedLocator);
+    };
 
     const bool hasExcludedSolids = (retainedSolidCellIds.size() != allSolidCellIds.size());
     vtkSmartPointer<vtkUnstructuredGrid> allSolidGrid;
     QVector<int> allLocalToGlobal;
     vtkSmartPointer<vtkStaticCellLocator> allLocator;
-    if (hasExcludedSolids)
+    bool allLocatorBuilt = false;
+    auto ensureAllLocator = [&]()
+    {
+        if (allLocatorBuilt || !hasExcludedSolids)
+            return;
+        allLocatorBuilt = true;
         buildSolidLocator(allSolidCellIds, allSolidGrid, allLocalToGlobal, allLocator);
+    };
 
     QVector<int> noUseNodes;
     noUseNodes.reserve(static_cast<int>(nPts / 10 + 1));
@@ -11747,9 +12254,9 @@ bool Solver::exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells)
             }
         }
 
-        // 2) 在保留实体网格中查找嵌入宿主：先严格命中，再采用与 Fortran INNER_3D (CAE03.f90:9783)
-        //    完全一致的单元包围盒容差 TOLIN = 0.01 m 筛选候选保留单元（覆盖开挖面毫米级离散误差及
-        //    圆弧拱顶弦长离散弓高），并在候选中按精确欧氏面距离择优。
+        // 2) 在保留实体网格中查找嵌入宿主：按需懒构建 retainedLocator，先严格命中，再采用与 Fortran INNER_3D
+        //    完全一致的单元包围盒容差 TOLIN = 0.01 m 筛选候选保留单元，并在候选中按精确欧氏面距离择优。
+        ensureRetainedLocator();
         if (retainedLocator && retainedSolidGrid && retainedSolidGrid->GetNumberOfCells() > 0)
         {
             const vtkIdType localCell = retainedLocator->FindCell(const_cast<double*>(xyzSelf));
@@ -11814,11 +12321,15 @@ bool Solver::exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells)
         //    交由后续 caveBoltSupportError 正常拦截提示。
         if (pid >= 0 && pid < nPts && !pointToAllSolidElems[static_cast<int>(pid)].isEmpty())
             return selectFromList(pointToAllSolidElems[static_cast<int>(pid)]);
-        if (hasExcludedSolids && allLocator && allSolidGrid && allSolidGrid->GetNumberOfCells() > 0)
+        if (hasExcludedSolids)
         {
-            const vtkIdType localCell = allLocator->FindCell(const_cast<double*>(xyzSelf));
-            if (localCell >= 0 && localCell < allLocalToGlobal.size())
-                return allLocalToGlobal[static_cast<int>(localCell)];
+            ensureAllLocator();
+            if (allLocator && allSolidGrid && allSolidGrid->GetNumberOfCells() > 0)
+            {
+                const vtkIdType localCell = allLocator->FindCell(const_cast<double*>(xyzSelf));
+                if (localCell >= 0 && localCell < allLocalToGlobal.size())
+                    return allLocalToGlobal[static_cast<int>(localCell)];
+            }
         }
         return 0;
     };
@@ -11956,15 +12467,22 @@ bool Solver::exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells)
         }
     };
 
+    vtkDataArray* nativeTypes =
+        grid->GetCellData() ? grid->GetCellData()->GetArray("KETYPE") : nullptr;
+    int barLoopCount = 0;
     for (vtkIdType cid = 0; cid < nCells; ++cid)
     {
+        if ((cid & 16383) == 0 && cid > 0)
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         vtkCell* cell = grid->GetCell(cid);
         if (!cell || cell->GetCellDimension() != 1 ||
             !calculationElementByCell.contains(cid))
             continue;
         // Native INOUSE counts embedded rods (KETYPE=1), not beams.
-        auto* nativeTypes=grid->GetCellData()->GetArray("KETYPE");
-        if(nativeTypes&&int(nativeTypes->GetTuple1(cid))==21)continue;
+        if (nativeTypes && int(nativeTypes->GetTuple1(cid)) == 21)
+            continue;
+        if ((++barLoopCount & 2047) == 0)
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         vtkIdList* ptIds = cell->GetPointIds();
         if (!ptIds || ptIds->GetNumberOfIds() < 2)
             continue;

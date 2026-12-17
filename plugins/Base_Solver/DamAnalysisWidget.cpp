@@ -106,6 +106,7 @@ DamAnalysisWidget::~DamAnalysisWidget()
 void DamAnalysisWidget::beforeLoad()
 {
     m_constructionLayerUiActive = true;
+    syncUpstreamAxisWithModel();
     auto* meshService = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     vtkUnstructuredGrid* grid = meshService ? meshService->getVtkUnstructuredGrid() : nullptr;
     if (m_constructionLayerUiDirty && grid &&
@@ -919,14 +920,11 @@ void DamAnalysisWidget::initValueEditors()
     m_comboMethodIter->addItem(QStringLiteral("中点增量法（土坝填筑）"), QStringLiteral("4"));
     m_comboMethodIter->setCurrentIndex(0);
 
-    m_comboUpstreamAxis->setItemData(0, "1");
-    m_comboUpstreamAxis->setItemData(1, "2");
-    m_comboUpstreamAxis->setItemData(2, "3");
-    m_comboUpstreamAxis->setItemText(0, QStringLiteral("X 轴"));
-    m_comboUpstreamAxis->setItemText(1, QStringLiteral("Y 轴"));
-    m_comboUpstreamAxis->setItemText(2, QStringLiteral("Z 轴"));
+    m_comboUpstreamAxis->clear();
+    m_comboUpstreamAxis->addItem(QStringLiteral("X 轴"), QStringLiteral("1"));
+    m_comboUpstreamAxis->addItem(QStringLiteral("Y 轴"), QStringLiteral("2"));
     m_comboUpstreamAxis->setToolTip(
-        QStringLiteral("选择模型的上下游方向，不能与竖向方向相同。"));
+        QStringLiteral("选择模型的上下游方向（求解器支持 X/Y 轴，且不能与全局竖向轴相同）。"));
 
     m_comboPgen->setItemData(0, "1");
     m_comboPgen->setItemData(1, "2");
@@ -941,6 +939,13 @@ void DamAnalysisWidget::initValueEditors()
     m_comboUpstreamAxis->setCurrentIndex(0);
     m_comboPgen->setCurrentIndex(2);
 
+    connect(m_comboUpstreamAxis, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int)
+            {
+                if (!m_loadingSettings)
+                    m_userEditedUpstreamAxis = true;
+            });
+
     m_comboIfRock->setItemData(0, "0");
     m_comboIfRock->setItemData(1, "1");
     m_comboIfRock->setItemText(0, QStringLiteral("优先复用已有基岩状态"));
@@ -949,9 +954,12 @@ void DamAnalysisWidget::initValueEditors()
     m_comboIfRock->setToolTip(
         QStringLiteral("可重新计算，也可复用已有基岩状态。"));
     // SOLVER PACKIKEY interprets IFISO > 0 as a substitute material ID; IFISO=1 is VOID.
+    // 单选项无实际切换意义，固定按建模材料计算并隐藏该行。
     m_comboIfIso->clear();
     m_comboIfIso->addItem(QStringLiteral("按建模材料计算"), QStringLiteral("0"));
     m_comboIfIso->setCurrentIndex(0);
+    if (ui->formLayoutStatic)
+        ui->formLayoutStatic->setRowVisible(m_comboIfIso, false);
 
     connect(ui->comboLine19, qOverload<int>(&QComboBox::currentIndexChanged), this,
             [this]()
@@ -1005,6 +1013,39 @@ void DamAnalysisWidget::setIceRegionSelectionCount(int count)
     if (m_btnIceRegion)
         m_btnIceRegion->setText(count > 0 ? QStringLiteral("编辑结冰区域 →")
                                           : QStringLiteral("选择结冰区域 →"));
+}
+
+void DamAnalysisWidget::syncUpstreamAxisWithModel(int suggestedHorizontalAxis)
+{
+    if (!m_comboUpstreamAxis)
+        return;
+
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    const bool hasGrid = meshSvc && meshSvc->getVtkUnstructuredGrid()
+                         && meshSvc->getVtkUnstructuredGrid()->GetNumberOfPoints() > 0;
+    const int verticalAxis = hasGrid ? meshSvc->verticalAxis() : 0;
+    const QString prevValue = m_comboUpstreamAxis->currentData().toString();
+
+    const QSignalBlocker blocker(m_comboUpstreamAxis);
+    m_comboUpstreamAxis->clear();
+    if (verticalAxis != 1)
+        m_comboUpstreamAxis->addItem(QStringLiteral("X 轴"), QStringLiteral("1"));
+    if (verticalAxis != 2)
+        m_comboUpstreamAxis->addItem(QStringLiteral("Y 轴"), QStringLiteral("2"));
+    if (m_comboUpstreamAxis->count() == 0)
+        m_comboUpstreamAxis->addItem(QStringLiteral("X 轴"), QStringLiteral("1"));
+
+    QString targetValue = prevValue;
+    if (!m_userEditedUpstreamAxis && (suggestedHorizontalAxis == 1 || suggestedHorizontalAxis == 2)
+        && suggestedHorizontalAxis != verticalAxis)
+    {
+        targetValue = QString::number(suggestedHorizontalAxis);
+    }
+
+    int idx = m_comboUpstreamAxis->findData(targetValue);
+    if (idx < 0)
+        idx = 0;
+    m_comboUpstreamAxis->setCurrentIndex(idx);
 }
 
 bool DamAnalysisWidget::freezeThawEnabled() const
@@ -1774,7 +1815,10 @@ void DamAnalysisWidget::loadJson(const QJsonObject& obj)
     {
         const int idx = m_comboUpstreamAxis->findData(newAxisVal.toString());
         if (idx >= 0)
+        {
             m_comboUpstreamAxis->setCurrentIndex(idx);
+            m_userEditedUpstreamAxis = true;
+        }
     }
     const QJsonValue newPgenVal = obj.value("pgen_value");
     if (newPgenVal.isString())

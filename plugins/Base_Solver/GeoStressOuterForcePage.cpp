@@ -7,6 +7,7 @@
 #include <ServiceRegistry.h>
 #include <services/MeshModuleControllerService.h>
 #include <struct/MeshMap.h>
+#include "ExteriorBoundaryHelper.h"
 #include <vtkCell.h>
 #include <vtkCellData.h>
 #include <vtkDataArray.h>
@@ -141,6 +142,7 @@ QVector<EdgeRow> collectRows(vtkUnstructuredGrid* grid, const QString& domain, c
 
         auto appendEdgeRow = [&](vtkIdType a, vtkIdType b)
         {
+            ExteriorBoundaryHelper::ensureOutwardEdgeOrientation(grid, cell, a, b);
             EdgeRow r;
             r.ke1 = elemIdArr ? int(elemIdArr->GetTuple1(cellId)) : int(cellId + 1);
             r.jd1 = int(nodeIdArr->GetTuple1(a));
@@ -154,14 +156,19 @@ QVector<EdgeRow> collectRows(vtkUnstructuredGrid* grid, const QString& domain, c
             EdgeRow r;
             r.ke1 = elemIdArr ? int(elemIdArr->GetTuple1(cellId)) : int(cellId + 1);
             r.nodeCount = std::min<int>(ids ? ids->GetNumberOfIds() : 0, 4);
+            vtkIdType cornerPids[4] = {-1, -1, -1, -1};
+            for (int k = 0; k < r.nodeCount; ++k)
+                cornerPids[k] = ids->GetId(k);
+            // 校验三维单元面绕序，保证导出到 FAROOF.DAT / FTLOAD.DAT 的面外法向朝外。
+            ExteriorBoundaryHelper::ensureOutwardFaceWinding(grid, cell, cornerPids, r.nodeCount);
             if (r.nodeCount >= 1)
-                r.jd1 = int(nodeIdArr->GetTuple1(ids->GetId(0)));
+                r.jd1 = int(nodeIdArr->GetTuple1(cornerPids[0]));
             if (r.nodeCount >= 2)
-                r.jd2 = int(nodeIdArr->GetTuple1(ids->GetId(1)));
+                r.jd2 = int(nodeIdArr->GetTuple1(cornerPids[1]));
             if (r.nodeCount >= 3)
-                r.jd3 = int(nodeIdArr->GetTuple1(ids->GetId(2)));
+                r.jd3 = int(nodeIdArr->GetTuple1(cornerPids[2]));
             if (r.nodeCount >= 4)
-                r.jd4 = int(nodeIdArr->GetTuple1(ids->GetId(3)));
+                r.jd4 = int(nodeIdArr->GetTuple1(cornerPids[3]));
             else if (r.nodeCount == 3)
             {
                 // FAROOF.DAT 仍采用旧 Fortran 的四节点面格式。
@@ -234,6 +241,21 @@ GeoStressOuterForcePage::GeoStressOuterForcePage(QWidget* parent)
     if (ui->selectionLayout)
         ui->selectionLayout->insertWidget(0, m_selectionSummaryLabel);
 
+    m_autoDetectButton = new QPushButton(QStringLiteral("自动识别地表"), ui->selectionGroup);
+    m_autoDetectButton->setObjectName(QStringLiteral("btnAutoDetectRoof"));
+    m_autoDetectButton->setToolTip(
+        QStringLiteral("自动选中模型外表面中法向朝上的顶面/地表区域（支持手动框选微调）。"));
+    m_autoDetectStatusLabel = new QLabel(ui->selectionGroup);
+    m_autoDetectStatusLabel->setObjectName(QStringLiteral("labelAutoDetectRoofStatus"));
+    m_autoDetectStatusLabel->setWordWrap(true);
+    m_autoDetectStatusLabel->setProperty("secondary", true);
+    m_autoDetectStatusLabel->hide();
+    if (ui->selectionLayout)
+    {
+        ui->selectionLayout->addWidget(m_autoDetectButton);
+        ui->selectionLayout->addWidget(m_autoDetectStatusLabel);
+    }
+
     auto attachForceValidator = [](QLineEdit* edit)
     {
         if (!edit)
@@ -267,6 +289,8 @@ GeoStressOuterForcePage::GeoStressOuterForcePage(QWidget* parent)
     connect(ui->clearButton, &QPushButton::clicked, this, &GeoStressOuterForcePage::onClearClicked);
     connect(ui->batchAddButton, &QPushButton::clicked, this,
             &GeoStressOuterForcePage::onBatchAddClicked);
+    connect(m_autoDetectButton, &QPushButton::clicked, this,
+            &GeoStressOuterForcePage::onAutoDetectClicked);
     connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
             [this](bool on)
             {
@@ -419,6 +443,8 @@ void GeoStressOuterForcePage::setCalculationMode(int calcMode)
 {
     const bool gravityMode = (calcMode == 0);
     const bool is3D = currentPickMode() == PickMode::Face;
+    if (ui->forceGroup)
+        ui->forceGroup->setVisible(gravityMode);
     if (ui->fxEdit) ui->fxEdit->setEnabled(gravityMode);
     if (ui->fyEdit) ui->fyEdit->setEnabled(gravityMode);
     if (ui->fzEdit) ui->fzEdit->setEnabled(gravityMode && is3D);
@@ -631,6 +657,67 @@ void GeoStressOuterForcePage::onClearClicked()
 {
     PickManager::instance().clearSelection(pickDomain(), m_uuid, currentPickMode());
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
+    if (m_autoDetectStatusLabel)
+        m_autoDetectStatusLabel->hide();
+}
+
+void GeoStressOuterForcePage::onAutoDetectClicked()
+{
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!PickManager::instance().solidGrid())
+        PickManager::instance().updateStructure();
+    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid && meshSvc)
+        grid = meshSvc->getVtkUnstructuredGridSolid();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+    {
+        if (m_autoDetectStatusLabel)
+        {
+            m_autoDetectStatusLabel->setText(QStringLiteral("请先导入或生成网格后再自动识别。"));
+            m_autoDetectStatusLabel->show();
+        }
+        return;
+    }
+
+    const bool faceMode = (currentPickMode() == PickMode::Face);
+    int vAxis = meshSvc ? (meshSvc->verticalAxis() - 1) : 1;
+    if (vAxis < 0 || vAxis > 2)
+        vAxis = 1;
+
+    const QVector<ExteriorBoundaryHelper::BoundaryElement> exterior =
+        ExteriorBoundaryHelper::collectExteriorElements(grid, faceMode);
+    QVector<vtkIdType> keys;
+    for (const auto& elem : exterior)
+    {
+        if (elem.outwardNormal[vAxis] > 0.25)
+            keys.push_back(elem.key);
+    }
+
+    if (keys.isEmpty())
+    {
+        if (m_autoDetectStatusLabel)
+        {
+            m_autoDetectStatusLabel->setText(
+                QStringLiteral("未识别到法向朝上的外地表区域，请手动框选或点选。"));
+            m_autoDetectStatusLabel->show();
+        }
+        return;
+    }
+
+    PickManager& picker = PickManager::instance();
+    if (faceMode)
+        picker.setSelectedFaceKeys(pickDomain(), m_uuid, GridKind::Solid, keys, true);
+    else
+        picker.setSelectedEdgeKeys(pickDomain(), m_uuid, GridKind::Solid, keys, true);
+
+    if (m_autoDetectStatusLabel)
+    {
+        m_autoDetectStatusLabel->setText(
+            QStringLiteral("已自动识别地表（共 %1 %2）。")
+                .arg(keys.size())
+                .arg(faceMode ? QStringLiteral("个网格面") : QStringLiteral("条网格边")));
+        m_autoDetectStatusLabel->show();
+    }
 }
 
 void GeoStressOuterForcePage::onBatchAddClicked()

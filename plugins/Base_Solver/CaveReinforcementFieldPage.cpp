@@ -6,15 +6,22 @@
 #include <vtkDataArray.h>
 #include <vtkIdList.h>
 #include <vtkPointData.h>
+#include <vtkPoints.h>
+#include <vtkPolyData.h>
+#include <vtkSmartPointer.h>
+#include <vtkStaticPointLocator.h>
 #include <vtkUnstructuredGrid.h>
 
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFile>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHash>
 #include <QJsonObject>
+#include <QLabel>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QTextStream>
@@ -23,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 namespace
 {
@@ -363,7 +371,7 @@ CaveReinforcementFieldPage::CaveReinforcementFieldPage(QWidget* parent)
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    m_groupBox = new QGroupBox(QStringLiteral("围岩等效加固参数场"), this);
+    m_groupBox = new QGroupBox(QStringLiteral("围岩等效加固"), this);
     m_form = new QFormLayout(m_groupBox);
     m_form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     m_form->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -372,13 +380,21 @@ CaveReinforcementFieldPage::CaveReinforcementFieldPage(QWidget* parent)
     m_form->setVerticalSpacing(8);
 
     m_mode = new QComboBox(m_groupBox);
-    m_mode->addItem(QStringLiteral("关闭（不使用等效加固参数场）"),
-                    static_cast<int>(Mode::Disabled));
-    m_mode->addItem(QStringLiteral("根据现有杆单元计算"),
-                    static_cast<int>(Mode::ExistingBars));
-    m_mode->addItem(QStringLiteral("按开挖面概化参数计算"),
-                    static_cast<int>(Mode::Conceptual));
-    m_form->addRow(QStringLiteral("计算方式"), m_mode);
+    m_mode->setObjectName(QStringLiteral("comboReinforcementFieldMode"));
+    m_mode->addItem(QStringLiteral("不使用"), static_cast<int>(Mode::Disabled));
+    m_mode->addItem(QStringLiteral("基于实际杆单元"), static_cast<int>(Mode::ExistingBars));
+    m_mode->addItem(QStringLiteral("基于开挖轮廓"), static_cast<int>(Mode::Conceptual));
+    m_form->addRow(QStringLiteral("加固方式"), m_mode);
+
+    m_overlapNoticeLabel = new QLabel(
+        QStringLiteral("注：已有杆单元仍参与计算，注意重复加固。"),
+        m_groupBox);
+    m_overlapNoticeLabel->setObjectName(QStringLiteral("labelReinforcementOverlapNotice"));
+    m_overlapNoticeLabel->setWordWrap(true);
+    m_overlapNoticeLabel->setStyleSheet(QStringLiteral("color: #c26400;"));
+    m_overlapNoticeLabel->setToolTip(
+        QStringLiteral("已有杆单元仍然参与计算，等效加固将额外提升围岩材料参数，需注意重复计入加固效果。"));
+    m_form->addRow(m_overlapNoticeLabel);
 
     m_formula = new QComboBox(m_groupBox);
     m_formula->addItem(QStringLiteral("张建海系列公式"), 1);
@@ -448,6 +464,8 @@ void CaveReinforcementFieldPage::updateModeUi()
     const bool conceptual = mode() == Mode::Conceptual;
     const bool useZhangFormula = m_formula->currentData().toInt() == 1;
 
+    if (m_overlapNoticeLabel)
+        m_form->setRowVisible(m_overlapNoticeLabel, existingBars || conceptual);
     m_form->setRowVisible(m_formula, existingBars);
     m_form->setRowVisible(m_actualStiffness, existingBars && useZhangFormula);
     m_form->setRowVisible(m_indraratnaStiffnessCorrection, existingBars && !useZhangFormula);
@@ -571,8 +589,21 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
                 *errorMessage = QStringLiteral("锚索作用深度不能小于锚杆作用深度。");
             return false;
         }
+        auto facePoints = vtkSmartPointer<vtkPoints>::New();
+        facePoints->SetNumberOfPoints(static_cast<vtkIdType>(excavationFaces.size()));
+        for (int i = 0; i < excavationFaces.size(); ++i)
+            facePoints->SetPoint(i, excavationFaces.at(i).center.data());
+        auto facePoly = vtkSmartPointer<vtkPolyData>::New();
+        facePoly->SetPoints(facePoints);
+        auto faceLocator = vtkSmartPointer<vtkStaticPointLocator>::New();
+        faceLocator->SetDataSet(facePoly);
+        faceLocator->BuildLocator();
+
+        int processed = 0;
         for (FieldRow& row : rows)
         {
+            if ((++processed & 8191) == 0)
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
             row.alfa = {{1.0, 0.0, 0.0, 0.0, 0.0}};
             if (row.dimension != targetDimension || row.material == 1 || row.layer < 0)
                 continue;
@@ -580,18 +611,12 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
             if (excavationFlag == -1 || excavationFlag == 1)
                 continue;
 
-            double minimumDistanceSquared = std::numeric_limits<double>::max();
-            int nearestLayer = 0;
-            for (const ReinforcementFaceSample& face : excavationFaces)
-            {
-                const double value = distanceSquared(row.center, face.center);
-                if (value < minimumDistanceSquared)
-                {
-                    minimumDistanceSquared = value;
-                    nearestLayer = face.layer;
-                }
-            }
-            const double distance = std::sqrt(minimumDistanceSquared);
+            const vtkIdType nearestIdx = faceLocator->FindClosestPoint(row.center.data());
+            if (nearestIdx < 0 || nearestIdx >= excavationFaces.size())
+                continue;
+            const ReinforcementFaceSample& nearest = excavationFaces.at(static_cast<int>(nearestIdx));
+            const double distance = std::sqrt(distanceSquared(row.center, nearest.center));
+            const int nearestLayer = nearest.layer;
             if (distance <= m_barLength->value())
             {
                 row.alfa[0] = m_conceptStiffness->value();
@@ -615,7 +640,21 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
                 int material = 0;
                 int layer = -1;
                 double length = 0.0;
+                double spacing = 0.0;
+                double rowSpacing = 0.0;
+                double boundingDistance = 0.0;
+                double equivalentRadius = 0.0;
+                double influenceDistance = 0.0;
+                double diameter = 0.0;
+                double tensileStrength = 0.0;
+                double prestress = 0.0;
+                double barE = 0.0;
+                double barYield = 0.0;
+                int formulaTag = 4;
+                std::array<double, 3> minBound{};
+                std::array<double, 3> maxBound{};
             };
+            const int formula = m_formula->currentData().toInt();
             QVector<Bar> bars;
             for (const FieldRow& row : rows)
             {
@@ -636,8 +675,37 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
                 grid->GetPoint(cell->GetPointId(1), xyz);
                 std::copy(xyz, xyz + 3, bar.b.begin());
                 bar.length = std::sqrt(distanceSquared(bar.a, bar.b));
-                if (bar.length > 1.0e-12)
-                    bars.push_back(bar);
+                if (bar.length <= 1.0e-12)
+                    continue;
+                bar.spacing = materialValue(imat, bar.material, 38);
+                bar.rowSpacing = materialValue(imat, bar.material, 37);
+                if (bar.spacing > 0.0 && bar.rowSpacing > 0.0 &&
+                    bar.spacing <= 9.9 && bar.rowSpacing <= 9.9)
+                {
+                    bar.boundingDistance = qMax(bar.spacing, bar.rowSpacing);
+                    bar.equivalentRadius = std::sqrt(bar.spacing * bar.rowSpacing / kPi);
+                    bar.influenceDistance = qMin(0.5 * bar.length, bar.boundingDistance);
+                    bar.diameter = std::sqrt(4.0 * configuredArea / kPi);
+                    bar.tensileStrength = materialValue(imat, bar.material, 92);
+                    bar.prestress =
+                        materialValue(imat, bar.material, 93) * materialValue(imat, bar.material, 89);
+                    bar.barE = materialValue(imat, bar.material, 2);
+                    bar.barYield = materialValue(imat, bar.material, 12);
+                    bar.formulaTag = 4;
+                    if (formula == 1)
+                    {
+                        if (bar.prestress < 0.01)
+                            bar.formulaTag = 1;
+                        else
+                            bar.formulaTag = bar.tensileStrength < 390.0e6 ? 3 : 2;
+                    }
+                    for (int axis = 0; axis < 3; ++axis)
+                    {
+                        bar.minBound[axis] = qMin(bar.a[axis], bar.b[axis]) - bar.boundingDistance;
+                        bar.maxBound[axis] = qMax(bar.a[axis], bar.b[axis]) + bar.boundingDistance;
+                    }
+                }
+                bars.push_back(bar);
             }
             if (bars.isEmpty())
             {
@@ -645,14 +713,67 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
                     *errorMessage = QStringLiteral("当前网格中没有已配置杆材料的一维杆单元。请先布置杆单元并完成杆材料设置。");
                 return false;
             }
-            const int formula = m_formula->currentData().toInt();
+
+            // 建立 3D 体素空间哈希索引，避免实体单元 × 杆单元 O(N×M) 全量遍历阻塞界面线程。
+            constexpr double kVoxelSize = 5.0;
+            struct VoxelKey
+            {
+                int x = 0;
+                int y = 0;
+                int z = 0;
+                bool operator==(const VoxelKey& o) const
+                {
+                    return x == o.x && y == o.y && z == o.z;
+                }
+            };
+            auto hashVoxel = [](const VoxelKey& k) -> size_t
+            {
+                const size_t h1 = std::hash<int>{}(k.x);
+                const size_t h2 = std::hash<int>{}(k.y);
+                const size_t h3 = std::hash<int>{}(k.z);
+                return h1 ^ (h2 * 2654435761u) ^ (h3 * 40503u);
+            };
+            std::unordered_map<VoxelKey, QVector<int>, decltype(hashVoxel)> barGrid(
+                static_cast<size_t>(bars.size()) * 4 + 64, hashVoxel);
+            for (int barIdx = 0; barIdx < bars.size(); ++barIdx)
+            {
+                const Bar& bar = bars.at(barIdx);
+                if (bar.boundingDistance <= 0.0)
+                    continue;
+                const int ix0 = static_cast<int>(std::floor(bar.minBound[0] / kVoxelSize));
+                const int ix1 = static_cast<int>(std::floor(bar.maxBound[0] / kVoxelSize));
+                const int iy0 = static_cast<int>(std::floor(bar.minBound[1] / kVoxelSize));
+                const int iy1 = static_cast<int>(std::floor(bar.maxBound[1] / kVoxelSize));
+                const int iz0 = static_cast<int>(std::floor(bar.minBound[2] / kVoxelSize));
+                const int iz1 = static_cast<int>(std::floor(bar.maxBound[2] / kVoxelSize));
+                for (int ix = ix0; ix <= ix1; ++ix)
+                {
+                    for (int iy = iy0; iy <= iy1; ++iy)
+                    {
+                        for (int iz = iz0; iz <= iz1; ++iz)
+                            barGrid[VoxelKey{ix, iy, iz}].push_back(barIdx);
+                    }
+                }
+            }
+
+            int processed = 0;
             for (FieldRow& row : rows)
             {
+                if ((++processed & 8191) == 0)
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                 if (row.dimension != targetDimension || row.material == 1 || row.layer < 0)
                     continue;
                 const int excavationFlag = static_cast<int>(materialValue(imat, row.material, 100));
                 if (excavationFlag == -1 || excavationFlag == 1)
                     continue;
+                const VoxelKey cellVoxel{
+                    static_cast<int>(std::floor(row.center[0] / kVoxelSize)),
+                    static_cast<int>(std::floor(row.center[1] / kVoxelSize)),
+                    static_cast<int>(std::floor(row.center[2] / kVoxelSize))};
+                const auto bucketIt = barGrid.find(cellVoxel);
+                if (bucketIt == barGrid.end())
+                    continue;
+
                 const double rockE = materialValue(imat, row.material, 2);
                 const double rockC = materialValue(imat, row.material, 12);
                 const double rockPhi = materialValue(imat, row.material, 11);
@@ -663,56 +784,27 @@ bool CaveReinforcementFieldPage::exportFieldFiles(
                 double maximumStiffnessRatio = 1.0;
                 double nearestDistance = std::numeric_limits<double>::max();
                 int nearestLayer = -1000;
-                for (const Bar& bar : bars)
+                for (int barIdx : bucketIt->second)
                 {
-                    const double spacing = materialValue(imat, bar.material, 38);
-                    const double rowSpacing = materialValue(imat, bar.material, 37);
-                    if (spacing <= 0.0 || rowSpacing <= 0.0 || spacing > 9.9 || rowSpacing > 9.9)
-                        continue;
-                    const double equivalentRadius = std::sqrt(spacing * rowSpacing / kPi);
-                    const double boundingDistance = qMax(spacing, rowSpacing);
-                    bool outsideBounds = false;
-                    for (int axis = 0; axis < 3; ++axis)
-                    {
-                        if (row.center[axis] < qMin(bar.a[axis], bar.b[axis]) - boundingDistance
-                            || row.center[axis] > qMax(bar.a[axis], bar.b[axis]) + boundingDistance)
-                        {
-                            outsideBounds = true;
-                            break;
-                        }
-                    }
-                    if (outsideBounds)
+                    const Bar& bar = bars.at(barIdx);
+                    if (row.center[0] < bar.minBound[0] || row.center[0] > bar.maxBound[0] ||
+                        row.center[1] < bar.minBound[1] || row.center[1] > bar.maxBound[1] ||
+                        row.center[2] < bar.minBound[2] || row.center[2] > bar.maxBound[2])
                         continue;
                     bool within = false;
                     const double distance = pointSegmentDistance(
-                        row.center, bar.a, bar.b, 0.5 * equivalentRadius, &within);
-                    const double influenceDistance = qMin(0.5 * bar.length,
-                                                          qMax(spacing, rowSpacing));
-                    if (!within || distance >= influenceDistance)
+                        row.center, bar.a, bar.b, 0.5 * bar.equivalentRadius, &within);
+                    if (!within || distance >= bar.influenceDistance)
                         continue;
 
-                    const double barArea = materialValue(imat, bar.material, 8);
-                    const double diameter = std::sqrt(4.0 * barArea / kPi);
-                    const double tensileStrength = materialValue(imat, bar.material, 92);
-                    const double prestress = materialValue(imat, bar.material, 93)
-                                             * materialValue(imat, bar.material, 89);
-                    int tag = 4;
-                    if (formula == 1)
-                    {
-                        if (prestress < 0.01)
-                            tag = 1;
-                        else
-                            tag = tensileStrength < 390.0e6 ? 3 : 2;
-                    }
                     FormulaResult result;
                     if (!reinforcementFormula(
-                            tag, rockE, rockC, rockPhi, diameter,
-                            materialValue(imat, bar.material, 2),
-                            materialValue(imat, bar.material, 12), spacing, rowSpacing,
-                            3.5, prestress, &result))
+                            bar.formulaTag, rockE, rockC, rockPhi, bar.diameter,
+                            bar.barE, bar.barYield, bar.spacing, bar.rowSpacing,
+                            3.5, bar.prestress, &result))
                         continue;
                     reinforced = true;
-                    const int index = qBound(1, tag, 4) - 1;
+                    const int index = qBound(1, bar.formulaTag, 4) - 1;
                     maxC[index] = qMax(maxC[index], result.deltaC);
                     maxPhi[index] = qMax(maxPhi[index], result.deltaPhi);
                     maxPressure[index] = qMax(maxPressure[index], result.deltaPressure);

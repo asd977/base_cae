@@ -879,6 +879,12 @@ MaterialEntryWidget::~MaterialEntryWidget()
 void MaterialEntryWidget::beforeLoad()
 {
     m_beforeUnloadHandled = false;
+    m_viewPickEnabled = false;
+    if (m_viewPickCheck && m_viewPickCheck->isChecked())
+    {
+        const QSignalBlocker blocker(m_viewPickCheck);
+        m_viewPickCheck->setChecked(false);
+    }
     refreshMotherRockOptions();
     if (m_materialManager)
     {
@@ -938,8 +944,16 @@ void MaterialEntryWidget::beforeUnload()
     pm.setPreviewDomain(getPageType(), m_uuid, DomainKey{});
     pm.setPreDeleteDomain(getPageType(), m_uuid, DomainKey{});
     pm.clearDomainSelection(getPageType(), m_uuid);
+    pm.setClickPickEnabled(getPageType(), m_uuid, false);
+    pm.setBoxSelectEnabled(getPageType(), m_uuid, false);
     pm.deactivate(getPageType(), m_uuid, PickMode::Domain);
 
+    m_viewPickEnabled = false;
+    if (m_viewPickCheck && m_viewPickCheck->isChecked())
+    {
+        const QSignalBlocker blocker(m_viewPickCheck);
+        m_viewPickCheck->setChecked(false);
+    }
     m_pickInteractionReady = false;
 
     if (m_materialManager)

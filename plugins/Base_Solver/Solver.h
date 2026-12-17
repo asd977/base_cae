@@ -73,6 +73,8 @@ class Solver : public QObject, public SolverService
     void connectCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const;
     void refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const;
     void highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const;
+    void focusCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const;
+    void setCaveOverviewHideSurroundingRock(ProjectNode* analysisNode, bool hide) const;
     void clearCaveStageHighlight(bool renderNow = true) const;
     void ensureTreeSelectionObserver() const;
     void onTreeCurrentItemChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous);
@@ -130,13 +132,15 @@ class Solver : public QObject, public SolverService
                                    bool setCurrent) const;
     void addCaveCraneBeamAreaNode(ProjectNode* supportNode, bool setCurrent) const;
     void addCaveExcavationBodyNode(ProjectNode* supportNode, bool setCurrent) const;
+    void autoCreateCaveExcavationStagesFromLayers(ProjectNode* supportNode) const;
     void addCaveBlockPlaneNode(ProjectNode* blockNode, bool setCurrent) const;
     void addGeoStressSideFaceNode(ProjectNode* geostressNode, bool setCurrent) const;
     void addGeoStressMeasurePointNode(ProjectNode* geostressNode, bool setCurrent) const;
     void addGeoStressOuterForceNode(ProjectNode* geostressNode, bool setCurrent) const;
     GeoStressRegressionWidget::ExportPayload buildGeoStressPayload(ProjectNode* geostressNode) const;
     bool beginCommonCompute(ProjectNode* analysisNode, const QString& analysisType,
-                            const QMap<int, int>& damDynamicSourceMappings = {});
+                            const QMap<int, int>& damDynamicSourceMappings = {},
+                            bool deferInouseExport = false);
     ProjectNode* topLevelAnalysisNode(ProjectNode* node) const;
     QString analysisWorkspace(ProjectNode* node) const;
     bool prepareAnalysisWorkspace(ProjectNode* node, bool caveBlock, QString* workspaceDir,
@@ -176,6 +180,7 @@ class Solver : public QObject, public SolverService
     QPointer<QWidget> m_activeComputeWidget;
     bool m_solverFinishedNotified{false};
     QString m_solverFailureDetail;
+    QString m_solverStdoutBuffer;
     bool m_solverErrorOutputSeen=false;
     qint64 m_solverStartedAtMs{0};
     QString m_seepageContinuationUuid;
@@ -195,6 +200,25 @@ class Solver : public QObject, public SolverService
     mutable QPointer<CaveExcavationWidget> m_activeCaveOverviewPage;
     mutable QString m_activeCaveOverviewUuid;
     mutable QPointer<QTreeWidget> m_observedTree;
+    struct CaveOverviewContextBackup
+    {
+        bool active = false;
+        bool savedWhilePickDomainActive = false;
+        bool hasSurf = false;
+        double surfOpacity = 1.0;
+        double surfColor[3] = {0.78, 0.78, 0.78};
+        int surfEdgeVis = 1;
+        int surfScalarVis = 0;
+        int surfVisibility = 1;
+        bool hasLine = false;
+        double lineOpacity = 1.0;
+        int lineVisibility = 1;
+    };
+    mutable CaveOverviewContextBackup m_caveOverviewContext;
+    mutable bool m_caveHideSurroundingRock = false;
+    mutable int m_caveHighlightedStage = 0;
+    mutable double m_caveHighlightBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    mutable bool m_hasCaveHighlightBounds = false;
     bool exportInouseDatFile(const QSet<qint64>& excludedExcavatedCells = {});
     bool exportMaMaskDatFile();
     bool exportKetraceDatFile();

@@ -5,8 +5,10 @@
 #include <PublicVariables.h>
 #include <SolverFilePaths.h>
 #include <ServiceRegistry.h>
+#include <services/MaterialManagerService.h>
 #include <services/MeshModuleControllerService.h>
 #include <services/VisualWidgetService.h>
+#include "ExteriorBoundaryHelper.h"
 #include <struct/MeshMap.h>
 #include <vtkActor.h>
 #include <vtkCell.h>
@@ -310,9 +312,10 @@ MeshTagSet findBoundarySet(MeshModuleControllerService* meshSvc, const MeshTagKe
     return {};
 }
 
-EdgeRow makeEdgeRow(vtkDataArray* elemIdArr, vtkDataArray* nodeIdArr, vtkIdType cellId,
-                    vtkIdType pidA, vtkIdType pidB)
+EdgeRow makeEdgeRow(vtkUnstructuredGrid* grid, vtkCell* cell, vtkDataArray* elemIdArr,
+                    vtkDataArray* nodeIdArr, vtkIdType cellId, vtkIdType pidA, vtkIdType pidB)
 {
+    ExteriorBoundaryHelper::ensureOutwardEdgeOrientation(grid, cell, pidA, pidB);
     EdgeRow row;
     row.ke1 = elemIdArr ? int(elemIdArr->GetTuple1(cellId)) : int(cellId + 1);
     row.ke2 = 0;
@@ -321,22 +324,29 @@ EdgeRow makeEdgeRow(vtkDataArray* elemIdArr, vtkDataArray* nodeIdArr, vtkIdType 
     return row;
 }
 
-EdgeRow makeFaceRow(vtkDataArray* elemIdArr, vtkDataArray* nodeIdArr, vtkIdType cellId,
-                    vtkIdList* ids)
+EdgeRow makeFaceRow(vtkUnstructuredGrid* grid, vtkCell* cell, vtkDataArray* elemIdArr,
+                    vtkDataArray* nodeIdArr, vtkIdType cellId, vtkIdList* ids)
 {
     EdgeRow row;
     row.ke1 = elemIdArr ? int(elemIdArr->GetTuple1(cellId)) : int(cellId + 1);
     row.ke2 = 0;
 
     const int cornerCount = std::min<int>(ids ? ids->GetNumberOfIds() : 0, 4);
+    vtkIdType cornerPids[4] = {-1, -1, -1, -1};
+    for (int k = 0; k < cornerCount; ++k)
+        cornerPids[k] = ids->GetId(k);
+    // 校验三维单元面绕序，确保 Fortran TRAN3D 计算的法向严格朝向外侧，
+    // 从而 GEOSIIWL 施加 PL(1)=-PCON-PGROUT 时侧压始终压向岩体内部。
+    ExteriorBoundaryHelper::ensureOutwardFaceWinding(grid, cell, cornerPids, cornerCount);
+
     if (cornerCount >= 1)
-        row.jd1 = int(nodeIdArr->GetTuple1(ids->GetId(0)));
+        row.jd1 = int(nodeIdArr->GetTuple1(cornerPids[0]));
     if (cornerCount >= 2)
-        row.jd2 = int(nodeIdArr->GetTuple1(ids->GetId(1)));
+        row.jd2 = int(nodeIdArr->GetTuple1(cornerPids[1]));
     if (cornerCount >= 3)
-        row.jd3 = int(nodeIdArr->GetTuple1(ids->GetId(2)));
+        row.jd3 = int(nodeIdArr->GetTuple1(cornerPids[2]));
     if (cornerCount >= 4)
-        row.jd4 = int(nodeIdArr->GetTuple1(ids->GetId(3)));
+        row.jd4 = int(nodeIdArr->GetTuple1(cornerPids[3]));
     else if (cornerCount == 3)
     {
         // 旧 Fortran 的三维面文件固定读取 4 个面节点。
@@ -387,7 +397,7 @@ QVector<EdgeRow> collectRows(vtkUnstructuredGrid* grid, const QString& domain, c
             }
             if (!ids || ids->GetNumberOfIds() < 3)
                 continue;
-            rows.push_back(makeFaceRow(elemIdArr, nodeIdArr, cellId, ids));
+            rows.push_back(makeFaceRow(grid, cell, elemIdArr, nodeIdArr, cellId, ids));
         }
         else
         {
@@ -411,7 +421,7 @@ QVector<EdgeRow> collectRows(vtkUnstructuredGrid* grid, const QString& domain, c
                 a = ids->GetId(0);
                 b = ids->GetId(ids->GetNumberOfIds() - 1);
             }
-            rows.push_back(makeEdgeRow(elemIdArr, nodeIdArr, cellId, a, b));
+            rows.push_back(makeEdgeRow(grid, cell, elemIdArr, nodeIdArr, cellId, a, b));
         }
     }
     return rows;
@@ -429,8 +439,25 @@ GeoStressSideFacePage::GeoStressSideFacePage(QWidget* parent)
     ui->idirCombo->addItem("Y 方向", "2");
     ui->idirCombo->addItem("Z 方向", "3");
 
+    m_autoDetectButton = new QPushButton(QStringLiteral("自动识别侧立面"), ui->selectionGroup);
+    m_autoDetectButton->setObjectName(QStringLiteral("btnAutoDetectSideFace"));
+    m_autoDetectButton->setToolTip(
+        QStringLiteral("按模型外包面法向自动选中对应侧立面，并推断约束方向与顶部高程（支持手动微调）。"));
+    m_autoDetectStatusLabel = new QLabel(ui->selectionGroup);
+    m_autoDetectStatusLabel->setObjectName(QStringLiteral("labelAutoDetectSideFaceStatus"));
+    m_autoDetectStatusLabel->setWordWrap(true);
+    m_autoDetectStatusLabel->setProperty("secondary", true);
+    m_autoDetectStatusLabel->hide();
+    if (ui->selectionLayout)
+    {
+        ui->selectionLayout->addWidget(m_autoDetectButton);
+        ui->selectionLayout->addWidget(m_autoDetectStatusLabel);
+    }
+
     connect(ui->clearButton, &QPushButton::clicked, this, &GeoStressSideFacePage::onClearClicked);
     connect(ui->batchAddButton, &QPushButton::clicked, this, &GeoStressSideFacePage::onBatchAddClicked);
+    connect(m_autoDetectButton, &QPushButton::clicked, this,
+            &GeoStressSideFacePage::onAutoDetectClicked);
     connect(ui->pickEnableCheckBox, &QCheckBox::toggled, this,
             [this](bool on)
             {
@@ -450,9 +477,13 @@ GeoStressSideFacePage::GeoStressSideFacePage(QWidget* parent)
     m_pressurePreviewTimer->setInterval(80);
     connect(m_pressurePreviewTimer, &QTimer::timeout, this,
             &GeoStressSideFacePage::updatePressurePreview);
+    connect(ui->idirCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int) { refreshSelectionDiagnostic(); });
     connect(ui->heightSpinBox, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             [this](double)
             {
+                if (!m_loadingJson && !m_autoUpdatingFields)
+                    m_userEditedHeight = true;
                 syncHeightSliderFromSpinBox();
                 schedulePressurePreview();
             });
@@ -461,6 +492,7 @@ GeoStressSideFacePage::GeoStressSideFacePage(QWidget* parent)
             {
                 if (m_updatingHeightSlider)
                     return;
+                m_userEditedHeight = true;
                 const double ratio = value / 1000.0;
                 const double height = m_heightSliderMinimum
                                       + ratio * (m_heightSliderMaximum - m_heightSliderMinimum);
@@ -469,7 +501,12 @@ GeoStressSideFacePage::GeoStressSideFacePage(QWidget* parent)
                 m_updatingHeightSlider = false;
             });
     connect(ui->gamaSpinBox, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-            [this](double) { schedulePressurePreview(); });
+            [this](double)
+            {
+                if (!m_loadingJson && !m_autoUpdatingFields)
+                    m_userEditedGama = true;
+                schedulePressurePreview();
+            });
     connect(ui->pgroutSpinBox, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             [this](double) { schedulePressurePreview(); });
     connect(ui->showPreviewCheckBox, &QCheckBox::toggled, this,
@@ -502,6 +539,7 @@ GeoStressSideFacePage::GeoStressSideFacePage(QWidget* parent)
                     && mode == currentPickMode())
                 {
                     updateHeightSliderRange();
+                    refreshSelectionDiagnostic();
                     schedulePressurePreview();
                 }
             });
@@ -543,7 +581,9 @@ void GeoStressSideFacePage::beforeLoad()
         ui->pickEnableCheckBox->setChecked(false);
     picker.setClickPickEnabled(pickDomain(), m_uuid, false);
     refreshGroupCombo();
+    applyDefaultRockDensityIfUnedited();
     updateHeightSliderRange();
+    refreshSelectionDiagnostic();
     restoreSelectedBoundaryHighlight();
     schedulePressurePreview();
     // 工程首次打开时，后续的页面/选择状态恢复可能再次刷新选中面的红色高亮。
@@ -590,14 +630,23 @@ QJsonObject GeoStressSideFacePage::saveJson()
 
 void GeoStressSideFacePage::loadJson(const QJsonObject& obj)
 {
+    m_loadingJson = true;
     setFaceIndex(obj.value("face_index").toInt(m_faceIndex));
     {
         const int index = ui->idirCombo->findData(obj.value("idir").toString("1"));
         ui->idirCombo->setCurrentIndex(index >= 0 ? index : 0);
     }
-    ui->heightSpinBox->setValue(
-        jsonNumber(obj.value("height"), ui->heightSpinBox->value()));
-    ui->gamaSpinBox->setValue(jsonNumber(obj.value("gama"), ui->gamaSpinBox->value()));
+    if (obj.contains("height"))
+    {
+        ui->heightSpinBox->setValue(
+            jsonNumber(obj.value("height"), ui->heightSpinBox->value()));
+        m_userEditedHeight = true;
+    }
+    if (obj.contains("gama"))
+    {
+        ui->gamaSpinBox->setValue(jsonNumber(obj.value("gama"), ui->gamaSpinBox->value()));
+        m_userEditedGama = true;
+    }
     ui->pgroutSpinBox->setValue(
         jsonNumber(obj.value("pgrout"), ui->pgroutSpinBox->value()));
     ui->showPreviewCheckBox->setChecked(obj.value("show_preview").toBool(true));
@@ -618,6 +667,8 @@ void GeoStressSideFacePage::loadJson(const QJsonObject& obj)
                                                 fromJson(obj.value("picked_faces").toArray()),
                                                 true);
     updateHeightSliderRange();
+    m_loadingJson = false;
+    refreshSelectionDiagnostic();
 }
 
 QString GeoStressSideFacePage::faceFile() const
@@ -686,6 +737,32 @@ bool GeoStressSideFacePage::validatePressure(int verticalAxis, QString* errorMes
         vtkDataArray::SafeDownCast(grid->GetPointData()->GetArray("node_id"));
     if (rows.isEmpty() || !nodeIdArr)
         return fail(QStringLiteral("侧立面%1尚未选择有效网格边界。").arg(m_faceIndex));
+
+    const int idirValue = ui->idirCombo ? ui->idirCombo->currentData().toInt() : 1;
+    if (idirValue == verticalAxis)
+    {
+        return fail(QStringLiteral("侧立面%1的侧面约束方向不能与全局竖向轴相同，请选择水平方向。")
+                        .arg(m_faceIndex));
+    }
+    if (idirValue >= 1 && idirValue <= 3)
+    {
+        const bool faceMode = (currentPickMode() == PickMode::Face);
+        const QVector<vtkIdType> selectedKeys = PickManager::instance().getIdList(
+            pickDomain(), m_uuid, currentPickMode(), GridKind::Solid);
+        const auto opp = ExteriorBoundaryHelper::checkOppositeSidesAlongAxis(
+            grid, selectedKeys, faceMode, idirValue - 1);
+        if (opp.hasOppositeSides)
+        {
+            const QString axisLabel = idirValue == 1 ? QStringLiteral("X")
+                                    : idirValue == 2 ? QStringLiteral("Y")
+                                                     : QStringLiteral("Z");
+            return fail(QStringLiteral(
+                "侧立面%1同时选中了 ±%2 相对两侧立面。求解器计算该侧立面时会释放所选节点全部 %2 向约束，"
+                "将导致模型无支承而刚体发散。请仅保留其中单侧外立面（或点击“自动识别侧立面”重新选取）。")
+                .arg(m_faceIndex)
+                .arg(axisLabel));
+        }
+    }
 
     QHash<qint64, vtkIdType> pointByNodeId;
     pointByNodeId.reserve(int(grid->GetNumberOfPoints()));
@@ -820,6 +897,167 @@ void GeoStressSideFacePage::onClearClicked()
 {
     PickManager::instance().clearSelection(pickDomain(), m_uuid, currentPickMode());
     PickManager::instance().clearPreviewSelection(pickDomain(), m_uuid, currentPickMode());
+    m_showingOppositeWarning = false;
+    if (m_autoDetectStatusLabel)
+    {
+        m_autoDetectStatusLabel->setStyleSheet(QString());
+        m_autoDetectStatusLabel->hide();
+    }
+}
+
+void GeoStressSideFacePage::onAutoDetectClicked()
+{
+    auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!PickManager::instance().solidGrid())
+        PickManager::instance().updateStructure();
+    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid && meshSvc)
+        grid = meshSvc->getVtkUnstructuredGridSolid();
+    if (!grid || grid->GetNumberOfCells() <= 0)
+    {
+        if (m_autoDetectStatusLabel)
+        {
+            m_autoDetectStatusLabel->setText(QStringLiteral("请先导入或生成网格后再自动识别。"));
+            m_autoDetectStatusLabel->show();
+        }
+        return;
+    }
+
+    const bool faceMode = (currentPickMode() == PickMode::Face);
+    int vAxis = meshSvc ? (meshSvc->verticalAxis() - 1) : 1;
+    if (vAxis < 0 || vAxis > 2)
+        vAxis = 1;
+
+    int targetAxis = 0;
+    int targetSign = 1;
+    if (faceMode)
+    {
+        const int h1 = 0;
+        const int h2 = (vAxis == 2) ? 1 : 2;
+        switch (m_faceIndex)
+        {
+            case 1: targetAxis = h1; targetSign = 1; break;
+            case 2: targetAxis = h2; targetSign = 1; break;
+            case 3: targetAxis = h1; targetSign = -1; break;
+            case 4: targetAxis = h2; targetSign = -1; break;
+            default: targetAxis = h1; targetSign = 1; break;
+        }
+    }
+    else
+    {
+        targetAxis = 0;
+        targetSign = (m_faceIndex == 2 || m_faceIndex == 4) ? -1 : 1;
+    }
+
+    double bounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    grid->GetBounds(bounds);
+    const double maxSpan = std::max({bounds[1] - bounds[0], bounds[3] - bounds[2],
+                                     bounds[5] - bounds[4], 1.0});
+    const double axisSpan = std::max(bounds[2 * targetAxis + 1] - bounds[2 * targetAxis], 0.0);
+    const double extreme = targetSign > 0 ? bounds[2 * targetAxis + 1] : bounds[2 * targetAxis];
+    const double planeTol = std::max(axisSpan * 0.05, maxSpan * 1.0e-4);
+
+    const QVector<ExteriorBoundaryHelper::BoundaryElement> exterior =
+        ExteriorBoundaryHelper::collectExteriorElements(grid, faceMode);
+    QVector<vtkIdType> keys;
+    for (const auto& elem : exterior)
+    {
+        if (targetSign * elem.outwardNormal[targetAxis] > 0.85
+            && std::abs(elem.center[targetAxis] - extreme) <= planeTol)
+        {
+            keys.push_back(elem.key);
+        }
+    }
+    if (keys.isEmpty())
+    {
+        for (const auto& elem : exterior)
+        {
+            if (targetSign * elem.outwardNormal[targetAxis] > 0.70)
+                keys.push_back(elem.key);
+        }
+    }
+
+    const QString axisName = targetAxis == 0 ? QStringLiteral("X")
+                           : targetAxis == 1 ? QStringLiteral("Y")
+                                             : QStringLiteral("Z");
+    const QString dirLabel = QStringLiteral("%1%2")
+                                 .arg(targetSign > 0 ? QStringLiteral("+") : QStringLiteral("-"),
+                                      axisName);
+    if (keys.isEmpty())
+    {
+        if (m_autoDetectStatusLabel)
+        {
+            m_autoDetectStatusLabel->setText(
+                QStringLiteral("未识别到 %1 方向的规则外侧立面，请手动框选或点选。").arg(dirLabel));
+            m_autoDetectStatusLabel->show();
+        }
+        return;
+    }
+
+    // 主动点击自动识别时，刷新侧压高程为所识别侧立面的最高竖向坐标。
+    m_userEditedHeight = false;
+    PickManager& picker = PickManager::instance();
+    if (faceMode)
+        picker.setSelectedFaceKeys(pickDomain(), m_uuid, GridKind::Solid, keys, true);
+    else
+        picker.setSelectedEdgeKeys(pickDomain(), m_uuid, GridKind::Solid, keys, true);
+
+    if (m_autoDetectStatusLabel)
+    {
+        m_showingOppositeWarning = false;
+        m_autoDetectStatusLabel->setStyleSheet(QString());
+        m_autoDetectStatusLabel->setText(
+            QStringLiteral("已自动识别 %1 侧立面（共 %2 %3），并同步约束方向与顶部高程。")
+                .arg(dirLabel)
+                .arg(keys.size())
+                .arg(faceMode ? QStringLiteral("个网格面") : QStringLiteral("条网格边")));
+        m_autoDetectStatusLabel->show();
+    }
+}
+
+void GeoStressSideFacePage::refreshSelectionDiagnostic()
+{
+    if (!m_autoDetectStatusLabel)
+        return;
+
+    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid)
+    {
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            grid = meshSvc->getVtkUnstructuredGridSolid();
+    }
+    const bool faceMode = (currentPickMode() == PickMode::Face);
+    const QVector<vtkIdType> selectedKeys = PickManager::instance().getIdList(
+        pickDomain(), m_uuid, currentPickMode(), GridKind::Solid);
+    const int idirValue = ui->idirCombo ? ui->idirCombo->currentData().toInt() : 1;
+
+    if (grid && !selectedKeys.isEmpty() && idirValue >= 1 && idirValue <= 3)
+    {
+        const auto opp = ExteriorBoundaryHelper::checkOppositeSidesAlongAxis(
+            grid, selectedKeys, faceMode, idirValue - 1);
+        if (opp.hasOppositeSides)
+        {
+            const QString axisLabel = idirValue == 1 ? QStringLiteral("X")
+                                    : idirValue == 2 ? QStringLiteral("Y")
+                                                     : QStringLiteral("Z");
+            m_showingOppositeWarning = true;
+            m_autoDetectStatusLabel->setStyleSheet(QStringLiteral("color: #c26400;"));
+            m_autoDetectStatusLabel->setText(
+                QStringLiteral("警告：同时选中了 ±%1 相对两侧立面。计算时会释放该方向全部约束并引发刚体发散，"
+                               "每个侧立面请仅选择单侧外立面（可点击“自动识别侧立面”一键重选）。")
+                    .arg(axisLabel));
+            m_autoDetectStatusLabel->show();
+            return;
+        }
+    }
+
+    if (m_showingOppositeWarning)
+    {
+        m_showingOppositeWarning = false;
+        m_autoDetectStatusLabel->setStyleSheet(QString());
+        m_autoDetectStatusLabel->clear();
+        m_autoDetectStatusLabel->hide();
+    }
 }
 
 void GeoStressSideFacePage::onBatchAddClicked()
@@ -943,6 +1181,8 @@ void GeoStressSideFacePage::updateHeightSliderRange()
     // 页面激活时已经同步过 PickManager。这里不能再次调用 updateStructure()：
     // updateStructure() 会调用 restoreFaceColoring()，从而把当前选面高亮清掉。
     vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid && meshService)
+        grid = meshService->getVtkUnstructuredGridSolid();
     if (!meshService || !grid || grid->GetNumberOfPoints() <= 0)
     {
         ui->heightSlider->setEnabled(false);
@@ -1007,19 +1247,31 @@ void GeoStressSideFacePage::updateHeightSliderRange()
         }
     }
 
-    if (selectedMinimum <= selectedMaximum)
+    const bool hasSelection = (selectedMinimum <= selectedMaximum);
+    if (hasSelection)
     {
         minimum = selectedMinimum;
         maximum = selectedMaximum;
     }
 
+    applyAutoInferredParameters(selectedMaximum, hasSelection);
+
     const double gridSpan = std::max(gridBounds[2 * verticalAxis + 1]
                                          - gridBounds[2 * verticalAxis],
                                      1.0e-6);
     const double selectedSpan = std::max(maximum - minimum, 0.0);
-    const double padding = std::max(selectedSpan * 0.08, gridSpan * 0.015);
-    m_heightSliderMinimum = minimum - padding;
-    m_heightSliderMaximum = maximum + padding;
+    const double bottomPadding = std::max(selectedSpan * 0.10, gridSpan * 0.05);
+    const double topPadding = std::max(selectedSpan * 0.50, gridSpan * 0.50);
+    m_heightSliderMinimum = minimum - bottomPadding;
+    m_heightSliderMaximum = maximum + topPadding;
+    if (ui->heightSpinBox && std::isfinite(ui->heightSpinBox->value()))
+    {
+        const double currentVal = ui->heightSpinBox->value();
+        if (currentVal < m_heightSliderMinimum)
+            m_heightSliderMinimum = currentVal - std::max(gridSpan * 0.20, 10.0);
+        if (currentVal > m_heightSliderMaximum)
+            m_heightSliderMaximum = currentVal + std::max(gridSpan * 0.20, 10.0);
+    }
     if (!(m_heightSliderMaximum > m_heightSliderMinimum))
         m_heightSliderMaximum = m_heightSliderMinimum + 1.0;
 
@@ -1027,15 +1279,89 @@ void GeoStressSideFacePage::updateHeightSliderRange()
     syncHeightSliderFromSpinBox();
 }
 
+void GeoStressSideFacePage::applyAutoInferredParameters(double selectedMaxVertical,
+                                                        bool hasSelection)
+{
+    if (m_loadingJson || !hasSelection)
+        return;
+
+    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid)
+    {
+        if (auto* meshSvc = ServiceRegistry::instance().getService<MeshModuleControllerService>())
+            grid = meshSvc->getVtkUnstructuredGridSolid();
+    }
+    const bool faceMode = (currentPickMode() == PickMode::Face);
+    const QVector<vtkIdType> selectedKeys = PickManager::instance().getIdList(
+        pickDomain(), m_uuid, currentPickMode(), GridKind::Solid);
+    if (grid && !selectedKeys.isEmpty())
+    {
+        const int dominantAxis =
+            ExteriorBoundaryHelper::inferDominantNormalAxis(grid, selectedKeys, faceMode);
+        if (dominantAxis >= 1 && dominantAxis <= 3 && ui->idirCombo)
+        {
+            const int idx = ui->idirCombo->findData(QString::number(dominantAxis));
+            if (idx >= 0 && ui->idirCombo->currentIndex() != idx)
+            {
+                const QSignalBlocker blocker(ui->idirCombo);
+                ui->idirCombo->setCurrentIndex(idx);
+            }
+        }
+    }
+
+    if (!m_userEditedHeight && std::isfinite(selectedMaxVertical) && ui->heightSpinBox)
+    {
+        m_autoUpdatingFields = true;
+        ui->heightSpinBox->setValue(selectedMaxVertical);
+        m_autoUpdatingFields = false;
+    }
+}
+
+void GeoStressSideFacePage::applyDefaultRockDensityIfUnedited()
+{
+    if (m_loadingJson || m_userEditedGama || !ui->gamaSpinBox)
+        return;
+    auto* matSvc = ServiceRegistry::instance().getService<MaterialManagerService>();
+    if (!matSvc)
+        return;
+
+    const QMap<int, RockMaterialInfo> infos = matSvc->rockMaterialInfos();
+    double sum = 0.0;
+    int count = 0;
+    for (auto it = infos.cbegin(); it != infos.cend(); ++it)
+    {
+        const RockMaterialInfo& info = it.value();
+        if (info.hasExcavationState && info.excavationState != 0)
+            continue;
+        if (info.densityKgPerM3 > 100.0 && std::isfinite(info.densityKgPerM3))
+        {
+            sum += info.densityKgPerM3;
+            ++count;
+        }
+    }
+    if (count > 0)
+    {
+        m_autoUpdatingFields = true;
+        ui->gamaSpinBox->setValue(sum / count);
+        m_autoUpdatingFields = false;
+    }
+}
+
 void GeoStressSideFacePage::syncHeightSliderFromSpinBox()
 {
-    if (!ui->heightSlider || m_updatingHeightSlider
+    if (!ui->heightSlider || !ui->heightSpinBox || m_updatingHeightSlider
         || !(m_heightSliderMaximum > m_heightSliderMinimum))
         return;
 
+    const double val = ui->heightSpinBox->value();
+    const double span = m_heightSliderMaximum - m_heightSliderMinimum;
+    if (val > m_heightSliderMaximum)
+        m_heightSliderMaximum = val + std::max(span * 0.20, 10.0);
+    else if (val < m_heightSliderMinimum)
+        m_heightSliderMinimum = val - std::max(span * 0.20, 10.0);
+
     const double ratio = std::clamp(
-        (ui->heightSpinBox->value() - m_heightSliderMinimum)
-            / (m_heightSliderMaximum - m_heightSliderMinimum),
+        (val - m_heightSliderMinimum) / (m_heightSliderMaximum - m_heightSliderMinimum),
         0.0, 1.0);
     m_updatingHeightSlider = true;
     const QSignalBlocker blocker(ui->heightSlider);

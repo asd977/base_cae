@@ -719,10 +719,13 @@ bool MaterialManager::saveProject()
     root.insert(QStringLiteral("models"), modelArray);
 
     QJsonArray addedEntryArray;
-    const QList<QString> addedIds = m_addedEntryIds.values();
-    for (const QString& id : addedIds)
+    for (const auto& model : std::as_const(m_models))
     {
-        addedEntryArray.append(id);
+        for (const auto& entry : std::as_const(model.materials))
+        {
+            if (m_addedEntryIds.contains(entry.id))
+                addedEntryArray.append(entry.id);
+        }
     }
     root.insert(QStringLiteral("added_entry_ids"), addedEntryArray);
 
@@ -2087,69 +2090,72 @@ void MaterialManager::rebuildProjectTree()
     QSet<QString> activeModelKeys;
     QSet<QString> validEntries;
 
-    for (const QString& entryId : std::as_const(m_addedEntryIds))
+    // 必须按 m_models -> model.materials 的稳定顺序重建材料树，避免 QSet 随机哈希种子导致每次打开工程节点顺序乱跳。
+    for (MaterialModel& modelRef : m_models)
     {
-        MaterialModel* model = nullptr;
-        MaterialEntry* entry = findEntry(entryId, &model);
-        if (!entry || !model)
+        MaterialModel* model = &modelRef;
+        for (MaterialEntry& entryRef : model->materials)
         {
-            continue;
-        }
-        validEntries.insert(entryId);
-        activeModelKeys.insert(model->key);
+            const QString& entryId = entryRef.id;
+            if (!m_addedEntryIds.contains(entryId))
+                continue;
+            MaterialEntry* entry = &entryRef;
+            validEntries.insert(entryId);
+            activeModelKeys.insert(model->key);
 
-        ProjectNode* modelItem = m_modelItems.value(model->key, nullptr);
-        if (!modelItem)
-        {
-            auto* modelWidget = new MaterialModelWidget(this);
-            modelItem =
-                new ProjectNode(model->displayName, QUuid::createUuid().toString(), modelWidget);
-            modelItem->setData(0, ProjectNode::RoleUuid, modelItem->getUuid());
-            modelItem->setData(0, ProjectNode::RoleModule, QString("Material"));
-            modelItem->setData(0, ProjectNode::RoleKind, QString("MaterialModel"));
-            m_modelWidgets.insert(model->key, modelWidget);
-            m_modelItems.insert(model->key, modelItem);
-            m_rootItem->addChild(modelItem);
-        }
-        modelItem->setText(0, model->displayName);
-        if (m_modelWidgets.contains(model->key))
-        {
-            m_modelWidgets[model->key]->setModel(*model);
-        }
-
-        ProjectNode* entryItem = m_entryItems.value(entryId, nullptr);
-        bool entryCreated = false;
-        if (!entryItem)
-        {
-            auto* entryWidget = new MaterialEntryWidget(this);
-            entryWidget->setEntry(model->key, entryId);
-            entryItem = new ProjectNode(entry->name, entryId, entryWidget);
-            entryItem->setData(0, ProjectNode::RoleUuid, entryId);
-            entryItem->setData(0, ProjectNode::RoleModule, QString("Material"));
-            entryItem->setData(0, ProjectNode::RoleKind, QString("MaterialEntry"));
-            m_entryWidgets.insert(entryId, entryWidget);
-            m_entryItems.insert(entryId, entryItem);
-            modelItem->addChild(entryItem);
-            entryCreated = true;
-        }
-        else if (model->key != QStringLiteral("huangjinping_underground_plant") &&
-                 entryItem->parent() != modelItem)
-        {
-            if (auto* oldParent = entryItem->parent())
+            ProjectNode* modelItem = m_modelItems.value(model->key, nullptr);
+            if (!modelItem)
             {
-                oldParent->removeChild(entryItem);
+                auto* modelWidget = new MaterialModelWidget(this);
+                modelItem =
+                    new ProjectNode(model->displayName, QUuid::createUuid().toString(), modelWidget);
+                modelItem->setData(0, ProjectNode::RoleUuid, modelItem->getUuid());
+                modelItem->setData(0, ProjectNode::RoleModule, QString("Material"));
+                modelItem->setData(0, ProjectNode::RoleKind, QString("MaterialModel"));
+                m_modelWidgets.insert(model->key, modelWidget);
+                m_modelItems.insert(model->key, modelItem);
+                m_rootItem->addChild(modelItem);
             }
-            modelItem->addChild(entryItem);
-        }
-        else if (!entryItem->parent())
-        {
-            modelItem->addChild(entryItem);
-        }
-        entryItem->setText(0, formatEntryTreeLabel(model, entry));
-        entryItem->setName(entry->name);
-        if (!entryCreated && m_entryWidgets.contains(entryId))
-        {
-            m_entryWidgets[entryId]->setEntry(model->key, entryId);
+            modelItem->setText(0, model->displayName);
+            if (m_modelWidgets.contains(model->key))
+            {
+                m_modelWidgets[model->key]->setModel(*model);
+            }
+
+            ProjectNode* entryItem = m_entryItems.value(entryId, nullptr);
+            bool entryCreated = false;
+            if (!entryItem)
+            {
+                auto* entryWidget = new MaterialEntryWidget(this);
+                entryWidget->setEntry(model->key, entryId);
+                entryItem = new ProjectNode(entry->name, entryId, entryWidget);
+                entryItem->setData(0, ProjectNode::RoleUuid, entryId);
+                entryItem->setData(0, ProjectNode::RoleModule, QString("Material"));
+                entryItem->setData(0, ProjectNode::RoleKind, QString("MaterialEntry"));
+                m_entryWidgets.insert(entryId, entryWidget);
+                m_entryItems.insert(entryId, entryItem);
+                modelItem->addChild(entryItem);
+                entryCreated = true;
+            }
+            else if (model->key != QStringLiteral("huangjinping_underground_plant") &&
+                     entryItem->parent() != modelItem)
+            {
+                if (auto* oldParent = entryItem->parent())
+                {
+                    oldParent->removeChild(entryItem);
+                }
+                modelItem->addChild(entryItem);
+            }
+            else if (!entryItem->parent())
+            {
+                modelItem->addChild(entryItem);
+            }
+            entryItem->setText(0, formatEntryTreeLabel(model, entry));
+            entryItem->setName(entry->name);
+            if (!entryCreated && m_entryWidgets.contains(entryId))
+            {
+                m_entryWidgets[entryId]->setEntry(model->key, entryId);
+            }
         }
     }
 
@@ -2416,6 +2422,23 @@ QMap<int, RockMaterialInfo> MaterialManager::rockMaterialInfos() const
                 : 0;
             const double eGpa =
                 entry.properties.value(QStringLiteral("变形模量E（GPa）")).toDouble();
+            auto parseDensityKgPerM3 = [&entry]() -> double
+            {
+                const QStringList keys = {
+                    QStringLiteral("容重t/m3"),
+                    QStringLiteral("天然容重(t/m3)"),
+                    QStringLiteral("干容重(t/m3)")
+                };
+                for (const QString& key : keys)
+                {
+                    bool ok = false;
+                    const double tm3 = entry.properties.value(key).trimmed().toDouble(&ok);
+                    if (ok && std::isfinite(tm3) && tm3 > 0.0)
+                        return tm3 * 1000.0;
+                }
+                return 0.0;
+            };
+            const double densityKgPerM3 = parseDensityKgPerM3();
 
             for (int matype : entry.appliedMatypes)
             {
@@ -2431,6 +2454,7 @@ QMap<int, RockMaterialInfo> MaterialManager::rockMaterialInfos() const
                 info.hasExcavationState = isRockExcavation;
                 info.motherMatype = (oriOk && isComputableMatype(ori)) ? ori : matype;
                 info.modulusGpa = eGpa;
+                info.densityKgPerM3 = densityKgPerM3;
                 result.insert(matype, info);
             }
         }

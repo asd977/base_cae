@@ -952,31 +952,95 @@ int main(int argc, char** argv)
                   "Bottom log-tab caveStageOverviewPanel shown when CaveExcavationAnalysis is selected");
             check(overviewTable && overviewTable->columnCount() == 5 && overviewTable->rowCount() >= 1,
                   "Bottom log-tab caveStageOverviewTable populated with 5 columns");
-            // 单击首行触发高亮，并可用“清除高亮”复位
+            // 单击首行触发高亮，并验证“定位”“隐藏围岩”“清除高亮”联动复位
+            auto* hideRockChk =
+                overviewPanel->findChild<QCheckBox*>(QStringLiteral("checkHideSurroundingRock"));
+            auto* focusBtn =
+                overviewPanel->findChild<QPushButton*>(QStringLiteral("btnFocusCaveStage"));
+            auto* clearBtn =
+                overviewPanel->findChild<QPushButton*>(QStringLiteral("btnClearCaveHighlight"));
+            check(hideRockChk && !hideRockChk->isChecked(),
+                  "checkHideSurroundingRock present and initially unchecked");
+            check(focusBtn && !focusBtn->isEnabled(),
+                  "btnFocusCaveStage present and initially disabled");
+            check(clearBtn && !clearBtn->isEnabled(),
+                  "btnClearCaveHighlight present and initially disabled");
+
             const int beforeRow = overviewTable->currentRow();
             overviewTable->setCurrentCell(0, 0);
             app.processEvents();
-            auto* clearBtn = overviewPanel->findChild<QPushButton*>(QStringLiteral("btnClearCaveHighlight"));
-            check(clearBtn && clearBtn->isEnabled(),
-                  QStringLiteral("Selecting a stage row enables clear highlight button (beforeRow=%1 afterRow=%2 rows=%3)")
+            check(clearBtn->isEnabled() && focusBtn->isEnabled(),
+                  QStringLiteral("Selecting a stage row enables focus & clear buttons (beforeRow=%1 afterRow=%2 rows=%3)")
                       .arg(beforeRow)
                       .arg(overviewTable->currentRow())
                       .arg(overviewTable->rowCount()));
+            hideRockChk->setChecked(true);
+            app.processEvents();
+            check(hideRockChk->isChecked() && focusBtn->isEnabled() && clearBtn->isEnabled(),
+                  "Checking hide-surrounding-rock keeps focus & clear controls enabled");
             clearBtn->click();
             app.processEvents();
-            check(!clearBtn->isEnabled(), "Clearing highlight disables clear highlight button");
+            check(!clearBtn->isEnabled() && !focusBtn->isEnabled() && !hideRockChk->isChecked(),
+                  "Clearing highlight resets selection, disables focus/clear buttons and unchecks hide-surrounding-rock");
 
-            // 切回原岩（0）-> 节点退回模型顶层且母岩下拉框重新隐藏，同时离开洞室分析时底部总览自动隐藏
+            // 仅勾选“隐藏围岩”（未选施工级）时也允许定位/清除，且离开洞室分析时自动复位
+            hideRockChk->setChecked(true);
+            app.processEvents();
+            check(focusBtn->isEnabled() && clearBtn->isEnabled(),
+                  "Hide-surrounding-rock without stage selection enables cavern focus & clear");
+
+            // 切回原岩（0）-> 节点退回模型顶层且母岩下拉框重新隐藏，同时离开洞室分析时底部总览自动隐藏并复位隐藏围岩
             tree->setCurrentItem(derivedNode);
             app.processEvents();
             check(!uiFrame->isWidgetVisible(overviewPanel),
                   "Bottom log-tab caveStageOverviewPanel hides when leaving CaveExcavationAnalysis");
+            check(!hideRockChk->isChecked(),
+                  "Leaving CaveExcavationAnalysis resets hide-surrounding-rock checkbox");
             stateCombo->setCurrentIndex(stateCombo->findData(QStringLiteral("0")));
             app.processEvents();
             check(derivedNode->parent() == modelNode,
                   "Resetting to ordinary rock moves node back to model top level");
             check(!motherCombo->isVisibleTo(derivedPage),
                   "motherRockCombo hidden again for ordinary rock");
+
+            // 验证材料树在保存并重新加载工程后节点顺序 100% 稳定，不受 QSet 随机哈希影响
+            matSvc->addMaterialFromMenu(QStringLiteral("huangjinping_underground_plant"));
+            app.processEvents();
+            const QString modelTitle = modelNode->text(0);
+            QStringList namesBeforeReload;
+            for (int i = 0; i < modelNode->childCount(); ++i)
+                namesBeforeReload << modelNode->child(i)->text(0);
+            check(namesBeforeReload.size() >= 3, "Material model has multiple entries for order stability check");
+            check(matSvc->saveProject(), "Save material project before reload order check");
+            for (int reloadPass = 0; reloadPass < 2; ++reloadPass)
+            {
+                check(matSvc->loadProject(), "Reload material project for order stability check");
+                app.processEvents();
+                ProjectNode* reloadedModel = nullptr;
+                for (QTreeWidgetItemIterator it(tree); *it; ++it)
+                {
+                    if (auto* n = dynamic_cast<ProjectNode*>(*it);
+                        n && n->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("MaterialModel") &&
+                        n->text(0) == modelTitle)
+                    {
+                        reloadedModel = n;
+                        break;
+                    }
+                }
+                check(reloadedModel != nullptr,
+                      QStringLiteral("Reloaded material model node '%1' found").arg(modelTitle));
+                if (reloadedModel)
+                {
+                    QStringList namesAfterReload;
+                    for (int i = 0; i < reloadedModel->childCount(); ++i)
+                        namesAfterReload << reloadedModel->child(i)->text(0);
+                    check(namesAfterReload == namesBeforeReload,
+                          QStringLiteral("Material tree order remains identical across save/load pass %1 (before=%2 after=%3)")
+                              .arg(reloadPass + 1)
+                              .arg(namesBeforeReload.join(QStringLiteral(", ")),
+                                   namesAfterReload.join(QStringLiteral(", "))));
+                }
+            }
         }
 
         // 可选：输出三主题全套图标总览表与真实主界面截图供目视质检

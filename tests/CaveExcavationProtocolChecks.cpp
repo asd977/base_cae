@@ -1,4 +1,6 @@
 #include "plugins/Base_Solver/CaveExcavationProtocol.h"
+#include "plugins/Base_Solver/SolverLogFormatter.h"
+#include "plugins/Base_Solver/SolverMeshProtocol.h"
 #include <QCoreApplication>
 #include <QHash>
 #include <QRegularExpression>
@@ -74,6 +76,134 @@ int main(int argc, char** argv)
         require(CaveExcavationProtocol::dynamicStateSubdirectory(false,true,true,true,3,true)=="CASE01JACA/J03","final crane stage directory precedes dynamics");
         require(CaveExcavationProtocol::dynamicStateSubdirectory(true,true,true,true,2,true)=="CASE01LINE","lining is the last static task");
         require(CaveExcavationProtocol::dynamicStateSubdirectory(false,false,false,false,1,false)=="CASE01EALL","whole excavation result");
+
+        // Verify analysis-mode-aware solver log mapping (IAUTO=5/6/3/4/8 + strict HG != "已收敛")
+        {
+            using Mode = SolverLogFormatter::AnalysisMode;
+
+            // 1) IKEY.DAT PART 5~9 must never be mis-replaced as crane beam stage
+            const QString ichage1 = SolverLogFormatter::formatLine(
+                QStringLiteral("----ICHAGE1 :CHANGE OF ELEMENT ATTRIBUTES-------------------------------PART 5"),
+                Mode::GeoStress);
+            const QString ichage2 = SolverLogFormatter::formatLine(
+                QStringLiteral("----ICHAGE2 :INITIAL STRESS MODIFICATION -------------------------------PART 6"),
+                Mode::CaveExcavation);
+            const QString ichage4 = SolverLogFormatter::formatLine(
+                QStringLiteral("----ICHAGE4 :ROU MODIFICATION            -------------------------------PART 8"),
+                Mode::GeoStress);
+            const QString ichage5 = SolverLogFormatter::formatLine(
+                QStringLiteral("----ICHAGE5 :IBUCK MODIFICATION          -------------------------------PART 9"),
+                Mode::GeoStress);
+            require(ichage1 == QStringLiteral("修改单元属性（ICHAGE1）") &&
+                        ichage2 == QStringLiteral("修正初始应力（ICHAGE2）") &&
+                        ichage4 == QStringLiteral("修正材料密度（ICHAGE4）") &&
+                        ichage5 == QStringLiteral("修正材料本构类型（ICHAGE5）") &&
+                        !ichage1.contains(QStringLiteral("吊车梁")) &&
+                        !ichage2.contains(QStringLiteral("吊车梁")),
+                    "ICHAGE PART 5~9 mapped accurately without crane beam false positive");
+
+            // 2) Post-loop trace node output (ISTEP=NSTEP+1) must not look like entering load step 2
+            const QString traceLine = SolverLogFormatter::formatLine(
+                QStringLiteral("ISTEP=  2 jd=     1  UR=  1.2340E-03  -2.3450E-03   3.4560E-03"),
+                Mode::GeoStress);
+            require(traceLine.contains(QStringLiteral("追踪节点位移")) &&
+                        !traceLine.contains(QStringLiteral("当前荷载步")),
+                    "post-loop trace node ISTEP=2 must not be mapped as current load step");
+
+            // 3) CaveExcavation (IAUTO=5)
+            const QString caveIter = SolverLogFormatter::formatLine(
+                QStringLiteral("  ISTEP=   1 IT=   2 FS=1.0000 Fmax= 1.2345E+05 ER= 1.2345E-03 HG=1"),
+                Mode::CaveExcavation);
+            require(caveIter.contains(QStringLiteral("当前荷载步=1")) &&
+                        caveIter.contains(QStringLiteral("当前迭代次数=2")) &&
+                        caveIter.contains(QStringLiteral("最大屈服函数相关指标=1.2345E+05")) &&
+                        caveIter.contains(QStringLiteral("相对位移迭代误差=1.2345E-03")) &&
+                        caveIter.contains(QStringLiteral("迭代结束标志=1")) &&
+                        !caveIter.contains(QStringLiteral("已收敛")),
+                    "CaveExcavation iteration line mapped cleanly");
+
+            const QString caveHdr = SolverLogFormatter::formatLine(
+                QStringLiteral("  NSTEP    ISTEP  LOOP        SRF            ptot      JD_MAX       UX            UY            UZ          MAXVAL_UR"),
+                Mode::CaveExcavation);
+            require(caveHdr.contains(QStringLiteral("本级总荷载步数")) &&
+                        caveHdr.contains(QStringLiteral("累计荷载释放比例")),
+                    "CaveExcavation summary header mapped");
+
+            const QString taskLine = SolverLogFormatter::formatLine(
+                QStringLiteral("!!--Z05_AUTOCAVE TASK 4: 逐级开挖成洞，  加固 ICASE= 1"),
+                Mode::CaveExcavation);
+            require(taskLine.contains(QStringLiteral("逐级开挖加固")) &&
+                        taskLine.contains(QStringLiteral("当前计算工况=1")),
+                    "TASK 4 and ICASE mapped");
+
+            const QString stageLine = SolverLogFormatter::formatLine(
+                QStringLiteral("DIR_THIS=C:\\case\\J01\\ -> C:\\case\\J02\\"),
+                Mode::CaveExcavation);
+            require(stageLine.contains(QStringLiteral("第1级开挖")) &&
+                        stageLine.contains(QStringLiteral("第2级开挖")),
+                    "J01/J02 mapped");
+
+            const QString cranePart = SolverLogFormatter::formatLine(
+                QStringLiteral("DIR_THIS=C:\\case\\J04PART\\"),
+                Mode::CaveExcavation);
+            require(cranePart.contains(QStringLiteral("第4级开挖：吊车梁安装前部分释放")),
+                    "J04PART mapped");
+            const QString craneDcl = SolverLogFormatter::formatLine(
+                QStringLiteral("DIR_THIS=C:\\case\\J04DCL\\"),
+                Mode::CaveExcavation);
+            require(craneDcl.contains(QStringLiteral("第4级开挖：吊车梁安装及自重计算")),
+                    "J04DCL mapped");
+
+            // 4) GeoStress regression (IAUTO=6)
+            const QString geosIface0 = SolverLogFormatter::formatLine(
+                QStringLiteral("--------IFACE=           0  NFA_GEO=           2"),
+                Mode::GeoStress);
+            const QString geosIface1 = SolverLogFormatter::formatLine(
+                QStringLiteral("--------IFACE=           1  NFA_GEO=           2"),
+                Mode::GeoStress);
+            require(geosIface0.contains(QStringLiteral("自重应力场")) &&
+                        geosIface1.contains(QStringLiteral("侧立面 1 应力场")),
+                    "GeoStress IFACE phase lines mapped");
+
+            const QString geosHdr = SolverLogFormatter::formatLine(
+                QStringLiteral("  NSTEP    ISTEP  LOOP        SRF            ptot      JD_MAX       UX            UY            UZ          MAXVAL_UR"),
+                Mode::GeoStress);
+            require(geosHdr.contains(QStringLiteral("总荷载步数")) &&
+                        !geosHdr.contains(QStringLiteral("本级总荷载步数")) &&
+                        geosHdr.contains(QStringLiteral("ptot")) &&
+                        !geosHdr.contains(QStringLiteral("释放")),
+                    "GeoStress header keeps ptot and avoids stage/release wording");
+
+            const QString geosIter = SolverLogFormatter::formatLine(
+                QStringLiteral("  ISTEP=   1 IT=   1 FS=1.0000 Fmax= 0.0000E+00 ER= 0.0000E+00 HG=1"),
+                Mode::GeoStress);
+            require(!geosIter.contains(QStringLiteral("最大屈服函数相关指标")) &&
+                        geosIter.contains(QStringLiteral("Fmax=")),
+                    "GeoStress linear-elastic iteration does not emphasize yield function Fmax");
+
+            // 5) Seepage (IAUTO=4) and identifier safety
+            const QString seepIter = SolverLogFormatter::formatLine(
+                QStringLiteral(" IT=   3 tol= 1.0000E-04 ERR= 5.2000E-05 IFHG=1 WUERR_MIN= 5.2000E-05 IPOS=   3"),
+                Mode::Seepage);
+            require(seepIter.contains(QStringLiteral("当前迭代次数=3")) &&
+                        seepIter.contains(QStringLiteral("收敛容差=1.0000E-04")) &&
+                        seepIter.contains(QStringLiteral("迭代结束标志=1")) &&
+                        !seepIter.contains(QStringLiteral("已收敛")),
+                    "Seepage free-surface iteration mapped cleanly");
+
+            const QString neqLine = SolverLogFormatter::formatLine(
+                QStringLiteral("NEQ= 123456 NWK= 999999 NLAYER=1 ITER=100 IFHG=1"),
+                Mode::CaveExcavation);
+            require(neqLine.contains(QStringLiteral("方程自由度数量=123456")) &&
+                        neqLine.contains(QStringLiteral("NLAYER=1")) &&
+                        neqLine.contains(QStringLiteral("ITER=100")) &&
+                        neqLine.contains(QStringLiteral("IFHG=1")),
+                    "NEQ mapped without corrupting NLAYER/ITER/IFHG");
+
+            require(SolverLogFormatter::modeFromAnalysis(
+                        QStringLiteral("CaveExcavationAnalysis"), QStringLiteral("地应力回归分析")) == Mode::GeoStress,
+                    "GeoStress under CaveExcavation resolves to GeoStress mode");
+        }
         const auto args = app.arguments();
         if (args.size() == 3 && args[1] == "--rewrite-faces")
         {

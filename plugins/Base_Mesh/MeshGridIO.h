@@ -42,6 +42,8 @@ class MeshGridIO
                         QString* errMsg = nullptr, int verticalAxis = 0) const;
 
     static int verticalAxisOfGrid(vtkUnstructuredGrid* grid, int fallback = 2);
+    static int detectVerticalAxis(vtkUnstructuredGrid* grid, int fallback = 2,
+                                  QString* reason = nullptr);
     static void setVerticalAxis(vtkUnstructuredGrid* grid, int axis);
     static int objectTypeOfGrid(vtkUnstructuredGrid* grid, int fallback = 0);
     static void setObjectType(vtkUnstructuredGrid* grid, int objectType);

@@ -52,6 +52,7 @@ class DamAnalysisWidget : public BasePage
     void setModalExtractionOrder(int order);
     void setUpliftReductionRequired(bool required);
     void setIceRegionSelectionCount(int count);
+    void syncUpstreamAxisWithModel(int suggestedHorizontalAxis = 0);
     QPair<int, int> constructionLayerRange() const;
 
     QJsonObject saveJson() override;
@@ -137,4 +138,5 @@ class DamAnalysisWidget : public BasePage
     qulonglong m_constructionPanelGridMTime = 0;
     QString m_constructionBaseHighlightSignature;
     bool m_upliftReductionRequired = false;
+    bool m_userEditedUpstreamAxis = false;
 };

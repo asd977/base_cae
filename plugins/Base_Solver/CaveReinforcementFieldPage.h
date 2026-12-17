@@ -11,6 +11,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QFormLayout;
 class QGroupBox;
+class QLabel;
 class vtkUnstructuredGrid;
 
 struct ReinforcementFaceSample
@@ -53,6 +54,7 @@ class CaveReinforcementFieldPage : public BasePage
     QGroupBox* m_groupBox = nullptr;
     QFormLayout* m_form = nullptr;
     QComboBox* m_mode = nullptr;
+    QLabel* m_overlapNoticeLabel = nullptr;
     QComboBox* m_formula = nullptr;
     QDoubleSpinBox* m_actualStiffness = nullptr;
     QDoubleSpinBox* m_indraratnaStiffnessCorrection = nullptr;
