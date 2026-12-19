@@ -24,6 +24,8 @@ class vtkActor;
 class vtkBillboardTextActor3D;
 class vtkPolyData;
 class vtkRenderWindowInteractor;
+class vtkStaticCellLocator;
+class vtkUnstructuredGrid;
 
 class BarElementPlacementWidget : public BasePage
 {
@@ -46,6 +48,8 @@ class BarElementPlacementWidget : public BasePage
   private slots:
     void createBars();
     void removeSelectedRecord();
+    void editSelectedRecord();
+    void reverseManualDirection();
 
   private:
     enum class PlacementMode
@@ -69,6 +73,21 @@ class BarElementPlacementWidget : public BasePage
         DirectionPoint
     };
 
+    enum class BoundaryPolicy
+    {
+        KeepRaw = 0,
+        ClipToBoundary = 1,
+        SkipInvalid = 2
+    };
+
+    struct BarValidationResult
+    {
+        bool startValid = true;
+        bool endValid = true;
+        bool clipped = false;
+        std::array<double, 3> effectiveEnd{{0.0, 0.0, 0.0}};
+    };
+
     struct PreviewBar
     {
         std::array<double, 3> start{{0.0, 0.0, 0.0}};
@@ -79,7 +98,21 @@ class BarElementPlacementWidget : public BasePage
 
     PlacementMode placementMode() const;
     DefinitionMode definitionMode() const;
+    BoundaryPolicy boundaryPolicy() const;
+    int installationLayerValue() const;
+    int segmentCountForCreate() const;
     bool isSurfaceSemiAuto() const;
+    void ensureSolidLocator() const;
+    void resetSolidLocator();
+    bool isPointInsideSolid(const double xyz[3], double tolerance = 0.01) const;
+    bool clipSegmentToSolid(const std::array<double, 3>& start,
+                            const std::array<double, 3>& end,
+                            std::array<double, 3>& outEnd) const;
+    BarValidationResult validateBarSegment(const std::array<double, 3>& start,
+                                           const std::array<double, 3>& end,
+                                           BoundaryPolicy policy) const;
+    bool tryInferInwardDirection(const double startXyz[3],
+                                 std::array<double, 3>& outDir) const;
     void updatePlacementUi();
     void handlePlacementModeChanged();
     void activateSurfacePick();
@@ -109,10 +142,12 @@ class BarElementPlacementWidget : public BasePage
     void setPickStatus(const QString& text);
     void setActionStatus(const QString& text);
     void updateArrayUi();
+    void updateAnchoringUi();
     void refreshRecords();
     void initializeMaterialNumber();
+    void refreshMaterialOptions();
     void updateMaterialStatus();
-    int resolveMaterialNumberForCreate();
+    int resolveMaterialNumberForCreate(QString* outMaterialEntryToBind = nullptr);
     void ensureRecordHighlightActor();
     void showRecordHighlight(int recordId);
     void clearRecordHighlight();
@@ -140,6 +175,7 @@ class BarElementPlacementWidget : public BasePage
     QPushButton* m_pickStartButton = nullptr;
     QPushButton* m_pickEndButton = nullptr;
     QPushButton* m_pickDirectionButton = nullptr;
+    QPushButton* m_reverseDirectionButton = nullptr;
     QWidget* m_lengthDirectionPanel = nullptr;
     QDoubleSpinBox* m_length = nullptr;
     QDoubleSpinBox* m_direction[3]{};
@@ -169,15 +205,21 @@ class BarElementPlacementWidget : public BasePage
     QDoubleSpinBox* m_arraySpacing = nullptr;
     QComboBox* m_arrayAxis = nullptr;
     QSpinBox* m_installationLayer = nullptr;
-    QLabel* m_materialStatus = nullptr;
+    QComboBox* m_anchoringMode = nullptr;
+    QSpinBox* m_segmentCount = nullptr;
+    QComboBox* m_boundaryPolicy = nullptr;
+    QComboBox* m_materialCombo = nullptr;
     QLabel* m_actionStatus = nullptr;
     QPushButton* m_createButton = nullptr;
+    QPushButton* m_editRecordButton = nullptr;
     QTableWidget* m_records = nullptr;
     QLabel* m_recordEmptyLabel = nullptr;
 
     PickTarget m_pickTarget = PickTarget::None;
     std::array<double, 3> m_legacyArrayDirection{{0.0, 0.0, 0.0}};
     int m_assignedMatype = 0;
+    QString m_selectedMaterialEntryId;
+    bool m_surfaceDirectionUserSet = false;
     bool m_pageActive = false;
     bool m_surfacePickActive = false;
     bool m_surfaceDraftInvalidated = false;
@@ -193,6 +235,10 @@ class BarElementPlacementWidget : public BasePage
     VisualWidgetService* m_visual = nullptr;
     vtkSmartPointer<vtkPolyData> m_previewPolyData;
     vtkSmartPointer<vtkActor> m_previewActor;
+    vtkSmartPointer<vtkPolyData> m_invalidPreviewPolyData;
+    vtkSmartPointer<vtkActor> m_invalidPreviewActor;
+    QVector<int> m_validPreviewRows;
+    QVector<int> m_invalidPreviewRows;
     vtkSmartPointer<vtkPolyData> m_recordHighlightPolyData;
     vtkSmartPointer<vtkActor> m_recordHighlightActor;
     vtkSmartPointer<vtkPolyData> m_surfaceGuidePolyData;
@@ -207,4 +253,9 @@ class BarElementPlacementWidget : public BasePage
     bool m_surfaceGuideValid = false;
     vtkSmartPointer<vtkBillboardTextActor3D> m_startLabelActor;
     vtkSmartPointer<vtkBillboardTextActor3D> m_endLabelActor;
+    mutable vtkWeakPointer<vtkUnstructuredGrid> m_locatorSourceGrid;
+    mutable vtkMTimeType m_locatorSourceMTime = 0;
+    mutable vtkSmartPointer<vtkUnstructuredGrid> m_solidOnlyGrid;
+    mutable vtkSmartPointer<vtkStaticCellLocator> m_solidLocator;
+    mutable std::array<double, 6> m_solidBounds{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
 };

@@ -768,7 +768,14 @@ QString defaultMaterialPropertyValue(const QString& modelKey, const QString& col
 
 QVector<MaterialModel> createDefaultMaterialModels()
 {
-    return {createLinearElasticModel(), createHoekBrownModel(), createDruckerPragerModel(), createHuangjinpingModel(), createSoilEbModel(), createSoilEmuModel(),
+    MaterialModel darcy;
+    darcy.key = QStringLiteral("darcy_seepage");
+    darcy.displayName = QStringLiteral("达西渗流材料");
+    darcy.ib = 0;
+    darcy.columns << QStringLiteral("材料编号");
+    darcy.displayColumns = darcy.columns;
+    darcy.columnOutputRows = {-1};
+    return {createLinearElasticModel(), darcy, createHoekBrownModel(), createDruckerPragerModel(), createHuangjinpingModel(), createSoilEbModel(), createSoilEmuModel(),
             createSoilEmuCrushModel(),
             createDamDynamicModel(), createHuangjinpingBarModel(), createDagangshanIsotropicModel(),
             createNanshuiModel(), createSoilKgModel(),createPlanarElasticBeamModel()};

@@ -1,7 +1,8 @@
 #pragma once
 
-#include <QFileInfo>
 #include <QFile>
+#include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -63,6 +64,23 @@ public:
         const int index = entries.at(uiId - 1).toInt();
         return index > 0 && index <= m_object.value(QStringLiteral("count%1").arg(dimension)).toInt()
             ? index : 0;
+    }
+
+    QHash<int, QString> solidNames() const
+    {
+        QHash<int, QString> names;
+        if (!m_valid)
+            return names;
+        const QJsonObject obj = m_object.value(QStringLiteral("solidNames")).toObject();
+        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it)
+        {
+            bool ok = false;
+            const int id = it.key().toInt(&ok);
+            const QString name = it.value().toString().trimmed();
+            if (ok && id > 0 && !name.isEmpty())
+                names.insert(id, name);
+        }
+        return names;
     }
 private:
     QJsonObject m_object;

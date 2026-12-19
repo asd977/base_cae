@@ -1,7 +1,9 @@
 #include "../plugins/Base_Mesh/MeshExporter.h"
 #include "../plugins/Base_Mesh/MeshGridIO.h"
+#include "../plugins/Base_Mesh/MeshTopologyAudit.h"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QRegularExpression>
 #include <QSet>
@@ -653,6 +655,218 @@ void testDetectVerticalAxis()
     }
 }
 
+void testNonConformingTopologyAudit()
+{
+    // 1. Conforming multi-material hybrid mesh (Hex + Wedge + Pyramid + Tet) -> 0 non-conforming faces
+    {
+        MshPickMap pickMap;
+        auto hybrid = makeHybridLinearFixture(pickMap);
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(hybrid);
+        require(rep.totalSolidCells == 4, "hybrid fixture has 4 solid cells");
+        require(rep.totalNonConformingFaces == 0,
+                "conforming hybrid multi-material mesh must report 0 non-conforming faces");
+        require(!rep.highlightPolyData, "no highlight polydata when mesh is conforming");
+    }
+
+    // 2. Conforming multi-body mesh (two disconnected side-by-side cubes) -> 0 false positives
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        const double p[16][3] = {
+            {0,0,0}, {1,0,0}, {1,1,0}, {0,1,0}, {0,0,1}, {1,0,1}, {1,1,1}, {0,1,1},
+            {2,0,0}, {3,0,0}, {3,1,0}, {2,1,0}, {2,0,1}, {3,0,1}, {3,1,1}, {2,1,1}
+        };
+        for (int i = 0; i < 16; ++i)
+            pts->InsertNextPoint(p[i]);
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        const vtkIdType h0[8] = {0,1,2,3,4,5,6,7};
+        const vtkIdType h1[8] = {8,9,10,11,12,13,14,15};
+        grid->InsertNextCell(VTK_HEXAHEDRON, 8, h0);
+        grid->InsertNextCell(VTK_HEXAHEDRON, 8, h1);
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.totalSolidCells == 2 && rep.totalNonConformingFaces == 0,
+                "disconnected multi-body conforming cubes must have 0 false positives");
+    }
+
+    // 3. Collapsed 8-node hex wedge sharing collapsed tri (3,4,5,5) with a conforming tet -> 0 non-conforming
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        pts->InsertNextPoint(0, 0, 0); // 0
+        pts->InsertNextPoint(1, 0, 0); // 1
+        pts->InsertNextPoint(0, 1, 0); // 2
+        pts->InsertNextPoint(0, 0, 1); // 3
+        pts->InsertNextPoint(1, 0, 1); // 4
+        pts->InsertNextPoint(0, 1, 1); // 5
+        pts->InsertNextPoint(0.2, 0.2, 2); // 6
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        const vtkIdType collapsedHex[8] = {0, 1, 2, 2, 3, 4, 5, 5};
+        const vtkIdType tet[4] = {3, 4, 5, 6};
+        grid->InsertNextCell(VTK_HEXAHEDRON, 8, collapsedHex);
+        grid->InsertNextCell(VTK_TETRA, 4, tet);
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.degenerateFacesDropped == 1, "collapsed edge face (2,5,5,2) must be dropped");
+        require(rep.totalNonConformingFaces == 0,
+                "collapsed hex sharing deduplicated triangle with tet must be conforming");
+    }
+
+    // 4. Non-conforming 1-quad <-> 2-triangle interface (Hex top face against 2 Tets)
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        const double p[9][3] = {
+            {0,0,0}, {1,0,0}, {1,1,0}, {0,1,0},
+            {0,0,1}, {1,0,1}, {1,1,1}, {0,1,1},
+            {0.5, 0.5, 2.0}
+        };
+        for (int i = 0; i < 9; ++i)
+            pts->InsertNextPoint(p[i]);
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        const vtkIdType hex[8] = {0,1,2,3,4,5,6,7};
+        const vtkIdType t1[4] = {4,5,6,8};
+        const vtkIdType t2[4] = {4,6,7,8};
+        grid->InsertNextCell(VTK_HEXAHEDRON, 8, hex);
+        grid->InsertNextCell(VTK_TETRA, 4, t1);
+        grid->InsertNextCell(VTK_TETRA, 4, t2);
+        auto mat = vtkSmartPointer<vtkIntArray>::New();
+        mat->SetName("MATYPE");
+        mat->InsertNextValue(41);
+        mat->InsertNextValue(41);
+        mat->InsertNextValue(41);
+        grid->GetCellData()->AddArray(mat);
+
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.quadTriPairCount == 1, "must detect exact 1 quad<->2-tri pair");
+        require(rep.quadTriPlanarPairCount == 1 && rep.quadTriWarpedPairCount == 0,
+                "flat opposite-side 1-quad<->2-tri must classify as planar/mild");
+        require(rep.quadTriFaceCount == 3 && rep.totalNonConformingFaces == 3,
+                "must flag the quad plus both triangles (3 faces total)");
+        require(rep.faceCountByMatype.value(41) == 3, "MATYPE breakdown must match");
+        require(rep.affectedCellIds.size() == 3, "all 3 cells own a non-conforming face");
+        require(rep.highlightPolyData && rep.highlightPolyData->GetNumberOfCells() == 3,
+                "highlightPolyData must contain the 3 non-conforming faces");
+        require(rep.categories.size() == 6, "report must populate all 6 ordered defect categories");
+    }
+
+    // 5. Interior enclosed pocket (3x3x3 cube grid with center cell removed) -> detected as interior gap
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        auto pid = [](int x, int y, int z) -> vtkIdType { return z * 16 + y * 4 + x; };
+        for (int z = 0; z < 4; ++z)
+            for (int y = 0; y < 4; ++y)
+                for (int x = 0; x < 4; ++x)
+                    pts->InsertNextPoint(x, y, z);
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        for (int z = 0; z < 3; ++z)
+        {
+            for (int y = 0; y < 3; ++y)
+            {
+                for (int x = 0; x < 3; ++x)
+                {
+                    if (x == 1 && y == 1 && z == 1)
+                        continue; // leave center pocket void
+                    const vtkIdType h[8] = {
+                        pid(x,y,z), pid(x+1,y,z), pid(x+1,y+1,z), pid(x,y+1,z),
+                        pid(x,y,z+1), pid(x+1,y,z+1), pid(x+1,y+1,z+1), pid(x,y+1,z+1)
+                    };
+                    grid->InsertNextCell(VTK_HEXAHEDRON, 8, h);
+                }
+            }
+        }
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.interiorGapComponentCount == 1 && rep.interiorGapFaceCount == 6 &&
+                    rep.totalNonConformingFaces == 6,
+                "enclosed interior 6-face pocket must be flagged without touching outer shell");
+        require(rep.negativeVolumeCellCount == 0 && rep.zeroVolumeCellCount == 0 &&
+                    rep.sliverCellCount == 0 && rep.multiOwnerFaceCount == 0,
+                "clean cube grid must report 0 bad-volume and 0 multi-owner faces");
+    }
+
+    // 6. Warped 1-quad <-> 2-tri interface (dihedral > 30 deg) -> classified as warped
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        pts->InsertNextPoint(0, 0, 0);
+        pts->InsertNextPoint(1, 0, 0);
+        pts->InsertNextPoint(1, 1, 0);
+        pts->InsertNextPoint(0, 1, 0);
+        pts->InsertNextPoint(0, 0, 1);
+        pts->InsertNextPoint(1, 0, 2.2); // strongly lifted corner -> warped quad > 30 deg
+        pts->InsertNextPoint(1, 1, 1);
+        pts->InsertNextPoint(0, 1, 1);
+        pts->InsertNextPoint(0.5, 0.5, 3.0);
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        const vtkIdType hex[8] = {0,1,2,3,4,5,6,7};
+        const vtkIdType t1[4] = {4,5,6,8};
+        const vtkIdType t2[4] = {4,6,7,8};
+        grid->InsertNextCell(VTK_HEXAHEDRON, 8, hex);
+        grid->InsertNextCell(VTK_TETRA, 4, t1);
+        grid->InsertNextCell(VTK_TETRA, 4, t2);
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.quadTriWarpedPairCount == 1 && rep.quadTriPlanarPairCount == 0,
+                "strongly warped 1-quad<->2-tri must classify as warped");
+        require(rep.quadTriMaxDihedralDeg > 30.0, "warped dihedral angle must exceed 30 deg");
+    }
+
+    // 7. Three-owner overlapping face mixing retained + excavation layers
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        pts->InsertNextPoint(0, 0, 0);
+        pts->InsertNextPoint(1, 0, 0);
+        pts->InsertNextPoint(0, 1, 0);
+        pts->InsertNextPoint(0, 0, 1);
+        pts->InsertNextPoint(0, 0, -1);
+        pts->InsertNextPoint(0.2, 0.2, 1.2);
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        const vtkIdType a[4] = {0,1,2,3};
+        const vtkIdType b[4] = {0,2,1,4};
+        const vtkIdType c[4] = {0,1,2,5}; // overlaps face (0,1,2) with tet a
+        grid->InsertNextCell(VTK_TETRA, 4, a);
+        grid->InsertNextCell(VTK_TETRA, 4, b);
+        grid->InsertNextCell(VTK_TETRA, 4, c);
+        auto layer = vtkSmartPointer<vtkIntArray>::New();
+        layer->SetName("LAYER");
+        layer->InsertNextValue(1);
+        layer->InsertNextValue(1);
+        layer->InsertNextValue(-1);
+        grid->GetCellData()->AddArray(layer);
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.multiOwnerFaceCount == 1 && rep.multiOwnerExcavOverlapCount == 1,
+                "must detect >=3-owner overlap face mixing excavation & retained rock");
+        require(rep.hasAnyIssue(), "hasAnyIssue must be true when multi-owner overlap exists");
+    }
+
+    // 8. Negative-volume (inverted) tet + extreme sliver tet
+    {
+        auto pts = vtkSmartPointer<vtkPoints>::New();
+        // Inverted tet: swap 1 and 2
+        pts->InsertNextPoint(0, 0, 0);
+        pts->InsertNextPoint(0, 1, 0);
+        pts->InsertNextPoint(1, 0, 0);
+        pts->InsertNextPoint(0, 0, 1);
+        // Sliver tet: height 1e-5 on unit base -> vol/L^3 ~ 1.6e-6 < 1e-4
+        pts->InsertNextPoint(10, 0, 0);
+        pts->InsertNextPoint(11, 0, 0);
+        pts->InsertNextPoint(10, 1, 0);
+        pts->InsertNextPoint(10.2, 0.2, 1.0e-5);
+        auto grid = vtkSmartPointer<vtkUnstructuredGrid>::New();
+        grid->SetPoints(pts);
+        const vtkIdType invTet[4] = {0,1,2,3};
+        const vtkIdType slvTet[4] = {4,5,6,7};
+        grid->InsertNextCell(VTK_TETRA, 4, invTet);
+        grid->InsertNextCell(VTK_TETRA, 4, slvTet);
+        const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+        require(rep.negativeVolumeCellCount == 1 && rep.sliverCellCount == 1 &&
+                    rep.zeroVolumeCellCount == 0,
+                "must detect inverted and extreme-sliver solid cells");
+        require(!rep.categories.isEmpty() && rep.categories[0].key == QStringLiteral("bad_volume") &&
+                    rep.categories[0].highlightPolyData && rep.categories[0].hasBounds,
+                "bad_volume category must be first and carry highlight polydata + bounds");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -660,10 +874,42 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     try
     {
+        const QStringList args = app.arguments();
+        if (args.size() == 3 && args[1] == QLatin1String("--audit-iiin"))
+        {
+            QString err;
+            auto grid = MeshGridIO::instance().loadIiinFile(args[2], &err);
+            require(grid && grid->GetNumberOfCells() > 0,
+                    err.isEmpty() ? "loadIiinFile failed" : err.toUtf8().constData());
+            QElapsedTimer timer;
+            timer.start();
+            const auto rep = MeshTopologyAudit::analyzeNonConformingFaces(grid);
+            std::cout << "AUDIT solids=" << rep.totalSolidCells
+                      << " totalNC=" << rep.totalNonConformingFaces
+                      << " planar=" << rep.quadTriPlanarPairCount
+                      << " warped=" << rep.quadTriWarpedPairCount << "(folded=" << rep.quadTriFoldedPairCount << ")"
+                      << " partial=" << rep.partialQuadTriPairCount
+                      << " gaps=" << rep.interiorGapComponentCount << "(" << rep.interiorGapFaceCount << "f)"
+                      << " multi3=" << rep.multiOwnerFaceCount << "(excavMix=" << rep.multiOwnerExcavOverlapCount << ")"
+                      << " negVol=" << rep.negativeVolumeCellCount
+                      << " zeroVol=" << rep.zeroVolumeCellCount
+                      << " sliver=" << rep.sliverCellCount
+                      << " hex7=" << rep.degenerateHex7Count
+                      << " elapsedMs=" << timer.elapsed() << "\n";
+            for (const auto& cat : rep.categories)
+            {
+                std::cout << "  [" << cat.key.toStdString() << "] sev=" << static_cast<int>(cat.severity)
+                          << " summary=" << cat.countSummary.toStdString()
+                          << " faces=" << cat.faceCount
+                          << " cells=" << cat.affectedCellIds.size() << "\n";
+            }
+            return 0;
+        }
         testPathResolution();
         testAllFormatsHybrid3D();
         testQuadraticAnd2D();
         testDetectVerticalAxis();
+        testNonConformingTopologyAudit();
         std::cout << "MeshExportChecks PASSED\n";
         return 0;
     }

@@ -253,6 +253,15 @@ struct MeshModuleControllerService
     virtual bool appendBarElementsBatch(const QVector<BarElementPlacement>& placements,
                                         QString* errMsg = nullptr) = 0;
     virtual bool removeBarElementRecord(int recordId, QString* errMsg = nullptr) = 0;
+    virtual bool updateBarElementRecord(int recordId, int installationLayer, int matype,
+                                        QString* errMsg = nullptr)
+    {
+        Q_UNUSED(recordId);
+        Q_UNUSED(installationLayer);
+        Q_UNUSED(matype);
+        Q_UNUSED(errMsg);
+        return false;
+    }
     virtual QVector<BarElementRecordInfo> barElementRecords() const = 0;
     virtual bool setBarPlacementMatype(const QString& placementUuid, int matype,
                                        QString* errMsg = nullptr) = 0;
@@ -269,6 +278,12 @@ struct MeshModuleControllerService
     virtual const MshPickMap* mshPickMapSolidPtr() const
     {
         return nullptr;
+    }
+
+    // Keys are zero-based grid point IDs. Never move rock nodes or shared ends.
+    virtual bool moveIsolatedBarEndpoints(vtkUnstructuredGrid*, const QHash<qint64, std::array<double, 3>>&)
+    {
+        return false;
     }
 };
 

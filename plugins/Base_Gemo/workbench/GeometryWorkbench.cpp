@@ -1,6 +1,12 @@
 #include <NativeCadSnapshot.h>
 #include "GeometryWorkbench.h"
 
+#include <CavernTemplateDialog.h>
+#include <EarthRockfillDamDialog.h>
+#include <GravityDamDialog.h>
+#include <SeepageTemplateDialog.h>
+#include <SlopeTemplateDialog.h>
+
 #include <ContextMenuHub.h>
 #include <EventManager.h>
 #include <GeometryPickManager.h>
@@ -724,30 +730,43 @@ void GeometryWorkbench::initTreeMenu()
                 {
                     newGeometryWidget("Torus", PublicConstants::kPagePreprocessTorus, tr("圆环"));
                 });
-                auto* templateMenu = menu->addMenu(tr("专用几何"));
-                addAction(templateMenu, tr("重力坝"), [this]
-                {
-                    newGeometryWidget("GravityDam", PublicConstants::kPagePreprocessGravityDam,
-                                      tr("重力坝"));
-                });
-                addAction(templateMenu, tr("土石坝"), [this]
-                {
-                    newGeometryWidget("EarthRockfillDam",
-                                      PublicConstants::kPagePreprocessEarthRockfillDam,
-                                      tr("土石坝"));
-                });
-                addAction(templateMenu, tr("边坡"), [this]
-                {
-                    newGeometryWidget("SlopeTemplate",
-                                      PublicConstants::kPagePreprocessSlopeTemplate,
-                                      tr("边坡"));
-                });
-                addAction(templateMenu, tr("洞室"), [this]
-                {
-                    newGeometryWidget("CavernTemplate",
-                                      PublicConstants::kPagePreprocessCavernTemplate,
-                                      tr("洞室"));
-                });
+                auto* templateMenu = menu->addMenu(tr("工程模板"));
+                auto addTemplateSub = [&](const QString& subTitle,
+                                          const QString& kindStr,
+                                          const char* pageTypeStr,
+                                          const QList<QPair<QString, int>>& items) {
+                    auto* sub = templateMenu->addMenu(subTitle);
+                    for (const auto& item : items)
+                    {
+                        addAction(sub, item.first, [this, kindStr, pageTypeStr, item]() {
+                            newGeometryWidget(kindStr, pageTypeStr, item.first, QString(), item.second);
+                        });
+                    }
+                };
+                addTemplateSub(tr("洞室"), QStringLiteral("CavernTemplate"), PublicConstants::kPagePreprocessCavernTemplate,
+                               {{tr("标准城门洞（单洞）"), 0},
+                                {tr("大型地下厂房（吊车梁）"), 1},
+                                {tr("马蹄形引水隧洞"), 2},
+                                {tr("双洞并行洞室群"), 3},
+                                {tr("T 型交叉洞室"), 4},
+                                {tr("圆形盾构 / TBM 隧洞"), 5}});
+                addTemplateSub(tr("边坡"), QStringLiteral("SlopeTemplate"), PublicConstants::kPagePreprocessSlopeTemplate,
+                               {{tr("多级均质岩质边坡"), 0},
+                                {tr("顺层软弱夹层边坡"), 1},
+                                {tr("上覆强风化层边坡"), 2},
+                                {tr("复合地质边坡（覆盖+夹层）"), 3}});
+                addTemplateSub(tr("土石坝"), QStringLiteral("EarthRockfillDam"), PublicConstants::kPagePreprocessEarthRockfillDam,
+                               {{tr("粘土心墙堆石坝"), 0},
+                                {tr("心墙坝 + 地基防渗墙"), 1},
+                                {tr("混凝土面板堆石坝（CFRD）"), 2},
+                                {tr("均质土坝（排水棱体）"), 3}});
+                addTemplateSub(tr("重力坝"), QStringLiteral("GravityDam"), PublicConstants::kPagePreprocessGravityDam,
+                               {{tr("经典重力坝"), 0},
+                                {tr("折坡重力坝（含廊道与坝基）"), 1}});
+                addTemplateSub(tr("渗流与防渗"), QStringLiteral("SeepageTemplate"), PublicConstants::kPagePreprocessSeepageTemplate,
+                               {{tr("坝基防渗墙渗流"), 0},
+                                {tr("深基坑止水帷幕降水"), 1},
+                                {tr("岩基灌浆帷幕 + 排水孔幕"), 2}});
                 return;
             }
 
@@ -4443,31 +4462,27 @@ void GeometryWorkbench::initRibbonActionConn()
         {
             newGeometryWidget("Torus", PublicConstants::kPagePreprocessTorus, QObject::tr("圆环体"));
         });
-    reg(PublicConstants::kActionPreprocessGravityDam,
-        [this]
-        {
-            newGeometryWidget("GravityDam", PublicConstants::kPagePreprocessGravityDam,
-                              QObject::tr("重力坝"));
-        });
-    reg(PublicConstants::kActionPreprocessEarthRockfillDam,
-        [this]
-        {
-            newGeometryWidget("EarthRockfillDam",
-                              PublicConstants::kPagePreprocessEarthRockfillDam,
-                              QObject::tr("土石坝"));
-        });
-    reg(PublicConstants::kActionPreprocessSlopeTemplate,
-        [this]
-        {
-            newGeometryWidget("SlopeTemplate", PublicConstants::kPagePreprocessSlopeTemplate,
-                              QObject::tr("边坡"));
-        });
-    reg(PublicConstants::kActionPreprocessCavernTemplate,
-        [this]
-        {
-            newGeometryWidget("CavernTemplate", PublicConstants::kPagePreprocessCavernTemplate,
-                              QObject::tr("洞室"));
-        });
+    auto regTemplate = [&](const char* actionKey, const QString& kindStr,
+                           const char* pageTypeStr, const QString& fallbackTitle) {
+        em.registerHandler(actionKey, this,
+                           [this, kindStr, pageTypeStr, fallbackTitle](const QVariantMap& data) {
+                               const int preset = data.value(QStringLiteral("preset"), -1).toInt();
+                               const QString title = data.value(QStringLiteral("title")).toString().trimmed();
+                               newGeometryWidget(kindStr, pageTypeStr,
+                                                 title.isEmpty() ? fallbackTitle : title,
+                                                 QString(), preset);
+                           });
+    };
+    regTemplate(PublicConstants::kActionPreprocessGravityDam,
+                QStringLiteral("GravityDam"), PublicConstants::kPagePreprocessGravityDam, QObject::tr("重力坝"));
+    regTemplate(PublicConstants::kActionPreprocessEarthRockfillDam,
+                QStringLiteral("EarthRockfillDam"), PublicConstants::kPagePreprocessEarthRockfillDam, QObject::tr("土石坝"));
+    regTemplate(PublicConstants::kActionPreprocessSlopeTemplate,
+                QStringLiteral("SlopeTemplate"), PublicConstants::kPagePreprocessSlopeTemplate, QObject::tr("边坡"));
+    regTemplate(PublicConstants::kActionPreprocessCavernTemplate,
+                QStringLiteral("CavernTemplate"), PublicConstants::kPagePreprocessCavernTemplate, QObject::tr("洞室"));
+    regTemplate(PublicConstants::kActionPreprocessSeepageTemplate,
+                QStringLiteral("SeepageTemplate"), PublicConstants::kPagePreprocessSeepageTemplate, QObject::tr("渗流与防渗"));
 
 
     em.registerHandler(PublicConstants::kActionGeomSketch2D, this,
@@ -4629,7 +4644,8 @@ void GeometryWorkbench::initRibbonActionConn()
 
 void GeometryWorkbench::newGeometryWidget(const QString& kind, const QString& pageType,
                                           const QString& defaultTitle,
-                                          const QString& initialSketchTool)
+                                          const QString& initialSketchTool,
+                                          int initialPreset)
 {
     if (!m_geomNode)
     {
@@ -4650,6 +4666,20 @@ void GeometryWorkbench::newGeometryWidget(const QString& kind, const QString& pa
         GeometryPanelUi::apply(w);
     if (!w)
         return;
+
+    if (initialPreset >= 0)
+    {
+        if (auto* d = dynamic_cast<CavernTemplateDialog*>(w))
+            d->applyPreset(initialPreset);
+        else if (auto* d = dynamic_cast<SlopeTemplateDialog*>(w))
+            d->applyPreset(initialPreset);
+        else if (auto* d = dynamic_cast<EarthRockfillDamDialog*>(w))
+            d->applyPreset(initialPreset);
+        else if (auto* d = dynamic_cast<GravityDamDialog*>(w))
+            d->applyPreset(initialPreset);
+        else if (auto* d = dynamic_cast<SeepageTemplateDialog*>(w))
+            d->applyPreset(initialPreset);
+    }
 
     if (auto* sketch = dynamic_cast<Sketch2DDialog*>(w))
     {

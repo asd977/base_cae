@@ -1101,6 +1101,17 @@ void testWorkflowWithPlugins(QApplication& app)
                   barsReloaded.first().installationLayer == -2,
               "bar_element_groups snapshot_element_ids aligns bar record after IIIN.DAT rebuild");
 
+        // Verify updateBarElementRecord edits installation stage and matype in-place without recreating bars
+        check(mesh->updateBarElementRecord(barsReloaded.first().id, -4, 25, &err), qPrintable(err));
+        const auto barsEdited = mesh->barElementRecords();
+        check(barsEdited.size() == 1 && barsEdited.first().installationLayer == -4 &&
+                  barsEdited.first().matype == 25,
+              "updateBarElementRecord updates layer to -4 and matype to 25");
+        check(!mesh->updateBarElementRecord(barsReloaded.first().id, -4, 3, &err),
+              "updateBarElementRecord rejects matype already used by solid cells");
+        // Restore layer=-2 / matype=11 for subsequent merger test
+        check(mesh->updateBarElementRecord(barsReloaded.first().id, -2, 11, &err), qPrintable(err));
+
         // Bug #8: SmeshGridMerger::mergeBySrcPart preserves negative LAYER and BAR_* arrays
         {
             vtkUnstructuredGrid* baseWithBar = mesh->getVtkUnstructuredGrid();

@@ -386,6 +386,40 @@ QJsonObject meshingShapeIndexMap(const QStringList& uuids, const TopoDS_Shape& e
         result[QString::number(dim)] = indices;
         result[QStringLiteral("count%1").arg(dim)] = native.Extent();
     }
+
+    // Export semantic solid names (e.g. from engineering templates: 围岩, 第1级开挖, 软弱夹层, 心墙, 防渗墙...)
+    // mapped to 1-based native solid indices inside the exported BREP so SMESH propagates them into GroupName.
+    TopTools_IndexedMapOfShape nativeSolids;
+    TopExp::MapShapes(exported, TopAbs_SOLID, nativeSolids);
+    if (nativeSolids.Extent() > 0)
+    {
+        auto* mgr = GeomManager::GeomManagerInstance::getInstance();
+        if (mgr)
+        {
+            QJsonObject solidNamesObj;
+            for (const QString& uuid : uuids)
+            {
+                GeomShapeObject* obj = mgr->getGeomShapeObject(uuid);
+                if (!obj || !obj->getShape() || obj->getShape()->IsNull())
+                    continue;
+                const QHash<int, QString> localNames = obj->solidNames();
+                if (localNames.isEmpty())
+                    continue;
+                TopTools_IndexedMapOfShape localSolids;
+                TopExp::MapShapes(*obj->getShape(), TopAbs_SOLID, localSolids);
+                for (auto it = localNames.cbegin(); it != localNames.cend(); ++it)
+                {
+                    if (it.key() <= 0 || it.key() > localSolids.Extent() || it.value().trimmed().isEmpty())
+                        continue;
+                    const int nativeIdx = nativeSolids.FindIndex(localSolids(it.key()));
+                    if (nativeIdx > 0)
+                        solidNamesObj.insert(QString::number(nativeIdx), it.value().trimmed());
+                }
+            }
+            if (!solidNamesObj.isEmpty())
+                result[QStringLiteral("solidNames")] = solidNamesObj;
+        }
+    }
     return result;
 }
 

@@ -55,6 +55,8 @@ class MaterialManager : public QObject, public MaterialManagerService
                                QString* message = nullptr) override;
     QString assignedMaterialLabelForGroup(const DomainKey& groupKey) const override;
     QMap<int, RockMaterialInfo> rockMaterialInfos() const override;
+    QVector<BarMaterialOption> barMaterialOptions() const override;
+    QHash<int, int> consolidatedSolverMatypeMap() const override;
     void focusMaterialEntry(const QString& entryId) override;
     QVector<QPair<int, QString>> motherRockOptions(const QString& excludeEntryId = QString()) const;
     QVector<const MaterialEntry*> projectEntriesForModel(const QString& modelKey) const;
@@ -74,7 +76,7 @@ class MaterialManager : public QObject, public MaterialManagerService
     DomainKey selectedGroupForEntry(const QString& entryId) const;
     DomainKey previewGroupForEntry(const QString& entryId) const;
     DomainKey preDeleteGroupForEntry(const QString& entryId) const;
-    bool generateIMATFile(const QMap<int, int>& damDynamicSourceMappings = {}) override;
+    bool generateIMATFile(const QMap<int, int>& damDynamicSourceMappings = {}, bool seepageOnly = false) override;
     bool hasConfiguredMaterials() const override;
 
     QString addMaterialToModel(const QString& modelKey, bool addToProjectTree = true);
@@ -127,7 +129,7 @@ class MaterialManager : public QObject, public MaterialManagerService
     void refreshEntryWidgetMatypes(const QString& entryId, const QSet<int>& applied,
                                    int selectedMatype);
 
-    bool generateCaculateFile(const QMap<int, int>& damDynamicSourceMappings = {});
+    bool generateCaculateFile(const QMap<int, int>& damDynamicSourceMappings = {}, bool seepageOnly = false);
     bool importIMATFile(const QString& filePath, int* importedCount = nullptr, QString* error = nullptr);
 
     QVector<QStringList> getValueStrings();
@@ -148,6 +150,7 @@ class MaterialManager : public QObject, public MaterialManagerService
     void renameEntryFromProjectTree(const QString& entryId);
     void loadDefaultLibrary();
     void ensureEntryIds();
+    bool consolidateRedundantMaterials();
     void normalizeMaterialNames();
     void rebuildProjectTree();
     void reparentUndergroundRockTreeItems();
@@ -164,6 +167,7 @@ class MaterialManager : public QObject, public MaterialManagerService
 
     // project tree
     ProjectNode* m_rootItem;
+    QString m_rootItemUuid;
     QHash<QString, ProjectNode*> m_modelItems;
     QHash<QString, ProjectNode*> m_entryItems;
 

@@ -33,6 +33,7 @@
 #include <vtkPolyDataMapper.h>
 #include <vtkSmartPointer.h>
 #include <vtkPointData.h>
+#include <vtkProperty.h>
 #include <vtkUnstructuredGrid.h>
 #include <vtkStringArray.h>
 
@@ -85,6 +86,8 @@ static const QString kGlobalFilterRegionKey = QStringLiteral("mesh.display.filte
 static const QString kGlobalFilterSelectionKey = QStringLiteral("mesh.display.filter.selection.checked");
 static const QString kGlobalFilterProjectKey = QStringLiteral("mesh.display.filter.project");
 static const QString kGlobalColorModeKey = QStringLiteral("mesh.display.color.mode");
+static const QString kGlobalEdgesVisibleKey = QStringLiteral("mesh.display.edges.visible");
+static const QString kEventMeshEdgesChanged = QStringLiteral("mesh.display.edges.changed");
 
 // 后处理使用独立的结果筛选状态。结果生成文件自身携带 MATYPE/LAYER，
 // 因此进入后处理后这里只展示/修改结果域，不再修改 Mesh 的显示筛选。
@@ -692,6 +695,13 @@ GridEditingWidget::GridEditingWidget(QWidget* parent)
         });
     }
 
+    if (ui->checkBoxShowEdges)
+    {
+        syncEdgeCheckBoxFromViewport();
+        connect(ui->checkBoxShowEdges, &QCheckBox::toggled, this,
+                [this](bool checked) { applyEdgeVisibility(checked); });
+    }
+
     if (ui->checkBoxShowBranding)
     {
         const QSignalBlocker blocker(ui->checkBoxShowBranding);
@@ -800,6 +810,12 @@ GridEditingWidget::GridEditingWidget(QWidget* parent)
             ui->checkBoxShowBranding->setChecked(
                 data.value(QStringLiteral("visible"), true).toBool());
         });
+    EventManager::instance().registerHandler(
+        QStringLiteral("visualization.opacity.changed"), this,
+        [this](const QVariantMap&) { syncEdgeCheckBoxFromViewport(); });
+    EventManager::instance().registerHandler(
+        kEventMeshEdgesChanged, this,
+        [this](const QVariantMap&) { syncEdgeCheckBoxFromViewport(); });
     EventManager::instance().registerHandler(QStringLiteral("scene.mesh.visibility.changed"),this,
         [this](const QVariantMap& data) {
             if(!data.value(QStringLiteral("visible")).toBool())cancelPendingFilter();
@@ -974,6 +990,7 @@ void GridEditingWidget::setEditableGrid(vtkUnstructuredGrid* grid, const QString
 
     buildFilterTreeFromGrid();
     refreshMeshActors();
+    syncEdgeCheckBoxFromViewport();
     captureViewInputs();
     m_appliedFilterKey=filterKey();
     cacheCurrentView(m_appliedFilterKey);
@@ -2013,6 +2030,63 @@ void GridEditingWidget::highlightMatypes(const QSet<int>& matypes,
     Q_UNUSED(preDeleteMatype);
 }
 
+void GridEditingWidget::syncEdgeCheckBoxFromViewport()
+{
+    if (!ui || !ui->checkBoxShowEdges)
+        return;
+
+    bool visible = true;
+    const QVariant stored = PublicVariables::instance().get(kGlobalEdgesVisibleKey);
+    if (stored.isValid())
+        visible = stored.toBool();
+
+    if (!m_visualWidgetService)
+        m_visualWidgetService = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (m_visualWidgetService)
+    {
+        if (auto* surf = vtkActor::SafeDownCast(
+                m_visualWidgetService->getProp(kImportedMeshSurfacePropId));
+            surf && surf->GetProperty())
+        {
+            visible = surf->GetProperty()->GetEdgeVisibility() != 0;
+        }
+        else if (vtkProp* wire = m_visualWidgetService->getProp(QStringLiteral("mesh.global.wire")))
+        {
+            visible = wire->GetVisibility() != 0;
+        }
+    }
+
+    const QSignalBlocker blocker(ui->checkBoxShowEdges);
+    ui->checkBoxShowEdges->setChecked(visible);
+}
+
+void GridEditingWidget::applyEdgeVisibility(bool visible)
+{
+    setGlobalValue(kGlobalEdgesVisibleKey, visible);
+
+    if (!m_visualWidgetService)
+        m_visualWidgetService = ServiceRegistry::instance().getService<VisualWidgetService>();
+    if (m_visualWidgetService)
+    {
+        if (auto* surf = vtkActor::SafeDownCast(
+                m_visualWidgetService->getProp(kImportedMeshSurfacePropId));
+            surf && surf->GetProperty())
+        {
+            surf->GetProperty()->SetEdgeVisibility(visible ? 1 : 0);
+        }
+        if (m_visualWidgetService->getProp(QStringLiteral("mesh.global.wire")))
+            m_visualWidgetService->setVisible(QStringLiteral("mesh.global.wire"), visible, false);
+    }
+
+    QVariantMap payload;
+    payload.insert(QStringLiteral("visible"), visible);
+    payload.insert(QStringLiteral("userExplicit"), true);
+    EventManager::instance().sendEvent(kEventMeshEdgesChanged, payload);
+
+    if (m_visualWidgetService)
+        m_visualWidgetService->render();
+}
+
 void GridEditingWidget::updateContextPresentation()
 {
     if (!ui)
@@ -2025,6 +2099,12 @@ void GridEditingWidget::updateContextPresentation()
         ui->labelColorMode->setVisible(!postViewActive);
     if (ui->comboBoxColorMode)
         ui->comboBoxColorMode->setVisible(!postViewActive);
+    if (ui->checkBoxShowEdges)
+    {
+        ui->checkBoxShowEdges->setVisible(!postViewActive);
+        if (!postViewActive)
+            syncEdgeCheckBoxFromViewport();
+    }
     if (ui->treeWidgetFilterValues && ui->treeWidgetFilterValues->headerItem())
         ui->treeWidgetFilterValues->headerItem()->setText(
             0, postViewActive ? QStringLiteral("结果筛选项") : QStringLiteral("筛选项"));

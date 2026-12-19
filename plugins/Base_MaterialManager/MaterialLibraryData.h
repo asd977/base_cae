@@ -20,6 +20,7 @@ struct MaterialEntry
     bool transitionOnly = false;
     int transitionMatype = -1;
     QString seepageModelKey;
+    QString permeabilityUnit = QStringLiteral("Lu"); // display only, persisted K values are in Lu
     QString creepModelKey;
     QMap<QString, QString> seepageProperties;
 };

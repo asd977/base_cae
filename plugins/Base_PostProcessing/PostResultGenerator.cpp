@@ -504,9 +504,11 @@ QVector<Element> expandElements(const Mesh& mesh, const ExcavationVisibility& vi
         if (element.type == 1 && visibility.enabled)
         {
             // A negative layer installs a bolt, whereas it removes a rock element.
-            const bool active = activeBars ? activeBars->contains(element.id)
-                : visibility.reinforced &&
-                      (visibility.fullyExcavated || element.layer >= -visibility.completedLevel);
+            // A truncated run can leave future bolts with a non-void MATYPE.
+            const bool installed = visibility.fullyExcavated ||
+                                   element.layer >= -visibility.completedLevel;
+            const bool active = visibility.reinforced && installed &&
+                                (!activeBars || activeBars->contains(element.id));
             if (active)
                 appendExpanded(element, expanded);
         }

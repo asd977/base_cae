@@ -27,12 +27,16 @@
 #include <QDirIterator>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -875,29 +879,23 @@ int main(int argc, char** argv)
             check(!motherCombo->isVisibleTo(derivedPage),
                   "motherRockCombo hidden when excavation state is ordinary rock");
 
-            // 切换为开挖岩类（-1），选择母岩 11 -> 树节点自动挂到 motherNode 之下并带（开挖）后缀
-            const int excIdx = stateCombo->findData(QStringLiteral("-1"));
-            check(excIdx >= 0, "Excavation state -1 option present");
-            stateCombo->setCurrentIndex(excIdx);
+            // 日常界面仅提供“普通围岩（0）”与“再生材料（1）”，不展示冗余的“-1”选项
+            check(stateCombo->findData(QStringLiteral("-1")) < 0,
+                  "Excavation state -1 hidden by default for ordinary rock");
+
+            // 切换为再生材料（1），选择母岩 11 -> 树节点自动挂到 motherNode 之下并带（再生）后缀
+            const int rebornIdx = stateCombo->findData(QStringLiteral("1"));
+            check(rebornIdx >= 0, "Reborn state 1 option present");
+            stateCombo->setCurrentIndex(rebornIdx);
             app.processEvents();
             check(motherCombo->isVisibleTo(derivedPage),
-                  "motherRockCombo visible when excavation state is -1");
+                  "motherRockCombo visible when excavation state is 1");
             const int motherOptIdx = motherCombo->findData(QStringLiteral("11"));
             check(motherOptIdx >= 0, "Mother rock MATYPE 11 listed in dropdown");
             motherCombo->setCurrentIndex(motherOptIdx);
             app.processEvents();
             check(derivedNode->parent() == motherNode,
-                  "Derived excavation rock reparented under mother rock node");
-            check(derivedNode->text(0).endsWith(QStringLiteral("（开挖）")),
-                  QStringLiteral("Expected （开挖） suffix, got: %1").arg(derivedNode->text(0)));
-
-            // 切换为再生材料（1）-> 仍挂在 motherNode 下，后缀变为（再生）
-            const int rebornIdx = stateCombo->findData(QStringLiteral("1"));
-            check(rebornIdx >= 0, "Reborn state 1 option present");
-            stateCombo->setCurrentIndex(rebornIdx);
-            app.processEvents();
-            check(derivedNode->parent() == motherNode,
-                  "Reborn rock stays under mother rock node");
+                  "Reborn rock reparented under mother rock node");
             check(derivedNode->text(0).endsWith(QStringLiteral("（再生）")),
                   QStringLiteral("Expected （再生） suffix, got: %1").arg(derivedNode->text(0)));
 
@@ -1040,6 +1038,218 @@ int main(int argc, char** argv)
                               .arg(namesBeforeReload.join(QStringLiteral(", ")),
                                    namesAfterReload.join(QStringLiteral(", "))));
                 }
+            }
+
+            // 验证大统一自动归并与旧工程半开挖动态兼容：
+            // 1) 同参数旧工程全开挖岩（MAT 35, state=-1, α=0）重载后自动并入母岩（MAT 11），
+            //    保留半开挖（MAT 36, state=-1, α=0.5，下拉框动态兼容显示 -1）与再生（MAT 40, state=1）；
+            // 2) 同参数一维杆单元（MAT 60/61）自动合并，不同参数杆单元（MAT 62）保持独立。
+            auto addAndFindId = [&](const QString& modelKey) -> QString
+            {
+                QSet<QString> existing;
+                for (const auto& pair : matSvc->assignableMaterialEntries())
+                    existing.insert(pair.first);
+                matSvc->addMaterialFromMenu(modelKey);
+                app.processEvents();
+                for (const auto& pair : matSvc->assignableMaterialEntries())
+                {
+                    if (!existing.contains(pair.first))
+                        return pair.first;
+                }
+                return QString();
+            };
+            auto setFieldText = [&](ProjectNode* node, const QString& colName, const QString& val)
+            {
+                if (!node || !node->getPage())
+                    return false;
+                tree->setCurrentItem(node);
+                app.processEvents();
+                QWidget* pageWidget = node->getPage()->getWidget();
+                for (QLineEdit* edit : pageWidget->findChildren<QLineEdit*>())
+                {
+                    if (edit && edit->property("columnName").toString() == colName)
+                    {
+                        edit->setText(val);
+                        emit edit->textEdited(val);
+                        app.processEvents();
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            const QString fullExcId = addAndFindId(QStringLiteral("huangjinping_underground_plant"));
+            const QString halfExcId = addAndFindId(QStringLiteral("huangjinping_underground_plant"));
+            const QString rebornId = addAndFindId(QStringLiteral("huangjinping_underground_plant"));
+            check(!fullExcId.isEmpty() && !halfExcId.isEmpty() && !rebornId.isEmpty(),
+                  "Added rock entries for consolidation check");
+            check(matSvc->assignMatypesToMaterial(fullExcId, {35}, &assignDiag), "Assign MATYPE 35");
+            check(matSvc->assignMatypesToMaterial(halfExcId, {36}, &assignDiag), "Assign MATYPE 36");
+            check(matSvc->assignMatypesToMaterial(rebornId, {40}, &assignDiag), "Assign MATYPE 40");
+            app.processEvents();
+            if (ProjectNode* rebornNode = findNodeByUuid(rebornId))
+            {
+                tree->setCurrentItem(rebornNode);
+                app.processEvents();
+                QWidget* pageWidget = rebornNode->getPage()->getWidget();
+                auto* stCombo = pageWidget->findChild<QComboBox*>(QStringLiteral("excavationStateCombo"));
+                auto* moCombo = pageWidget->findChild<QComboBox*>(QStringLiteral("motherRockCombo"));
+                check(stCombo && moCombo, "Reborn combos exist");
+                stCombo->setCurrentIndex(stCombo->findData(QStringLiteral("1")));
+                app.processEvents();
+                moCombo->setCurrentIndex(moCombo->findData(QStringLiteral("11")));
+                app.processEvents();
+            }
+
+            const QString barA = addAndFindId(QStringLiteral("huangjinping_bar_element"));
+            const QString barB = addAndFindId(QStringLiteral("huangjinping_bar_element"));
+            const QString barC = addAndFindId(QStringLiteral("huangjinping_bar_element"));
+            check(!barA.isEmpty() && !barB.isEmpty() && !barC.isEmpty(),
+                  "Added bar entries for consolidation check");
+            check(matSvc->assignMatypesToMaterial(barA, {60}, &assignDiag), "Assign MATYPE 60 to barA");
+            check(matSvc->assignMatypesToMaterial(barB, {61}, &assignDiag), "Assign MATYPE 61 to barB");
+            check(matSvc->assignMatypesToMaterial(barC, {62}, &assignDiag), "Assign MATYPE 62 to barC");
+            app.processEvents();
+            check(setFieldText(findNodeByUuid(barC), QStringLiteral("杆面积（m2）"), QStringLiteral("0.004")),
+                  "Set distinct bar area on barC");
+
+            check(matSvc->saveProject(), "Save project before legacy JSON patch");
+            {
+                const QString matJsonPath = QDir(
+                    PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString())
+                    .filePath(PublicConstants::kMaterialProjectFileName);
+                QFile matFile(matJsonPath);
+                check(matFile.open(QIODevice::ReadOnly), "Open saved material.json for legacy patch");
+                QJsonObject rootObj = QJsonDocument::fromJson(matFile.readAll()).object();
+                matFile.close();
+                QJsonArray modelsArr = rootObj.value(QStringLiteral("models")).toArray();
+                for (int mi = 0; mi < modelsArr.size(); ++mi)
+                {
+                    QJsonObject mObj = modelsArr.at(mi).toObject();
+                    if (mObj.value(QStringLiteral("key")).toString() !=
+                        QStringLiteral("huangjinping_underground_plant"))
+                        continue;
+                    QJsonArray entriesArr = mObj.value(QStringLiteral("entries")).toArray();
+                    for (int ei = 0; ei < entriesArr.size(); ++ei)
+                    {
+                        QJsonObject eObj = entriesArr.at(ei).toObject();
+                        const QString eid = eObj.value(QStringLiteral("id")).toString();
+                        if (eid == fullExcId || eid == halfExcId)
+                        {
+                            QJsonObject props = eObj.value(QStringLiteral("properties")).toObject();
+                            props.insert(QStringLiteral("岩类分区"), QStringLiteral("-1"));
+                            props.insert(QStringLiteral("母岩材料编号"), QStringLiteral("11"));
+                            props.insert(QStringLiteral("半开挖区荷载释放系数"),
+                                         eid == fullExcId ? QStringLiteral("0") : QStringLiteral("0.5"));
+                            eObj.insert(QStringLiteral("properties"), props);
+                            entriesArr.replace(ei, eObj);
+                        }
+                    }
+                    mObj.insert(QStringLiteral("entries"), entriesArr);
+                    modelsArr.replace(mi, mObj);
+                }
+                rootObj.insert(QStringLiteral("models"), modelsArr);
+                check(matFile.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                          matFile.write(QJsonDocument(rootObj).toJson()) > 0,
+                      "Write patched legacy material.json");
+                matFile.close();
+            }
+
+            check(matSvc->loadProject(), "Reload project to trigger auto-consolidation");
+            app.processEvents();
+
+            const QHash<int, int> remap = matSvc->consolidatedSolverMatypeMap();
+            check(remap.value(35, 0) == 11,
+                  QStringLiteral("Pure full-excavation rock 35 consolidated into mother 11 (got %1)")
+                      .arg(remap.value(35, 0)));
+            check(!remap.contains(36), "Half-excavation rock 36 kept separate from mother rock");
+            check(!remap.contains(40), "Reborn concrete 40 kept separate from mother rock");
+            check(remap.value(61, 0) == 60,
+                  QStringLiteral("Identical bar 61 consolidated into 60 (got %1)").arg(remap.value(61, 0)));
+            check(!remap.contains(62), "Distinct bar 62 kept separate");
+
+            const QMap<int, RockMaterialInfo> infos = matSvc->rockMaterialInfos();
+            check(infos.contains(11) && infos.contains(35) &&
+                      infos[35].entryId == infos[11].entryId && infos[35].excavationState == 0,
+                  "MATYPE 35 now belongs to mother rock 11 entry with ordinary rock state");
+            check(infos.contains(36) && infos[36].excavationState == -1,
+                  "Half-excavation MATYPE 36 retains excavation state -1");
+            check(infos.contains(40) && infos[40].excavationState == 1 && infos[40].motherMatype == 11,
+                  "Reborn MATYPE 40 retains reborn state 1 and mother 11");
+
+            // 验证旧工程保留的半开挖条目在属性页中动态兼容展示 -1 选项
+            if (ProjectNode* halfNode = findNodeByUuid(infos[36].entryId))
+            {
+                tree->setCurrentItem(halfNode);
+                app.processEvents();
+                auto* halfCombo = halfNode->getPage()->getWidget()->findChild<QComboBox*>(
+                    QStringLiteral("excavationStateCombo"));
+                check(halfCombo && halfCombo->currentData().toString() == QStringLiteral("-1"),
+                      "Legacy half-excavation entry dynamically exposes and selects -1 state");
+            }
+
+            // 验证锚杆材料选项列表与锚杆布置页交互升级（默认长度+方向、实际间排距、正数施工级、全长分段、越界截断）
+            const auto barOptions = matSvc->barMaterialOptions();
+            bool hasBar60 = false;
+            bool hasBar62 = false;
+            for (const BarMaterialOption& opt : barOptions)
+            {
+                if (opt.canonicalMatype == 60)
+                    hasBar60 = true;
+                if (opt.canonicalMatype == 62)
+                    hasBar62 = true;
+            }
+            check(hasBar60 && hasBar62,
+                  "barMaterialOptions exposes consolidated bar materials 60 and 62");
+
+            QSet<QString> beforeBarNodes;
+            for (QTreeWidgetItemIterator it(tree); *it; ++it)
+            {
+                if (auto* n = dynamic_cast<ProjectNode*>(*it);
+                    n && n->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("BarElementPlacement"))
+                {
+                    beforeBarNodes.insert(n->getUuid());
+                }
+            }
+            EventManager::instance().sendEvent(PublicConstants::kActionPreprocessBarElements);
+            app.processEvents();
+            ProjectNode* barNode = nullptr;
+            for (QTreeWidgetItemIterator it(tree); *it; ++it)
+            {
+                if (auto* n = dynamic_cast<ProjectNode*>(*it);
+                    n && n->data(0, ProjectNode::RoleKind).toString() == QStringLiteral("BarElementPlacement") &&
+                    !beforeBarNodes.contains(n->getUuid()))
+                {
+                    barNode = n;
+                    break;
+                }
+            }
+            check(barNode && barNode->getPage(), "BarElementPlacement node created");
+            if (barNode && barNode->getPage())
+            {
+                BasePage* barPage = barNode->getPage();
+                const QJsonObject defaults = barPage->saveJson();
+                check(defaults.value(QStringLiteral("definition_mode")).toInt(-1) == 0,
+                      "Bar placement defaults to HeadLengthDirection (0)");
+                check(defaults.value(QStringLiteral("surface_spacing_mode")).toInt(-1) == 1,
+                      "Bar surface placement defaults to actual spacing mode (1)");
+                check(defaults.value(QStringLiteral("boundary_policy")).toInt(-1) == 1,
+                      "Bar placement defaults to ClipToBoundary (1)");
+                check(defaults.value(QStringLiteral("installation_layer")).toInt(0) == -1 &&
+                          defaults.value(QStringLiteral("installation_stage")).toInt(0) == 1,
+                      "Bar placement stage 1 maps to installation_layer=-1");
+                QJsonObject custom = defaults;
+                custom.insert(QStringLiteral("installation_stage"), 3);
+                custom.remove(QStringLiteral("installation_layer"));
+                custom.insert(QStringLiteral("anchoring_mode"), 1);
+                custom.insert(QStringLiteral("segment_count"), 5);
+                barPage->loadJson(custom);
+                app.processEvents();
+                const QJsonObject saved = barPage->saveJson();
+                check(saved.value(QStringLiteral("installation_layer")).toInt(0) == -3 &&
+                          saved.value(QStringLiteral("anchoring_mode")).toInt(-1) == 1 &&
+                          saved.value(QStringLiteral("segment_count")).toInt(0) == 5,
+                      "Bar placement round-trips positive stage 3 -> -3 and full-length 5 segments");
             }
         }
 
@@ -1320,6 +1530,32 @@ int main(int argc, char** argv)
                 panel.hide();
             }
             mainWin->hide();
+        }
+
+        // 验证网格「显示控制」面板新增的「显示网格线」开关存在并同步全局状态
+        {
+            EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshDisplayPanel);
+            app.processEvents();
+            QCheckBox* edgeCheck = nullptr;
+            for (QWidget* w : QApplication::allWidgets())
+            {
+                if (auto* cb = qobject_cast<QCheckBox*>(w);
+                    cb && cb->objectName() == QStringLiteral("checkBoxShowEdges"))
+                {
+                    edgeCheck = cb;
+                    break;
+                }
+            }
+            check(edgeCheck != nullptr && edgeCheck->text() == QStringLiteral("显示网格线"),
+                  "Mesh Display Control contains checkBoxShowEdges ('显示网格线')");
+            edgeCheck->setChecked(false);
+            app.processEvents();
+            check(!PublicVariables::instance().get(QStringLiteral("mesh.display.edges.visible")).toBool(),
+                  "Unchecking checkBoxShowEdges updates mesh.display.edges.visible to false");
+            edgeCheck->setChecked(true);
+            app.processEvents();
+            check(PublicVariables::instance().get(QStringLiteral("mesh.display.edges.visible")).toBool(),
+                  "Checking checkBoxShowEdges updates mesh.display.edges.visible to true");
         }
 
         std::cout << "PASS: ModelTreeUxChecks (168 themed HiDPI icons, visualization toolbar, conditional visibility, direct navigation, mesh tool cleanup, cmdId menus, scene stability, multi-selection)\n";

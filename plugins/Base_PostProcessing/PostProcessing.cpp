@@ -3058,6 +3058,10 @@ void PostProcessing::prepareResultRootAsync(const QString& projectDir, const QSt
                         QStringLiteral("保存位置：%1")
                             .arg(QDir::toNativeSeparators(outputDir)));
                     qInfo().noquote() << logLines.join(QLatin1Char('\n'));
+                    EventManager::instance().sendEvent(
+                        QStringLiteral("post.results.prepared"),
+                        QVariantMap{{QStringLiteral("projectDir"), projectPath},
+                                    {QStringLiteral("resultRoot"), rootPath}});
                 }
                 else
                 {

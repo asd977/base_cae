@@ -71,6 +71,20 @@ bool isComputableMatype(int matype)
     return matype >= FIRST_COMPUTABLE_MATYPE;
 }
 
+void ensureDarcyDefaults(MaterialEntry& entry)
+{
+    if (entry.seepageModelKey.isEmpty())
+        entry.seepageModelKey = QStringLiteral("jk_corewall_steady_seepage");
+    for (const auto& model : createSeepageSubModels())
+    {
+        if (model.key != entry.seepageModelKey) continue;
+        for (const QString& column : model.columns)
+            if (!MaterialManager::isAutoNumberColumn(column) && !entry.seepageProperties.contains(column))
+                entry.seepageProperties.insert(column, defaultMaterialPropertyValue(model.key, column));
+        break;
+    }
+}
+
 bool isDamStaticModel(const QString& modelKey)
 {
     static const QSet<QString> keys = {
@@ -604,6 +618,109 @@ void syncAutoNumberProperties(MaterialModel* model, MaterialEntry* entry)
         }
     }
 }
+
+double parseDoubleProp(const QMap<QString, QString>& props, const QString& key, bool* ok = nullptr)
+{
+    bool parsed = false;
+    const QString raw = props.value(key).trimmed();
+    const double val = raw.isEmpty() ? 0.0 : raw.toDouble(&parsed);
+    if (ok)
+        *ok = parsed && std::isfinite(val);
+    return (parsed && std::isfinite(val)) ? val : 0.0;
+}
+
+int parseIntProp(const QMap<QString, QString>& props, const QString& key, bool* ok = nullptr)
+{
+    bool parsed = false;
+    const double val = parseDoubleProp(props, key, &parsed);
+    if (ok)
+        *ok = parsed;
+    return parsed ? static_cast<int>(std::llround(val)) : 0;
+}
+
+bool materialValuesEqual(const QString& a, const QString& b)
+{
+    const QString ta = a.trimmed();
+    const QString tb = b.trimmed();
+    if (ta == tb)
+        return true;
+
+    bool okA = false;
+    bool okB = false;
+    const double da = ta.isEmpty() ? 0.0 : ta.toDouble(&okA);
+    const double db = tb.isEmpty() ? 0.0 : tb.toDouble(&okB);
+    if (ta.isEmpty())
+        okA = true;
+    if (tb.isEmpty())
+        okB = true;
+    if (okA && okB && std::isfinite(da) && std::isfinite(db))
+    {
+        const double scale = qMax(1.0, qMax(std::fabs(da), std::fabs(db)));
+        return std::fabs(da - db) <= 1.0e-6 * scale;
+    }
+    return false;
+}
+
+int canonicalMatypeForEntry(const MaterialModel& model, const MaterialEntry& entry)
+{
+    QList<int> matypes;
+    matypes.reserve(entry.appliedMatypes.size());
+    for (int matype : entry.appliedMatypes)
+    {
+        if (isComputableMatype(matype))
+            matypes.append(matype);
+    }
+    if (matypes.isEmpty())
+        return -1;
+    std::sort(matypes.begin(), matypes.end());
+
+    if (model.key == QStringLiteral("huangjinping_underground_plant") &&
+        parseIntProp(entry.properties, QStringLiteral("岩类分区")) == 0)
+    {
+        bool oriOk = false;
+        const int ori = parseIntProp(entry.properties, QStringLiteral("母岩材料编号"), &oriOk);
+        if (oriOk && isComputableMatype(ori) && entry.appliedMatypes.contains(ori))
+            return ori;
+    }
+    return matypes.first();
+}
+
+bool samePhysicalProperties(const MaterialModel& model, const MaterialEntry& a,
+                            const MaterialEntry& b, const QSet<QString>& ignoredKeys)
+{
+    if (a.seepageModelKey != b.seepageModelKey || a.creepModelKey != b.creepModelKey)
+        return false;
+
+    QSet<QString> seepageKeys;
+    for (auto it = a.seepageProperties.constBegin(); it != a.seepageProperties.constEnd(); ++it)
+        seepageKeys.insert(it.key());
+    for (auto it = b.seepageProperties.constBegin(); it != b.seepageProperties.constEnd(); ++it)
+        seepageKeys.insert(it.key());
+    for (const QString& key : std::as_const(seepageKeys))
+    {
+        if (MaterialManager::isAutoNumberColumn(key))
+            continue;
+        if (!materialValuesEqual(a.seepageProperties.value(key), b.seepageProperties.value(key)))
+            return false;
+    }
+
+    QSet<QString> keys;
+    for (const QString& col : model.columns)
+        keys.insert(col);
+    for (auto it = a.properties.constBegin(); it != a.properties.constEnd(); ++it)
+        keys.insert(it.key());
+    for (auto it = b.properties.constBegin(); it != b.properties.constEnd(); ++it)
+        keys.insert(it.key());
+
+    for (const QString& key : std::as_const(keys))
+    {
+        if (MaterialManager::isAutoNumberColumn(key) || ignoredKeys.contains(key))
+            continue;
+        if (!materialValuesEqual(a.properties.value(key), b.properties.value(key)))
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 MaterialManager::MaterialManager()
@@ -702,6 +819,8 @@ bool MaterialManager::saveProject()
                             hasValidTransition ? entry.transitionMatype : -1);
 
             entryObj.insert(QStringLiteral("seepage_model_key"), entry.seepageModelKey);
+            if (entry.permeabilityUnit != QStringLiteral("Lu"))
+                entryObj.insert(QStringLiteral("permeability_unit"), entry.permeabilityUnit);
             entryObj.insert(QStringLiteral("creep_model_key"), entry.creepModelKey);
             QJsonObject seepagePropertiesObj;
             for (auto it = entry.seepageProperties.constBegin();
@@ -829,7 +948,7 @@ bool MaterialManager::loadProject()
                         continue;
                     }
                     entry.properties.insert(it.key(), it.value().toString());
-                    if (!m_models[modelIndex].columns.contains(it.key()))
+                    if (key != QStringLiteral("darcy_seepage") && !m_models[modelIndex].columns.contains(it.key()))
                     {
                         m_models[modelIndex].columns.append(it.key());
                     }
@@ -944,6 +1063,11 @@ bool MaterialManager::loadProject()
                             break;
                         }
                     };
+                const QString unit = entryObj.value(QStringLiteral("permeability_unit")).toString();
+                if (unit == QStringLiteral("m/s") || unit == QStringLiteral("cm/s"))
+                    entry.permeabilityUnit = unit;
+                if (key == QStringLiteral("darcy_seepage"))
+                    ensureDarcyDefaults(entry);
                 ensureSupplementalDefaults(entry.seepageModelKey);
                 ensureSupplementalDefaults(entry.creepModelKey);
 
@@ -996,6 +1120,7 @@ bool MaterialManager::loadProject()
     }
 
     ensureEntryIds();
+    consolidateRedundantMaterials();
     compileMaterialGroupsToMesh();
     notifyLibraryChanged();
     // 工程打开时会在后台重建条目页面，避免把条目高亮残留到初始状态。
@@ -1133,6 +1258,8 @@ QString MaterialManager::addMaterialToModel(const QString& modelKey, bool addToP
                                                : defaultMaterialPropertyValue(model->key, column));
     }
 
+    if (modelKey == QStringLiteral("darcy_seepage"))
+        ensureDarcyDefaults(entry);
     model->materials.append(entry);
 
     if (addToProjectTree)
@@ -1176,14 +1303,6 @@ void MaterialManager::setupTreeWidget()
                             .trimmed() == QStringLiteral("0") &&
                     !clickedEntry->appliedMatypes.isEmpty())
                 {
-                    ContextMenuHub::addAction(menu, this, QStringLiteral("派生开挖岩类"),
-                                              [this, uuid]
-                                              {
-                                                  const QString derivedId =
-                                                      deriveRockMaterial(uuid, -1);
-                                                  if (!derivedId.isEmpty())
-                                                      focusOnMaterial(derivedId);
-                                              });
                     ContextMenuHub::addAction(menu, this, QStringLiteral("派生再生材料"),
                                               [this, uuid]
                                               {
@@ -1325,6 +1444,25 @@ void MaterialManager::newProjectForPath(const QString& workPath)
 {
     m_workPath = workPath;
 
+    // 若旧的“材料”根节点仍挂在工程树中（例如单独重载材料工程而未先清空整棵工程树），
+    // 需先将其从树中摘除并释放，再销毁各材料页面，避免树节点保留悬空 BasePage 指针。
+    if (m_projectManagerService && !m_rootItemUuid.isEmpty())
+    {
+        if (ProjectNode* liveRoot = m_projectManagerService->findNodeByUuid(m_rootItemUuid))
+        {
+            if (auto* parentNode = dynamic_cast<ProjectNode*>(liveRoot->parent()))
+                parentNode->removeChild(liveRoot);
+            else if (QTreeWidgetItem* parentItem = liveRoot->parent())
+                parentItem->removeChild(liveRoot);
+            delete liveRoot;
+        }
+    }
+    m_rootItemUuid.clear();
+    m_rootItem = nullptr;
+    m_modelItems.clear();
+    m_entryItems.clear();
+    m_transitionNode = nullptr;
+
     qDeleteAll(m_modelWidgets);
     m_modelWidgets.clear();
     qDeleteAll(m_entryWidgets);
@@ -1333,11 +1471,7 @@ void MaterialManager::newProjectForPath(const QString& workPath)
     delete m_materialManagerWidget;
     m_materialManagerWidget = nullptr;
     m_transitionPage = nullptr;
-    m_transitionNode = nullptr;
 
-    m_rootItem = nullptr;
-    m_modelItems.clear();
-    m_entryItems.clear();
     m_addedEntryIds.clear();
     m_materialTransitions.clear();
     m_selectedMatypes.clear();
@@ -1361,7 +1495,8 @@ void MaterialManager::newProjectForPath(const QString& workPath)
     }
 
     m_rootItem = new ProjectNode(QString("材料"));
-    m_rootItem->setData(0, ProjectNode::RoleUuid, m_rootItem->getUuid());
+    m_rootItemUuid = m_rootItem->getUuid();
+    m_rootItem->setData(0, ProjectNode::RoleUuid, m_rootItemUuid);
     m_rootItem->setData(0, ProjectNode::RoleModule, QString("Material"));
     m_rootItem->setData(0, ProjectNode::RoleKind, QStringLiteral("MaterialRoot"));
     m_rootItem->setPage(m_materialManagerWidget);
@@ -1506,7 +1641,17 @@ bool MaterialManager::changeEntryModel(const QString& entryId,
 
     MaterialEntry movedEntry = m_models[sourceModelIndex].materials.at(sourceEntryIndex);
     MaterialModel& targetModel = m_models[targetModelIndex];
+    if (targetModel.key == QStringLiteral("darcy_seepage"))
+    {
+        if (!movedEntry.creepModelKey.isEmpty())
+        {
+            if (error) *error = QStringLiteral("请先取消流变模型。");
+            return false;
+        }
+        ensureDarcyDefaults(movedEntry);
+    }
     if (movedEntry.appliedMatypes.contains(2) &&
+        targetModel.key != QStringLiteral("darcy_seepage") &&
         targetModel.key != QStringLiteral("linear_elastic") &&
         targetModel.key != QStringLiteral("planar_elastic_beam"))
     {
@@ -1742,6 +1887,7 @@ void MaterialManager::setValueStrings(QVector<QStringList> values)
     }
 
     ensureEntryIds();
+    consolidateRedundantMaterials();
     compileMaterialGroupsToMesh();
     notifyLibraryChanged();
 }
@@ -2037,6 +2183,199 @@ void MaterialManager::ensureEntryIds()
         }
     }
     normalizeMaterialNames();
+}
+
+bool MaterialManager::consolidateRedundantMaterials()
+{
+    bool changed = false;
+
+    auto absorbInto = [this](MaterialModel& model, MaterialEntry& target,
+                             const MaterialEntry& source)
+    {
+        for (int matype : source.appliedMatypes)
+        {
+            if (!isComputableMatype(matype))
+                continue;
+            target.appliedMatypes.insert(matype);
+            m_matypeOwnerById.insert(matype, target.id);
+        }
+        for (const DomainKey& gk : source.appliedGroups)
+        {
+            if (!target.appliedGroups.contains(gk))
+            {
+                target.appliedGroups.push_back(gk);
+                qint64 order = source.appliedGroupOrder.value(gk, 0);
+                if (order <= 0)
+                    order = ++m_nextGroupOrder;
+                else
+                    m_nextGroupOrder = qMax(m_nextGroupOrder, order);
+                target.appliedGroupOrder.insert(gk, order);
+            }
+        }
+        for (auto it = m_matypeOwnerById.begin(); it != m_matypeOwnerById.end();)
+        {
+            if (it.value() == source.id)
+                it = m_matypeOwnerById.erase(it);
+            else
+                ++it;
+        }
+        m_addedEntryIds.remove(source.id);
+        m_groupCoverageCache.remove(source.id);
+        m_selectedMatypes.remove(source.id);
+        m_selectedMatypeSets.remove(source.id);
+        m_previewMatypes.remove(source.id);
+        m_preDeleteMatypes.remove(source.id);
+        m_selectedGroups.remove(source.id);
+        m_previewGroups.remove(source.id);
+        m_preDeleteGroups.remove(source.id);
+        syncAutoNumberProperties(&model, &target);
+    };
+
+    // 1) 围岩开挖模型：将与母岩物理参数完全一致的纯全开挖派生项（岩类分区=-1，
+    //    半开挖释放系数=0，再生级次=0）无损并入对应母岩，保留原始网格 MATYPE 分区；
+    //    半开挖（释放系数>0）、参数不同的开挖项与再生材料（岩类分区=1）完整保留。
+    if (MaterialModel* rockModel = findModel(QStringLiteral("huangjinping_underground_plant")))
+    {
+        static const QSet<QString> ignoredRockKeys = {
+            QStringLiteral("母岩材料编号"),
+            QStringLiteral("岩类分区"),
+            QStringLiteral("半开挖区荷载释放系数"),
+            QStringLiteral("再生时对应开挖级")
+        };
+
+        QHash<int, int> motherIdxByMatype;
+        for (int i = 0; i < rockModel->materials.size(); ++i)
+        {
+            const MaterialEntry& entry = rockModel->materials.at(i);
+            if (!m_addedEntryIds.contains(entry.id) || entry.transitionOnly)
+                continue;
+            if (parseIntProp(entry.properties, QStringLiteral("岩类分区")) != 0)
+                continue;
+            for (int matype : entry.appliedMatypes)
+            {
+                if (isComputableMatype(matype) && !motherIdxByMatype.contains(matype))
+                    motherIdxByMatype.insert(matype, i);
+            }
+        }
+
+        QVector<int> removedIndices;
+        QHash<int, int> absorbedToMotherCanonical;
+        for (int i = 0; i < rockModel->materials.size(); ++i)
+        {
+            const MaterialEntry& entry = rockModel->materials.at(i);
+            if (!m_addedEntryIds.contains(entry.id) || entry.transitionOnly)
+                continue;
+            if (parseIntProp(entry.properties, QStringLiteral("岩类分区")) != -1)
+                continue;
+            const double alfaBa =
+                parseDoubleProp(entry.properties, QStringLiteral("半开挖区荷载释放系数"));
+            const int laReborn =
+                parseIntProp(entry.properties, QStringLiteral("再生时对应开挖级"));
+            // 与 Fortran EXCAIIWL (CAE07.f90:7079-7083) 一致：ALFA_BA<=0.001 与 1.0 均按全释放(1.0)计算，
+            // 仅 (0.001, 1.0) 区间为半开挖部分释放，必须独立保留。
+            const bool isPartialRelease =
+                (alfaBa > 1.0e-3 && std::fabs(alfaBa - 1.0) > 1.0e-6);
+            if (isPartialRelease || laReborn != 0)
+                continue;
+
+            bool oriOk = false;
+            const int ori = parseIntProp(entry.properties, QStringLiteral("母岩材料编号"), &oriOk);
+            if (!oriOk || !isComputableMatype(ori) || !motherIdxByMatype.contains(ori))
+                continue;
+            const int motherIdx = motherIdxByMatype.value(ori);
+            if (motherIdx == i || motherIdx < 0 || motherIdx >= rockModel->materials.size())
+                continue;
+
+            if (!samePhysicalProperties(*rockModel, rockModel->materials.at(motherIdx), entry,
+                                        ignoredRockKeys))
+            {
+                continue;
+            }
+
+            MaterialEntry& mother = rockModel->materials[motherIdx];
+            const int motherCanonical = canonicalMatypeForEntry(*rockModel, mother);
+            if (isComputableMatype(motherCanonical))
+            {
+                const int curMotherOri =
+                    parseIntProp(mother.properties, QStringLiteral("母岩材料编号"));
+                if (!isComputableMatype(curMotherOri))
+                {
+                    mother.properties.insert(QStringLiteral("母岩材料编号"),
+                                             QString::number(motherCanonical));
+                }
+                for (int matype : entry.appliedMatypes)
+                {
+                    if (isComputableMatype(matype))
+                        absorbedToMotherCanonical.insert(matype, motherCanonical);
+                }
+            }
+
+            absorbInto(*rockModel, mother, entry);
+            removedIndices.push_back(i);
+            changed = true;
+        }
+
+        for (int k = removedIndices.size() - 1; k >= 0; --k)
+            rockModel->materials.removeAt(removedIndices.at(k));
+
+        if (!absorbedToMotherCanonical.isEmpty())
+        {
+            for (MaterialEntry& entry : rockModel->materials)
+            {
+                if (!m_addedEntryIds.contains(entry.id))
+                    continue;
+                if (parseIntProp(entry.properties, QStringLiteral("岩类分区")) == 0)
+                    continue;
+                bool oriOk = false;
+                const int ori =
+                    parseIntProp(entry.properties, QStringLiteral("母岩材料编号"), &oriOk);
+                if (oriOk && absorbedToMotherCanonical.contains(ori))
+                {
+                    entry.properties.insert(
+                        QStringLiteral("母岩材料编号"),
+                        QString::number(absorbedToMotherCanonical.value(ori)));
+                }
+            }
+        }
+    }
+
+    // 2) 锚杆/锚索杆单元：将物理参数完全相同的已分配杆材料自动合并为单一材料条目，
+    //    既精简材料树，又压缩求解器 MASET_MO 数量（避开 CAVEIKEY MAXIG=600 上限）。
+    if (MaterialModel* barModel = findModel(QStringLiteral("huangjinping_bar_element")))
+    {
+        static const QSet<QString> noExtraIgnored;
+        QVector<int> keptIndices;
+        QVector<int> removedIndices;
+        for (int i = 0; i < barModel->materials.size(); ++i)
+        {
+            const MaterialEntry& entry = barModel->materials.at(i);
+            if (!m_addedEntryIds.contains(entry.id) || entry.transitionOnly)
+                continue;
+            if (entry.appliedMatypes.isEmpty() && entry.appliedGroups.isEmpty())
+                continue;
+
+            bool merged = false;
+            for (int keptIdx : std::as_const(keptIndices))
+            {
+                if (samePhysicalProperties(*barModel, barModel->materials.at(keptIdx), entry,
+                                           noExtraIgnored))
+                {
+                    absorbInto(*barModel, barModel->materials[keptIdx], entry);
+                    removedIndices.push_back(i);
+                    changed = true;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged)
+                keptIndices.push_back(i);
+        }
+
+        for (int k = removedIndices.size() - 1; k >= 0; --k)
+            barModel->materials.removeAt(removedIndices.at(k));
+    }
+
+    return changed;
 }
 
 void MaterialManager::normalizeMaterialNames()
@@ -2462,6 +2801,67 @@ QMap<int, RockMaterialInfo> MaterialManager::rockMaterialInfos() const
     return result;
 }
 
+QVector<BarMaterialOption> MaterialManager::barMaterialOptions() const
+{
+    QVector<BarMaterialOption> options;
+    for (const auto& model : m_models)
+    {
+        if (model.key != QStringLiteral("huangjinping_bar_element"))
+            continue;
+        for (const auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id) || entry.transitionOnly)
+                continue;
+            BarMaterialOption opt;
+            opt.entryId = entry.id;
+            opt.name = entry.name.trimmed().isEmpty() ? QStringLiteral("未命名锚杆材料")
+                                                      : entry.name.trimmed();
+            const int canonical = canonicalMatypeForEntry(model, entry);
+            opt.canonicalMatype = isComputableMatype(canonical) ? canonical : 0;
+            options.push_back(std::move(opt));
+        }
+        break;
+    }
+    return options;
+}
+
+QHash<int, int> MaterialManager::consolidatedSolverMatypeMap() const
+{
+    QHash<int, int> remap;
+    for (const auto& model : m_models)
+    {
+        const bool isUndergroundRock =
+            (model.key == QStringLiteral("huangjinping_underground_plant"));
+        const bool isBarElement =
+            (model.key == QStringLiteral("huangjinping_bar_element"));
+        if (!isUndergroundRock && !isBarElement)
+            continue;
+
+        for (const auto& entry : model.materials)
+        {
+            if (!m_addedEntryIds.contains(entry.id) || entry.transitionOnly ||
+                entry.appliedMatypes.size() <= 1)
+            {
+                continue;
+            }
+            if (isUndergroundRock &&
+                parseIntProp(entry.properties, QStringLiteral("岩类分区")) != 0)
+            {
+                continue;
+            }
+            const int canonical = canonicalMatypeForEntry(model, entry);
+            if (!isComputableMatype(canonical))
+                continue;
+            for (int matype : entry.appliedMatypes)
+            {
+                if (isComputableMatype(matype) && matype != canonical)
+                    remap.insert(matype, canonical);
+            }
+        }
+    }
+    return remap;
+}
+
 void MaterialManager::focusMaterialEntry(const QString& entryId)
 {
     focusOnMaterial(entryId);
@@ -2485,15 +2885,11 @@ QVector<QPair<int, QString>> MaterialManager::motherRockOptions(
                 continue;
             const QString baseName = entry.name.trimmed().isEmpty()
                 ? QStringLiteral("未命名原岩") : entry.name.trimmed();
-            QList<int> matypes = entry.appliedMatypes.values();
-            std::sort(matypes.begin(), matypes.end());
-            for (int matype : matypes)
-            {
-                if (!isComputableMatype(matype))
-                    continue;
-                byMatype.insert(matype,
-                                QStringLiteral("%1（编号 %2）").arg(baseName).arg(matype));
-            }
+            const int canonical = canonicalMatypeForEntry(model, entry);
+            if (!isComputableMatype(canonical))
+                continue;
+            byMatype.insert(canonical,
+                            QStringLiteral("%1（编号 %2）").arg(baseName).arg(canonical));
         }
     }
     QVector<QPair<int, QString>> options;
@@ -2528,9 +2924,7 @@ QString MaterialManager::deriveRockMaterial(const QString& sourceEntryId, int ex
     if (!model || !source || model->key != QStringLiteral("huangjinping_underground_plant"))
         return QString();
 
-    QList<int> sourceMatypes = source->appliedMatypes.values();
-    std::sort(sourceMatypes.begin(), sourceMatypes.end());
-    const int motherMatype = sourceMatypes.isEmpty() ? 0 : sourceMatypes.first();
+    const int motherMatype = canonicalMatypeForEntry(*model, *source);
 
     MaterialEntry derived;
     derived.id = QUuid::createUuid().toString();
@@ -2546,6 +2940,7 @@ QString MaterialManager::deriveRockMaterial(const QString& sourceEntryId, int ex
     derived.properties.insert(QStringLiteral("半开挖区荷载释放系数"), QStringLiteral("0"));
     derived.properties.insert(QStringLiteral("再生时对应开挖级"), QStringLiteral("0"));
     derived.seepageModelKey = source->seepageModelKey;
+    derived.permeabilityUnit = source->permeabilityUnit;
     derived.seepageProperties = source->seepageProperties;
     derived.creepModelKey = source->creepModelKey;
 
@@ -3977,8 +4372,9 @@ void MaterialManager::refreshEntryWidgetMatypes(const QString& entryId, const QS
 }
 
 bool MaterialManager::generateCaculateFile(
-    const QMap<int, int>& damDynamicSourceMappings)
+    const QMap<int, int>& damDynamicSourceMappings, bool seepageOnly)
 {
+    const bool planar = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt() == 2;
     // Compile any group-based material assignments before exporting IMAT.DAT,
     // blocking if any referenced Selection group became stale after remeshing
     // or if two materials conflict on custom Selection groups.
@@ -4214,7 +4610,10 @@ bool MaterialManager::generateCaculateFile(
                 return invalid(QStringLiteral("Hoek–Brown要求mb、s、σci大于0，且0<a<=1。"));
         }
         // SOLVER READ_IMAT unconditionally forces CONMAT(2,1)=0 (linear elastic).
+        if (modelKey == QStringLiteral("darcy_seepage") && !seepageOnly)
+            return invalid(QStringLiteral("纯达西材料仅用于渗流分析。力学计算请选用含力学参数的材料并附加渗流模型。"));
         if (it.key() == 2 &&
+            modelKey != QStringLiteral("darcy_seepage") &&
             modelKey != QStringLiteral("linear_elastic") &&
             modelKey != QStringLiteral("planar_elastic_beam"))
             return invalid(QStringLiteral(
@@ -4339,7 +4738,7 @@ bool MaterialManager::generateCaculateFile(
                  ++columnIndex)
             {
                 const QString& column = supplementalModel->columns.at(columnIndex);
-                if (isAutoNumberColumn(column))
+                if (isAutoNumberColumn(column) || (planar && column == QStringLiteral("渗透系数Kz(Lu)")))
                     continue;
                 bool ok = false;
                 const double numericValue =
@@ -4556,7 +4955,7 @@ bool MaterialManager::generateCaculateFile(
             const double tol = 1.0e-3;
             const double kx = seepageValueOf(entry, QStringLiteral("渗透系数Kx(Lu)")) * 1.0e-7;
             const double ky = seepageValueOf(entry, QStringLiteral("渗透系数Ky(Lu)")) * 1.0e-7;
-            const double kz = seepageValueOf(entry, QStringLiteral("渗透系数Kz(Lu)")) * 1.0e-7;
+            const double kz = planar ? ky : seepageValueOf(entry, QStringLiteral("渗透系数Kz(Lu)")) * 1.0e-7;
             const double specificStorage = seepageValueOf(entry, QStringLiteral("比储量S"));
             const double rip = seepageValueOf(entry, QStringLiteral("允许比降"));
             setRow(96, kx);
@@ -4637,6 +5036,8 @@ bool MaterialManager::generateCaculateFile(
     };
 
     // 填值：黄金坪地下厂房模型按 CONMAT 行号写入，其他模型仍走 columnOutputRows
+    const QHash<int, int> consolidatedMap = consolidatedSolverMatypeMap();
+
     for (auto it = matypeMap.constBegin(); it != matypeMap.constEnd(); ++it)
     {
         const int matype = it.key();
@@ -4797,10 +5198,14 @@ bool MaterialManager::generateCaculateFile(
 
         if (info.model->key == QStringLiteral("huangjinping_underground_plant")) // 黄金坪厂房(样表1 2)
         {
-            double matypeOri = valueOf(info.entry, QStringLiteral("母岩材料编号"));
-            if (qRound64(matypeOri) < FIRST_COMPUTABLE_MATYPE)
-                matypeOri = static_cast<double>(matype);
             const double itagEx = valueOf(info.entry, QStringLiteral("岩类分区"));
+            double matypeOri = valueOf(info.entry, QStringLiteral("母岩材料编号"));
+            int oriInt = static_cast<int>(std::llround(matypeOri));
+            if (oriInt < FIRST_COMPUTABLE_MATYPE)
+                oriInt = consolidatedMap.value(matype, matype);
+            else
+                oriInt = consolidatedMap.value(oriInt, oriInt);
+            matypeOri = static_cast<double>(oriInt);
             const double alfaBa = valueOf(info.entry, QStringLiteral("半开挖区荷载释放系数"));
             const double laReborn = valueOf(info.entry, QStringLiteral("再生时对应开挖级"));
             const double eeGpa = valueOf(info.entry, QStringLiteral("变形模量E（GPa）"));
@@ -6176,6 +6581,7 @@ bool MaterialManager::importIMATFile(const QString& filePath, int* importedCount
     };
 
     int count = 0;
+    QSet<QString> importedEntryIds;
     QList<int> sortedMatypes = targetMatypes.values();
     std::sort(sortedMatypes.begin(), sortedMatypes.end());
     for (int matype : sortedMatypes)
@@ -6461,6 +6867,7 @@ bool MaterialManager::importIMATFile(const QString& filePath, int* importedCount
         }
         model->materials.append(entry);
         m_addedEntryIds.insert(entry.id);
+        importedEntryIds.insert(entry.id);
         if (entry.appliedMatypes.contains(matype))
             m_matypeOwnerById.insert(matype, entry.id);
         ++count;
@@ -6476,18 +6883,25 @@ bool MaterialManager::importIMATFile(const QString& filePath, int* importedCount
     }
 
     ensureEntryIds();
+    consolidateRedundantMaterials();
     notifyLibraryChanged(true);
     if (importedCount)
     {
-        *importedCount = count;
+        int survivingCount = 0;
+        for (const QString& id : std::as_const(importedEntryIds))
+        {
+            if (m_addedEntryIds.contains(id))
+                ++survivingCount;
+        }
+        *importedCount = survivingCount > 0 ? survivingCount : count;
     }
     return true;
 }
 
 bool MaterialManager::generateIMATFile(
-    const QMap<int, int>& damDynamicSourceMappings)
+    const QMap<int, int>& damDynamicSourceMappings, bool seepageOnly)
 {
-    return generateCaculateFile(damDynamicSourceMappings);
+    return generateCaculateFile(damDynamicSourceMappings, seepageOnly);
 }
 
 void MaterialManager::clearMatypeHighlight(const QString& entryId)

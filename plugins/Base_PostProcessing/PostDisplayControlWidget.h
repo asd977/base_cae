@@ -56,6 +56,8 @@ class PostDisplayControlWidget : public QWidget
 
     QGroupBox* m_thresholdGroup{nullptr};
     QCheckBox* m_thresholdEnabled{nullptr};
+    QCheckBox* m_hideZeroVelocity{nullptr};
+    QCheckBox* m_velocityOverlay{nullptr};
     QDoubleSpinBox* m_thresholdValue{nullptr};
     QSpinBox* m_belowTransparency{nullptr};
     QWidget* m_meshEdgeSettings{nullptr};

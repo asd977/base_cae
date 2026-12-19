@@ -78,24 +78,6 @@ class ProjectTreeItemDelegate final : public QStyledItemDelegate
         return d;
     }
 
-    int visibleChildCount(const QModelIndex& index) const
-    {
-        if (!m_tree || !index.isValid())
-            return 0;
-        const int total = index.model() ? index.model()->rowCount(index) : 0;
-        if (total <= 0)
-            return 0;
-        int visible = 0;
-        for (int r = 0; r < total; ++r)
-        {
-            const QModelIndex childIdx = index.model()->index(r, 0, index);
-            if (!m_tree->isRowHidden(r, index))
-                ++visible;
-            Q_UNUSED(childIdx);
-        }
-        return visible;
-    }
-
     void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
     {
         QStyledItemDelegate::initStyleOption(option, index);
@@ -140,12 +122,10 @@ class ProjectTreeItemDelegate final : public QStyledItemDelegate
             return;
 
         const int depth = itemDepth(index);
-        const int count = (depth == 1) ? visibleChildCount(index) : 0;
 
         QStyleOptionViewItem opt(option);
         initStyleOption(&opt, index);
 
-        // Paint standard item (selection, hover, icon, text) with badge clearance if needed.
         QStyledItemDelegate::paint(painter, opt, index);
 
         const QString theme = StyleManager::currentThemeName();
@@ -182,55 +162,6 @@ class ProjectTreeItemDelegate final : public QStyledItemDelegate
             painter->drawLine(QPointF(10.0, option.rect.bottom() - 0.5),
                               QPointF(option.rect.right() - 10.0, option.rect.bottom() - 0.5));
             painter->restore();
-        }
-        else if (depth == 1 && count > 0)
-        {
-            // Whisper-quiet right-aligned child count pill for populated module pillars.
-            const QString badgeText = QString::number(count);
-            QFont badgeFont = opt.font;
-            badgeFont.setPointSizeF(8.5);
-            badgeFont.setWeight(QFont::DemiBold);
-            painter->setFont(badgeFont);
-
-            const QFontMetrics fm(badgeFont);
-            const int pillW = qMax(20, fm.horizontalAdvance(badgeText) + 12);
-            const int pillH = 18;
-            const int rightMargin = 8;
-            const QRect pillRect(option.rect.right() - rightMargin - pillW,
-                                 option.rect.center().y() - pillH / 2, pillW, pillH);
-
-            if (pillRect.left() > option.rect.left() + 80)
-            {
-                const bool selected = opt.state.testFlag(QStyle::State_Selected);
-                QColor pillBg;
-                QColor pillFg;
-                if (theme == QLatin1String("dark"))
-                {
-                    pillBg = selected ? QColor(QStringLiteral("#466a8c"))
-                                      : QColor(QStringLiteral("#323c46"));
-                    pillFg = selected ? QColor(QStringLiteral("#f0f6fb"))
-                                      : QColor(QStringLiteral("#a8bac9"));
-                }
-                else if (theme == QLatin1String("blue"))
-                {
-                    pillBg = selected ? QColor(QStringLiteral("#9ec6ee"))
-                                      : QColor(QStringLiteral("#d6e7f8"));
-                    pillFg = selected ? QColor(QStringLiteral("#0a3261"))
-                                      : QColor(QStringLiteral("#23558a"));
-                }
-                else
-                {
-                    pillBg = selected ? QColor(QStringLiteral("#cedce3"))
-                                      : QColor(QStringLiteral("#edf1f4"));
-                    pillFg = selected ? QColor(QStringLiteral("#1d3e52"))
-                                      : QColor(QStringLiteral("#4a5b68"));
-                }
-                painter->setPen(Qt::NoPen);
-                painter->setBrush(pillBg);
-                painter->drawRoundedRect(QRectF(pillRect), 9.0, 9.0);
-                painter->setPen(pillFg);
-                painter->drawText(pillRect, Qt::AlignCenter, badgeText);
-            }
         }
 
         painter->restore();

@@ -173,6 +173,13 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
     m_belowTransparency->setRange(0, 100);
     m_belowTransparency->setSuffix(QStringLiteral(" %"));
     m_belowTransparency->setToolTip(QStringLiteral("0% 为不透明，100% 为完全透明；大于或等于阈值的区域保持原云图。阈值单位与当前变量一致。"));
+    m_hideZeroVelocity = new QCheckBox(QStringLiteral("隐藏零值区域"), m_thresholdGroup);
+    m_hideZeroVelocity->setObjectName(QStringLiteral("postHideZeroVelocity"));
+    m_hideZeroVelocity->setToolTip(QStringLiteral("仅隐藏当前分量全为零的单元，保留正值和负值。"));
+    m_velocityOverlay = new QCheckBox(QStringLiteral("叠加流速矢量"), m_thresholdGroup);
+    m_velocityOverlay->setObjectName(QStringLiteral("postVelocityOverlay"));
+    thresholdForm->addRow(m_hideZeroVelocity);
+    thresholdForm->addRow(m_velocityOverlay);
     thresholdForm->addRow(m_thresholdEnabled);
     thresholdForm->addRow(QStringLiteral("结果阈值"), m_thresholdValue);
     thresholdForm->addRow(QStringLiteral("阈值以下透明度"), m_belowTransparency);
@@ -181,6 +188,11 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
         const auto& context = postDisplayFieldContext();
         if (m_syncing || !context.valid || !context.supportsThreshold) return;
         auto& style = postFieldDisplayStyle(context.fieldName);
+        if (postIsVelocityField(context.fieldName))
+        {
+            style.zeroDisplayMode = m_hideZeroVelocity->isChecked() ? 2 : 0;
+            style.velocityOverlay = m_velocityOverlay->isChecked();
+        }
         style.thresholdEnabled = m_thresholdEnabled->isChecked();
         style.threshold = m_thresholdValue->value();
         style.belowTransparency = m_belowTransparency->value();
@@ -188,6 +200,8 @@ PostDisplayControlWidget::PostDisplayControlWidget(VisualWidgetService* visualSe
         m_belowTransparency->setEnabled(style.thresholdEnabled);
         notifyRefresh(QStringLiteral("threshold"));
     };
+    connect(m_hideZeroVelocity, &QCheckBox::toggled, this, commitThreshold);
+    connect(m_velocityOverlay, &QCheckBox::toggled, this, commitThreshold);
     connect(m_thresholdEnabled, &QCheckBox::toggled, this, commitThreshold);
     connect(m_thresholdValue, &QDoubleSpinBox::editingFinished, this, commitThreshold);
     connect(m_belowTransparency, &QSpinBox::valueChanged, this, commitThreshold);
@@ -674,6 +688,12 @@ void PostDisplayControlWidget::syncRangeControls()
     const PostDisplayFieldContext& context = postDisplayFieldContext();
     m_thresholdGroup->setEnabled(context.valid && context.supportsThreshold);
     const auto& thresholdStyle = postFieldDisplayStyle(context.fieldName);
+    const bool velocity = context.valid && context.supportsThreshold && postIsVelocityField(context.fieldName);
+    m_thresholdGroup->setTitle(velocity ? QStringLiteral("流速云图显示") : QStringLiteral("阈值透明显示（云图）"));
+    m_hideZeroVelocity->setVisible(velocity);
+    m_velocityOverlay->setVisible(velocity);
+    m_hideZeroVelocity->setChecked(velocity && thresholdStyle.zeroDisplayMode == 2);
+    m_velocityOverlay->setChecked(velocity && thresholdStyle.velocityOverlay);
     m_thresholdEnabled->setChecked(thresholdStyle.thresholdEnabled);
     m_thresholdValue->setValue(thresholdStyle.threshold);
     m_belowTransparency->setValue(thresholdStyle.belowTransparency);

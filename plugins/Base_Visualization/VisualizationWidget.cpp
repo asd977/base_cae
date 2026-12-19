@@ -250,6 +250,25 @@ VisualizationWidget::VisualizationWidget(QWidget* parent) : QWidget(parent)
             applyUiTheme(data.value(QStringLiteral("theme")).toString());
         });
     EventManager::instance().registerHandler(
+        QStringLiteral("mesh.display.edges.changed"), this,
+        [this](const QVariantMap& data)
+        {
+            if (!data.value(QStringLiteral("userExplicit"), false).toBool())
+                return;
+            const bool visible = data.value(QStringLiteral("visible"), true).toBool();
+            m_savedSurfaceEdgeVisibilityForOpacity = visible ? 1 : 0;
+            if (m_globalOpacity < 0.99)
+            {
+                m_userEdgeOverrideTranslucent = visible;
+                m_globalOpacityEdgeSuppressed = !visible;
+            }
+            else
+            {
+                m_userEdgeOverrideTranslucent = false;
+                m_globalOpacityEdgeSuppressed = false;
+            }
+        });
+    EventManager::instance().registerHandler(
         QStringLiteral("post.display.view.active.changed"),this,
         [this](const QVariantMap& data) {
             const bool active=data.value(QStringLiteral("active")).toBool();
@@ -1131,6 +1150,12 @@ void VisualizationWidget::syncMeshEdgeVisibilityForGlobalOpacity()
 
     if (m_globalOpacity < 0.99)
     {
+        if (m_userEdgeOverrideTranslucent)
+        {
+            actor->GetProperty()->EdgeVisibilityOn();
+            m_globalOpacityEdgeSuppressed = false;
+            return;
+        }
         if (!m_globalOpacityEdgeSuppressed)
         {
             m_savedSurfaceEdgeVisibilityForOpacity = actor->GetProperty()->GetEdgeVisibility();
@@ -1138,10 +1163,14 @@ void VisualizationWidget::syncMeshEdgeVisibilityForGlobalOpacity()
         }
         actor->GetProperty()->EdgeVisibilityOff();
     }
-    else if (m_globalOpacityEdgeSuppressed)
+    else
     {
-        actor->GetProperty()->SetEdgeVisibility(m_savedSurfaceEdgeVisibilityForOpacity);
-        m_globalOpacityEdgeSuppressed = false;
+        m_userEdgeOverrideTranslucent = false;
+        if (m_globalOpacityEdgeSuppressed)
+        {
+            actor->GetProperty()->SetEdgeVisibility(m_savedSurfaceEdgeVisibilityForOpacity);
+            m_globalOpacityEdgeSuppressed = false;
+        }
     }
 }
 
@@ -1200,8 +1229,8 @@ void VisualizationWidget::updateTransparencyRendering()
     // postprocessing, including after translucent actors have been removed.
     const int samples=(hasTranslucentActor || m_postViewActive)?0:m_defaultMultiSamples;
     if(m_renderWindow->GetMultiSamples()!=samples)m_renderWindow->SetMultiSamples(samples);
-    m_renderer->SetMaximumNumberOfPeels(m_postViewActive?4:8);
-    m_renderer->SetOcclusionRatio(m_postViewActive?0.0:0.25);
+    m_renderer->SetMaximumNumberOfPeels(m_postViewActive?4:16);
+    m_renderer->SetOcclusionRatio(0.0);
 
     // 只有“不透明 <-> 半透明”状态真正变化时才改 Renderer 配置。
     // 透明度从 60% 拖到 55% 时没有必要重复 SetUseDepthPeeling/SetMultiSamples。
@@ -1878,13 +1907,10 @@ bool VisualizationWidget::exportHighResScreenshot(QWidget* parent)
     m_renderer->GetBackground(oldBg1);
     m_renderer->GetBackground2(oldBg2);
     const bool oldGrad = m_renderer->GetGradientBackground();
-    const bool oldBranding = m_brandingBadge && m_brandingBadge->isVisible();
+    const bool includeBranding = m_brandingBadge && m_brandingBadge->isVisible();
 
     m_renderer->GradientBackgroundOff();
     m_renderer->SetBackground(1.0, 1.0, 1.0);
-    if (m_brandingBadge)
-        m_brandingBadge->hide();
-
     m_renderWindow->Render();
 
     auto w2i = vtkSmartPointer<vtkWindowToImageFilter>::New();
@@ -1924,16 +1950,23 @@ bool VisualizationWidget::exportHighResScreenshot(QWidget* parent)
                     }
                 }
             }
+            // VTK captures the framebuffer only. Composite the Qt badge at export resolution.
+            if (includeBranding && m_vtkWidget && m_vtkWidget->width() > 0 && m_vtkWidget->height() > 0)
+            {
+                QPainter painter(&qimg);
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.scale(double(w) / m_vtkWidget->width(), double(h) / m_vtkWidget->height());
+                m_brandingBadge->render(&painter, m_brandingBadge->pos(), QRegion(),
+                                        QWidget::DrawChildren);
+            }
             saved = qimg.save(filePath, "PNG");
         }
     }
 
-    // Restore original background & branding
+    // Restore original background
     m_renderer->SetBackground(oldBg1);
     m_renderer->SetBackground2(oldBg2);
     m_renderer->SetGradientBackground(oldGrad);
-    if (m_brandingBadge && oldBranding)
-        m_brandingBadge->show();
     render();
 
     if (!saved)

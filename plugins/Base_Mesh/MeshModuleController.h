@@ -9,6 +9,7 @@
 class BasePage;
 
 #include "MeshGridIO.h"
+#include "MeshTopologyAudit.h"
 #include <SmeshWorkflowData.h>
 
 class ProjectNode;
@@ -109,6 +110,10 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     bool appendBarElementsBatch(const QVector<BarElementPlacement>& placements,
                                 QString* errMsg = nullptr) override;
     bool removeBarElementRecord(int recordId, QString* errMsg = nullptr) override;
+    bool moveIsolatedBarEndpoints(vtkUnstructuredGrid* expected,
+        const QHash<qint64, std::array<double, 3>>& positions) override;
+    bool updateBarElementRecord(int recordId, int installationLayer, int matype,
+                                QString* errMsg = nullptr) override;
     QVector<BarElementRecordInfo> barElementRecords() const override;
     bool setBarPlacementMatype(const QString& placementUuid, int matype,
                                QString* errMsg = nullptr) override;
@@ -164,6 +169,9 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     void ensureQualityCheckPanel();
     void runQualityCheck();
     void stopQualityCheck();
+    void clearQualityHighlight();
+    void applyNonConformingCategoryHighlight(const QString& categoryKey);
+    void locateNonConformingCategory(const QString& categoryKey);
     void updateQualityCheckContext(bool useSuggestedObject);
     int suggestedQualityObjectType() const;
     void onMeshEdit();
@@ -200,6 +208,7 @@ class MeshModuleController : public QObject, public MeshModuleControllerService
     BarElementPlacementWidget* m_barElementWidget = nullptr;
     MeshImportSettingsWidget* m_importSettingsWidget = nullptr;
     MeshQualityCheckWidget* m_qualityCheckWidget = nullptr;
+    MeshTopologyAudit::NonConformingReport m_lastNonConformingReport;
     int m_verticalAxis = 2;
 
     vtkSmartPointer<vtkMapper> m_previewSurfaceMapper;

@@ -2,6 +2,9 @@
 
 #include <BasePage.h>
 
+#include <QColor>
+#include <QVector>
+
 #include <array>
 
 class QCheckBox;
@@ -12,6 +15,19 @@ class QGroupBox;
 class QLabel;
 class QPushButton;
 class QSpinBox;
+class QTableWidget;
+
+struct MeshNonConformingDisplayItem
+{
+    QString key;
+    QString label;
+    QString severityText;
+    int severityLevel = 0; // 0=normal, 1=mild, 2=moderate, 3=severe
+    QString countSummary;
+    QString detailText;
+    QColor swatchColor;
+    bool hasItems = false;
+};
 
 struct MeshQualityCheckOptions
 {
@@ -36,6 +52,8 @@ class MeshQualityCheckWidget : public BasePage
     Q_OBJECT
 
   public:
+    static constexpr int kNonConformingCheckCase = 20;
+
     explicit MeshQualityCheckWidget(QWidget* parent = nullptr);
 
     MeshQualityCheckOptions options() const;
@@ -49,6 +67,10 @@ class MeshQualityCheckWidget : public BasePage
                         bool useSuggestedObject);
     void setRunning(bool running);
     void setStatus(const QString& text, bool isError = false);
+    void setHasHighlight(bool hasHighlight);
+    void setNonConformingBreakdown(const QString& overviewText,
+                                   const QVector<MeshNonConformingDisplayItem>& items);
+    void clearNonConformingBreakdown();
 
     QJsonObject saveJson() override;
     void loadJson(const QJsonObject& object) override;
@@ -58,11 +80,17 @@ class MeshQualityCheckWidget : public BasePage
   signals:
     void checkRequested();
     void stopRequested();
+    void clearHighlightRequested();
+    void nonConformingCategorySelected(const QString& categoryKey);
+    void locateNonConformingCategoryRequested(const QString& categoryKey);
 
   private:
     void updateVisibleRows();
     void updateAutomaticParameters();
+    void updateSelectedNonConformingDetail();
+    QString currentSelectedCategoryKey() const;
 
+    QFormLayout* m_basicForm = nullptr;
     QComboBox* m_checkCase = nullptr;
     QComboBox* m_expectedObject = nullptr;
     QComboBox* m_objectHandling = nullptr;
@@ -83,6 +111,13 @@ class MeshQualityCheckWidget : public BasePage
     QFormLayout* m_parameterForm = nullptr;
     QLabel* m_meshSummary = nullptr;
     QLabel* m_status = nullptr;
+    QGroupBox* m_nonConformingGroup = nullptr;
+    QLabel* m_nonConformingOverview = nullptr;
+    QTableWidget* m_nonConformingTable = nullptr;
+    QLabel* m_nonConformingDetail = nullptr;
+    QPushButton* m_locateDefectButton = nullptr;
+    QVector<MeshNonConformingDisplayItem> m_nonConformingItems;
+    QPushButton* m_clearHighlightButton = nullptr;
     QPushButton* m_startButton = nullptr;
 
     std::array<double, 6> m_meshBounds = {};

@@ -15,6 +15,7 @@
 #include <vtkCellData.h>
 #include <vtkCellType.h>
 #include <vtkDataArray.h>
+#include <vtkIdList.h>
 #include <vtkNew.h>
 #include <vtkPoints.h>
 #include <vtkPolyData.h>
@@ -22,6 +23,7 @@
 #include <vtkProperty.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkRenderer.h>
+#include <vtkStaticCellLocator.h>
 #include <vtkTextProperty.h>
 #include <vtkUnstructuredGrid.h>
 
@@ -58,6 +60,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 #include <QStringList>
 
 namespace
@@ -90,7 +93,7 @@ QString friendlyBarError(const QString& message)
         text.contains(QStringLiteral("8节点")) ||
         text.contains(QStringLiteral("六面体")))
     {
-        return QStringLiteral("所选区域的网格类型暂不支持锚杆布置，请改选六面体网格区域。");
+        return QStringLiteral("所选区域的表面单元类型暂不支持锚杆布置，请选择有效的实体表面。");
     }
     if (text.contains(QStringLiteral("零长度")) ||
         text.contains(QStringLiteral("长度过小")))
@@ -146,17 +149,21 @@ bool readBarEndpoints(const QVector<double>& values, BarPoint& start, BarPoint& 
     return direction != BarPoint{};
 }
 
-bool pointOnQuad(const QPointF& uv, const std::array<QPointF, 4>& corners,
-                 const double (&world)[4][3], BarPoint& anchor)
+bool pointOnPolygon(const QPointF& uv, const std::array<QPointF, 4>& corners, int vertexCount,
+                    const double (&world)[4][3], BarPoint& anchor)
 {
+    if (vertexCount < 3 || vertexCount > 4)
+        return false;
     const auto cross = [](const QPointF& a, const QPointF& b) { return a.x() * b.y() - a.y() * b.x(); };
     const QPointF d = uv - corners[0];
-    for (int i : {1, 2})
+    const int triCount = vertexCount - 2;
+    for (int t = 0; t < triCount; ++t)
     {
+        const int i = t + 1;
         const QPointF e = corners[i] - corners[0];
         const QPointF f = corners[i + 1] - corners[0];
         const double determinant = cross(e, f);
-        if (determinant == 0.0)
+        if (std::abs(determinant) <= 1.0e-18)
             continue;
         const double beta = cross(d, f) / determinant;
         const double gamma = cross(e, d) / determinant;
@@ -213,11 +220,11 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
     definitionForm->setHorizontalSpacing(10);
     definitionForm->setVerticalSpacing(7);
     m_definitionMode = new QComboBox(m_manualPanel);
-    // 新建节点默认“两点定义”；旧工程仍按保存的 data 恢复，不受条目顺序影响。
-    m_definitionMode->addItem(QStringLiteral("按两个端点"),
-                              static_cast<int>(DefinitionMode::TwoPoints));
+    // 新建节点默认“按长度和方向”（符合打钻直觉）；旧工程仍按保存的 data 恢复。
     m_definitionMode->addItem(QStringLiteral("按长度和方向"),
                               static_cast<int>(DefinitionMode::HeadLengthDirection));
+    m_definitionMode->addItem(QStringLiteral("按两个端点"),
+                              static_cast<int>(DefinitionMode::TwoPoints));
     definitionForm->addRow(QStringLiteral("定位"), m_definitionMode);
     manualLayout->addLayout(definitionForm);
 
@@ -300,10 +307,20 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
                         updateEndFromLengthDirection(false);
                 });
     }
-    m_pickDirectionButton = new QPushButton(QStringLiteral("从模型选择方向"), directionRow);
+    auto* dirActionRow = new QWidget(directionRow);
+    auto* dirActionLayout = new QHBoxLayout(dirActionRow);
+    dirActionLayout->setContentsMargins(0, 0, 0, 0);
+    dirActionLayout->setSpacing(6);
+    m_pickDirectionButton = new QPushButton(QStringLiteral("从模型选择方向"), dirActionRow);
     m_pickDirectionButton->setMaximumWidth(132);
     m_pickDirectionButton->setToolTip(QStringLiteral("在模型中点击一点，用锚头到该点的方向作为锚杆方向。"));
-    directionGrid->addWidget(m_pickDirectionButton, 3, 0, 1, 2, Qt::AlignLeft);
+    m_reverseDirectionButton = new QPushButton(QStringLiteral("反向"), dirActionRow);
+    m_reverseDirectionButton->setMaximumWidth(64);
+    m_reverseDirectionButton->setToolTip(QStringLiteral("将当前锚杆方向反向。"));
+    dirActionLayout->addWidget(m_pickDirectionButton);
+    dirActionLayout->addWidget(m_reverseDirectionButton);
+    dirActionLayout->addStretch(1);
+    directionGrid->addWidget(dirActionRow, 3, 0, 1, 2);
     directionForm->addRow(QStringLiteral("方向向量"), directionRow);
     manualLayout->addWidget(m_lengthDirectionPanel);
 
@@ -402,7 +419,9 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
         scheduleSurfacePreview();
     };
     connect(m_surfaceSpacingMode, qOverload<int>(&QComboBox::currentIndexChanged), this, showSpacing);
-    showSpacing(0);
+    // 默认采用工程常用的“按实际间排距”（同时兼容四面体与混合网格表面）。
+    m_surfaceSpacingMode->setCurrentIndex(1);
+    showSpacing(1);
 
     m_surfaceDirectionMode = new QComboBox(surfaceParamBox);
     m_surfaceDirectionMode->addItem(QStringLiteral("朝围岩侧"), 0);
@@ -460,6 +479,8 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
             [this]() { beginCoordinatePick(PickTarget::End); });
     connect(m_pickDirectionButton, &QPushButton::clicked, this,
             [this]() { beginCoordinatePick(PickTarget::DirectionPoint); });
+    connect(m_reverseDirectionButton, &QPushButton::clicked, this,
+            &BarElementPlacementWidget::reverseManualDirection);
     m_surfacePreviewTimer = new QTimer(this);
     m_surfacePreviewTimer->setSingleShot(true);
     m_surfacePreviewTimer->setInterval(80);
@@ -476,7 +497,11 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
     connect(m_surfaceGridIntervalV, qOverload<int>(&QSpinBox::valueChanged),
             this, [this](int) { scheduleSurfacePreview(); });
     connect(m_surfaceDirectionMode, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, [this](int) { scheduleSurfacePreview(); });
+            this, [this](int)
+            {
+                m_surfaceDirectionUserSet = true;
+                scheduleSurfacePreview();
+            });
     connect(m_surfaceWholeFace, &QCheckBox::toggled, this, [this](bool)
     {
         updateSurfacePickStatus();
@@ -570,19 +595,61 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
     form->setHorizontalSpacing(8);
     form->setVerticalSpacing(6);
 
-    // 杆单元的施工层按求解器 IIIN 约定使用负数：第 1 级为 -1，
-    // 第 2 级为 -2，依此类推。界面直接显示真实 LAYER，避免显示值与计算值不一致。
+    // 界面以正数施工级展示（第 1 级、第 2 级…），导出至网格与求解器 IIIN.DAT 时自动写入负层号（-1, -2…）。
     m_installationLayer = new QSpinBox(propertyBox);
-    m_installationLayer->setRange(-999, -1);
-    m_installationLayer->setValue(-1);
+    m_installationLayer->setRange(1, 999);
+    m_installationLayer->setPrefix(QStringLiteral("第 "));
+    m_installationLayer->setSuffix(QStringLiteral(" 级"));
+    m_installationLayer->setValue(1);
     m_installationLayer->setToolTip(
-        QStringLiteral("杆单元的 LAYER：第 1 级填 -1，第 2 级填 -2。"));
-    form->addRow(QStringLiteral("安装层号"), m_installationLayer);
+        QStringLiteral("锚杆对应的开挖安装级；写入网格与求解器时自动转为负层号（如第 1 级 → -1）。"));
+    form->addRow(QStringLiteral("安装施工级"), m_installationLayer);
 
-    m_materialStatus = new QLabel(propertyBox);
-    m_materialStatus->setProperty("secondary", true);
-    m_materialStatus->setToolTip(QStringLiteral("锚杆材料由系统分配，参数可在材料模块中设置。"));
-    form->addRow(QStringLiteral("材料"), m_materialStatus);
+    m_materialCombo = new QComboBox(propertyBox);
+    m_materialCombo->setToolTip(
+        QStringLiteral("选择已有锚杆材料，或由系统自动分配独立材料编号（不同布置可共用同一锚杆材料）。"));
+    form->addRow(QStringLiteral("锚杆材料"), m_materialCombo);
+    connect(m_materialCombo, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int idx)
+            {
+                if (!m_materialCombo || idx < 0)
+                    return;
+                m_selectedMaterialEntryId = m_materialCombo->itemData(idx, Qt::UserRole).toString();
+                const int matype = m_materialCombo->itemData(idx, Qt::UserRole + 1).toInt();
+                if (matype >= 3 && matype <= 300)
+                    m_assignedMatype = matype;
+            });
+
+    m_anchoringMode = new QComboBox(propertyBox);
+    m_anchoringMode->addItem(QStringLiteral("端锚（1 段）"), 0);
+    m_anchoringMode->addItem(QStringLiteral("全长粘结（分段）"), 1);
+    m_anchoringMode->setToolTip(
+        QStringLiteral("端锚仅在两端点耦合围岩（适合预应力锚索/端锚）；全长粘结沿杆长分段并依次耦合沿途围岩。"));
+    form->addRow(QStringLiteral("锚固方式"), m_anchoringMode);
+
+    m_segmentCount = new QSpinBox(propertyBox);
+    m_segmentCount->setRange(2, 50);
+    m_segmentCount->setValue(4);
+    m_segmentCount->setSuffix(QStringLiteral(" 段"));
+    m_segmentCount->setToolTip(QStringLiteral("将每根锚杆沿轴向均分为多段 2 节点杆单元。"));
+    form->addRow(QStringLiteral("分段数"), m_segmentCount);
+    connect(m_anchoringMode, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { updateAnchoringUi(); });
+
+    m_boundaryPolicy = new QComboBox(propertyBox);
+    m_boundaryPolicy->addItem(QStringLiteral("原样生成"),
+                              static_cast<int>(BoundaryPolicy::KeepRaw));
+    m_boundaryPolicy->addItem(QStringLiteral("自动截断至边界"),
+                              static_cast<int>(BoundaryPolicy::ClipToBoundary));
+    m_boundaryPolicy->addItem(QStringLiteral("跳过越界锚杆"),
+                              static_cast<int>(BoundaryPolicy::SkipInvalid));
+    m_boundaryPolicy->setCurrentIndex(
+        m_boundaryPolicy->findData(static_cast<int>(BoundaryPolicy::ClipToBoundary)));
+    m_boundaryPolicy->setToolTip(
+        QStringLiteral("求解器要求锚杆两端位于实体网格内；锚固端伸出模型外时可自动截断或跳过。"));
+    form->addRow(QStringLiteral("越界处理"), m_boundaryPolicy);
+    connect(m_boundaryPolicy, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { updatePreview(); });
 
     m_manualArrayPanel = new QWidget(propertyBox);
     auto* manualArrayForm = new QFormLayout(m_manualArrayPanel);
@@ -682,6 +749,8 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
                 const int currentRow = selectedItems.isEmpty()
                                            ? -1
                                            : selectedItems.first()->row();
+                if (m_editRecordButton)
+                    m_editRecordButton->setEnabled(currentRow >= 0);
                 if (currentRow < 0 || !m_records->item(currentRow, 0))
                 {
                     clearRecordHighlight();
@@ -690,11 +759,23 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
                 showRecordHighlight(
                     m_records->item(currentRow, 0)->data(Qt::UserRole).toInt());
             });
+    auto* recordActionRow = new QWidget(recordBox);
+    auto* recordActionLayout = new QHBoxLayout(recordActionRow);
+    recordActionLayout->setContentsMargins(0, 0, 0, 0);
+    recordActionLayout->addStretch(1);
+    m_editRecordButton = new QPushButton(QStringLiteral("修改级次/材料…"), recordActionRow);
+    m_editRecordButton->setEnabled(false);
+    m_editRecordButton->setToolTip(QStringLiteral("修改当前选中锚杆记录的安装施工级与所属材料，无需删除重布。"));
+    recordActionLayout->addWidget(m_editRecordButton);
+    recordLayout->addWidget(recordActionRow);
+    connect(m_editRecordButton, &QPushButton::clicked, this,
+            &BarElementPlacementWidget::editSelectedRecord);
     root->addWidget(recordBox);
     root->addStretch(1);
 
     updateDefinitionUi();
     updateArrayUi();
+    updateAnchoringUi();
     updateMaterialStatus();
     updatePlacementUi();
     refreshData();
@@ -703,6 +784,7 @@ BarElementPlacementWidget::BarElementPlacementWidget(QWidget* parent)
 BarElementPlacementWidget::~BarElementPlacementWidget()
 {
     stopPreviewBarPick(false);
+    resetSolidLocator();
 }
 
 QDoubleSpinBox* BarElementPlacementWidget::coordinateSpin(double value)
@@ -738,6 +820,326 @@ BarElementPlacementWidget::DefinitionMode BarElementPlacementWidget::definitionM
 bool BarElementPlacementWidget::isSurfaceSemiAuto() const
 {
     return placementMode() == PlacementMode::SurfaceSemiAuto;
+}
+
+BarElementPlacementWidget::BoundaryPolicy BarElementPlacementWidget::boundaryPolicy() const
+{
+    if (!m_boundaryPolicy)
+        return BoundaryPolicy::KeepRaw;
+    return static_cast<BoundaryPolicy>(m_boundaryPolicy->currentData().toInt());
+}
+
+int BarElementPlacementWidget::installationLayerValue() const
+{
+    const int stage = m_installationLayer ? qMax(1, qAbs(m_installationLayer->value())) : 1;
+    return -stage;
+}
+
+int BarElementPlacementWidget::segmentCountForCreate() const
+{
+    if (!m_anchoringMode || m_anchoringMode->currentData().toInt() != 1)
+        return 1;
+    return m_segmentCount ? qBound(2, m_segmentCount->value(), 50) : 4;
+}
+
+void BarElementPlacementWidget::updateAnchoringUi()
+{
+    if (!m_anchoringMode || !m_segmentCount)
+        return;
+    const bool segmented = m_anchoringMode->currentData().toInt() == 1;
+    if (auto* form = qobject_cast<QFormLayout*>(m_segmentCount->parentWidget()
+                                                    ? m_segmentCount->parentWidget()->layout()
+                                                    : nullptr))
+    {
+        form->setRowVisible(m_segmentCount, segmented);
+    }
+    else
+    {
+        m_segmentCount->setVisible(segmented);
+    }
+}
+
+void BarElementPlacementWidget::resetSolidLocator()
+{
+    m_locatorSourceGrid = nullptr;
+    m_locatorSourceMTime = 0;
+    m_solidOnlyGrid = nullptr;
+    m_solidLocator = nullptr;
+    m_solidBounds = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+}
+
+void BarElementPlacementWidget::ensureSolidLocator() const
+{
+    vtkUnstructuredGrid* grid = PickManager::instance().solidGrid();
+    if (!grid || !grid->GetPoints() || grid->GetNumberOfCells() <= 0)
+    {
+        m_locatorSourceGrid = nullptr;
+        m_locatorSourceMTime = 0;
+        m_solidOnlyGrid = nullptr;
+        m_solidLocator = nullptr;
+        return;
+    }
+
+    const vtkMTimeType mtime = grid->GetMTime();
+    if (m_solidLocator && m_solidOnlyGrid &&
+        m_locatorSourceGrid.GetPointer() == grid && m_locatorSourceMTime == mtime)
+    {
+        return;
+    }
+
+    int maxDim = 0;
+    const vtkIdType cellCount = grid->GetNumberOfCells();
+    for (vtkIdType cid = 0; cid < cellCount; ++cid)
+    {
+        if (vtkCell* cell = grid->GetCell(cid))
+        {
+            maxDim = qMax(maxDim, cell->GetCellDimension());
+            if (maxDim >= 3)
+                break;
+        }
+    }
+    if (maxDim < 2)
+    {
+        m_solidOnlyGrid = nullptr;
+        m_solidLocator = nullptr;
+        return;
+    }
+
+    auto solidOnly = vtkSmartPointer<vtkUnstructuredGrid>::New();
+    solidOnly->SetPoints(grid->GetPoints());
+    solidOnly->Allocate(cellCount);
+    for (vtkIdType cid = 0; cid < cellCount; ++cid)
+    {
+        vtkCell* cell = grid->GetCell(cid);
+        if (!cell || cell->GetCellDimension() != maxDim)
+            continue;
+        solidOnly->InsertNextCell(cell->GetCellType(), cell->GetPointIds());
+    }
+    if (solidOnly->GetNumberOfCells() <= 0)
+    {
+        m_solidOnlyGrid = nullptr;
+        m_solidLocator = nullptr;
+        return;
+    }
+
+    double b[6]{};
+    solidOnly->GetBounds(b);
+    std::copy(b, b + 6, m_solidBounds.begin());
+
+    auto locator = vtkSmartPointer<vtkStaticCellLocator>::New();
+    locator->SetDataSet(solidOnly);
+    locator->BuildLocator();
+
+    m_solidOnlyGrid = solidOnly;
+    m_solidLocator = locator;
+    m_locatorSourceGrid = grid;
+    m_locatorSourceMTime = mtime;
+}
+
+bool BarElementPlacementWidget::isPointInsideSolid(const double xyz[3], double tolerance) const
+{
+    ensureSolidLocator();
+    if (!m_solidLocator || !m_solidOnlyGrid)
+        return true;
+
+    const double tol = qMax(1.0e-6, tolerance);
+    if (xyz[0] < m_solidBounds[0] - tol || xyz[0] > m_solidBounds[1] + tol ||
+        xyz[1] < m_solidBounds[2] - tol || xyz[1] > m_solidBounds[3] + tol ||
+        xyz[2] < m_solidBounds[4] - tol || xyz[2] > m_solidBounds[5] + tol)
+    {
+        return false;
+    }
+
+    double pt[3] = {xyz[0], xyz[1], xyz[2]};
+    if (m_solidLocator->FindCell(pt) >= 0)
+        return true;
+
+    double qbox[6] = {
+        pt[0] - tol, pt[0] + tol,
+        pt[1] - tol, pt[1] + tol,
+        pt[2] - tol, pt[2] + tol};
+    vtkNew<vtkIdList> nearby;
+    m_solidLocator->FindCellsWithinBounds(qbox, nearby);
+    const double tol2 = tol * tol;
+    for (vtkIdType i = 0; i < nearby->GetNumberOfIds(); ++i)
+    {
+        vtkCell* cell = m_solidOnlyGrid->GetCell(nearby->GetId(i));
+        if (!cell)
+            continue;
+        double closest[3]{};
+        double pcoords[3]{};
+        int subId = 0;
+        double dist2 = 0.0;
+        std::vector<double> weights(static_cast<size_t>(qMax<vtkIdType>(1, cell->GetNumberOfPoints())), 0.0);
+        const int inside = cell->EvaluatePosition(pt, closest, subId, pcoords, dist2, weights.data());
+        if (inside > 0 || (inside == 0 && dist2 <= tol2))
+            return true;
+    }
+    return false;
+}
+
+bool BarElementPlacementWidget::clipSegmentToSolid(const std::array<double, 3>& start,
+                                                   const std::array<double, 3>& end,
+                                                   std::array<double, 3>& outEnd) const
+{
+    ensureSolidLocator();
+    if (!m_solidLocator || !m_solidOnlyGrid)
+        return false;
+
+    // 确认沿线至少有有效进入段；对凹边界逐段扫描找到从锚头出发连续在实体内的最远点。
+    constexpr int kProbeSteps = 16;
+    double lastInT = 0.0;
+    double firstOutT = 1.0;
+    bool foundOut = false;
+    for (int s = 1; s <= kProbeSteps; ++s)
+    {
+        const double t = static_cast<double>(s) / kProbeSteps;
+        const double p[3] = {
+            start[0] + t * (end[0] - start[0]),
+            start[1] + t * (end[1] - start[1]),
+            start[2] + t * (end[2] - start[2])};
+        if (isPointInsideSolid(p, 0.005))
+        {
+            lastInT = t;
+        }
+        else
+        {
+            firstOutT = t;
+            foundOut = true;
+            break;
+        }
+    }
+    if (!foundOut)
+    {
+        outEnd = end;
+        return true;
+    }
+    if (lastInT <= 1.0e-6)
+    {
+        // 紧贴起点处试探微小步长，排除方向完全指向实体外部的情况。
+        const double tiny[3] = {
+            start[0] + 0.005 * (end[0] - start[0]),
+            start[1] + 0.005 * (end[1] - start[1]),
+            start[2] + 0.005 * (end[2] - start[2])};
+        if (!isPointInsideSolid(tiny, 0.002))
+            return false;
+        lastInT = 0.005;
+    }
+
+    double lo = lastInT;
+    double hi = firstOutT;
+    for (int iter = 0; iter < 18; ++iter)
+    {
+        const double mid = 0.5 * (lo + hi);
+        const double p[3] = {
+            start[0] + mid * (end[0] - start[0]),
+            start[1] + mid * (end[1] - start[1]),
+            start[2] + mid * (end[2] - start[2])};
+        if (isPointInsideSolid(p, 0.002))
+            lo = mid;
+        else
+            hi = mid;
+    }
+
+    const double totalLen = pointDistance(start.data(), end.data());
+    if (totalLen * lo <= 1.0e-4)
+        return false;
+    const double safeT = qMax(0.0, lo * 0.998);
+    for (int axis = 0; axis < 3; ++axis)
+        outEnd[axis] = start[axis] + safeT * (end[axis] - start[axis]);
+    return pointDistance(start.data(), outEnd.data()) > 1.0e-4;
+}
+
+BarElementPlacementWidget::BarValidationResult BarElementPlacementWidget::validateBarSegment(
+    const std::array<double, 3>& start, const std::array<double, 3>& end,
+    BoundaryPolicy policy) const
+{
+    BarValidationResult res;
+    res.effectiveEnd = end;
+    ensureSolidLocator();
+    if (!m_solidLocator || !m_solidOnlyGrid)
+        return res;
+
+    res.startValid = isPointInsideSolid(start.data(), 0.01);
+    res.endValid = isPointInsideSolid(end.data(), 0.01);
+    if (res.startValid && !res.endValid && policy == BoundaryPolicy::ClipToBoundary)
+    {
+        std::array<double, 3> clipped{};
+        if (clipSegmentToSolid(start, end, clipped))
+        {
+            res.effectiveEnd = clipped;
+            res.endValid = true;
+            res.clipped = true;
+        }
+    }
+    return res;
+}
+
+bool BarElementPlacementWidget::tryInferInwardDirection(const double startXyz[3],
+                                                        std::array<double, 3>& outDir) const
+{
+    ensureSolidLocator();
+    if (!m_solidLocator || !m_solidOnlyGrid)
+        return false;
+
+    const double diag = std::hypot(
+        std::hypot(m_solidBounds[1] - m_solidBounds[0], m_solidBounds[3] - m_solidBounds[2]),
+        m_solidBounds[5] - m_solidBounds[4]);
+    const double r = qMax(0.05, diag * 0.002);
+    double qbox[6] = {
+        startXyz[0] - r, startXyz[0] + r,
+        startXyz[1] - r, startXyz[1] + r,
+        startXyz[2] - r, startXyz[2] + r};
+    vtkNew<vtkIdList> nearby;
+    m_solidLocator->FindCellsWithinBounds(qbox, nearby);
+    if (nearby->GetNumberOfIds() <= 0)
+        return false;
+
+    std::array<double, 3> accum{{0.0, 0.0, 0.0}};
+    int count = 0;
+    for (vtkIdType i = 0; i < nearby->GetNumberOfIds(); ++i)
+    {
+        vtkCell* cell = m_solidOnlyGrid->GetCell(nearby->GetId(i));
+        if (!cell || cell->GetNumberOfPoints() <= 0)
+            continue;
+        double center[3]{};
+        for (vtkIdType p = 0; p < cell->GetNumberOfPoints(); ++p)
+        {
+            double xyz[3]{};
+            m_solidOnlyGrid->GetPoint(cell->GetPointId(p), xyz);
+            for (int axis = 0; axis < 3; ++axis)
+                center[axis] += xyz[axis] / cell->GetNumberOfPoints();
+        }
+        const std::array<double, 3> v = normalized({
+            center[0] - startXyz[0], center[1] - startXyz[1], center[2] - startXyz[2]});
+        if (v == BarPoint{})
+            continue;
+        for (int axis = 0; axis < 3; ++axis)
+            accum[axis] += v[axis];
+        ++count;
+    }
+    if (count <= 0)
+        return false;
+    const std::array<double, 3> avg = normalized(accum);
+    if (avg == BarPoint{})
+        return false;
+    outDir = avg;
+    return true;
+}
+
+void BarElementPlacementWidget::reverseManualDirection()
+{
+    if (!m_direction[0])
+        return;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const QSignalBlocker blocker(m_direction[axis]);
+        m_direction[axis]->setValue(-m_direction[axis]->value());
+    }
+    if (definitionMode() == DefinitionMode::HeadLengthDirection)
+        updateEndFromLengthDirection(false);
+    else
+        updatePreview();
 }
 
 void BarElementPlacementWidget::beforeLoad()
@@ -778,6 +1180,7 @@ void BarElementPlacementWidget::beforeUnload()
 
     m_pickTarget = PickTarget::None;
     removePreviewActors();
+    resetSolidLocator();
 }
 
 void BarElementPlacementWidget::activateSurfacePick()
@@ -1077,6 +1480,7 @@ void BarElementPlacementWidget::clearSurfaceSelection()
     m_surfaceLayoutSeedFaces.clear();
     m_surfaceDraftFaces.clear();
     m_surfaceDraftInvalidated = false;
+    m_surfaceDirectionUserSet = false;
     PickManager::instance().clearSelection(getPageType(), m_uuid, PickMode::Face);
     if (m_surfacePreviewTimer)
         m_surfacePreviewTimer->stop();
@@ -1167,8 +1571,10 @@ void BarElementPlacementWidget::importTextBars()
 void BarElementPlacementWidget::beginPreviewBarPick()
 {
     auto* interactor = m_visual ? m_visual->interactor() : nullptr;
-    if (!m_pageActive || !isSurfaceSemiAuto() || !interactor || !m_visual->renderer() || !m_previewPolyData ||
-        m_previewPolyData->GetNumberOfVerts() == 0)
+    const bool hasAnyPreview =
+        (m_previewPolyData && m_previewPolyData->GetNumberOfLines() > 0) ||
+        (m_invalidPreviewPolyData && m_invalidPreviewPolyData->GetNumberOfLines() > 0);
+    if (!m_pageActive || !isSurfaceSemiAuto() || !interactor || !m_visual->renderer() || !hasAnyPreview)
     {
         stopPreviewBarPick(false);
         return;
@@ -1218,43 +1624,56 @@ void BarElementPlacementWidget::stopPreviewBarPick(bool resumeSurfacePick)
 
 int BarElementPlacementWidget::previewBarAt(int x, int y) const
 {
-    auto* renderer = m_visual->renderer();
-    auto* points = m_previewPolyData->GetPoints();
-    if (!renderer || !points || !m_previewActor->GetVisibility())
+    auto* renderer = m_visual ? m_visual->renderer() : nullptr;
+    if (!renderer)
         return -1;
-    const auto project = [&](vtkIdType id, BarPoint& position) {
-        double world[3];
-        points->GetPoint(id, world);
-        renderer->SetWorldPoint(world[0], world[1], world[2], 1.0);
-        renderer->WorldToDisplay();
-        renderer->GetDisplayPoint(position.data());
-    };
 
     int bestRow = -1;
     double bestDistanceSquared = 7.0 * 7.0;
     double bestDepth = std::numeric_limits<double>::infinity();
-    // The preview inserts one pair of points for each table row.
-    for (vtkIdType row = 0; row < m_previewPolyData->GetNumberOfVerts(); ++row)
+
+    auto scanPoly = [&](vtkPolyData* poly, vtkActor* actor, const QVector<int>& rowMap)
     {
-        BarPoint start{}, end{};
-        project(row * 2, start);
-        project(row * 2 + 1, end);
-        const double dx = end[0] - start[0], dy = end[1] - start[1];
-        const double lengthSquared = dx * dx + dy * dy;
-        const double t = lengthSquared > 1.e-10
-            ? std::clamp(((x - start[0]) * dx + (y - start[1]) * dy) / lengthSquared, 0.0, 1.0) : 0.0;
-        const double depth = start[2] + (end[2] - start[2]) * t;
-        const double px = x - (start[0] + dx * t), py = y - (start[1] + dy * t);
-        const double distanceSquared = px * px + py * py;
-        if (depth >= 0.0 && depth <= 1.0 &&
-            (distanceSquared < bestDistanceSquared ||
-             (distanceSquared == bestDistanceSquared && depth < bestDepth)))
+        if (!poly || !actor || !actor->GetVisibility())
+            return;
+        auto* points = poly->GetPoints();
+        if (!points)
+            return;
+        const auto project = [&](vtkIdType id, BarPoint& position) {
+            double world[3];
+            points->GetPoint(id, world);
+            renderer->SetWorldPoint(world[0], world[1], world[2], 1.0);
+            renderer->WorldToDisplay();
+            renderer->GetDisplayPoint(position.data());
+        };
+        const int count = qMin(static_cast<int>(poly->GetNumberOfLines()), rowMap.size());
+        for (int i = 0; i < count; ++i)
         {
-            bestRow = static_cast<int>(row);
-            bestDistanceSquared = distanceSquared;
-            bestDepth = depth;
+            if (static_cast<vtkIdType>(i * 2 + 1) >= points->GetNumberOfPoints())
+                break;
+            BarPoint start{}, end{};
+            project(static_cast<vtkIdType>(i) * 2, start);
+            project(static_cast<vtkIdType>(i) * 2 + 1, end);
+            const double dx = end[0] - start[0], dy = end[1] - start[1];
+            const double lengthSquared = dx * dx + dy * dy;
+            const double t = lengthSquared > 1.e-10
+                ? std::clamp(((x - start[0]) * dx + (y - start[1]) * dy) / lengthSquared, 0.0, 1.0) : 0.0;
+            const double depth = start[2] + (end[2] - start[2]) * t;
+            const double px = x - (start[0] + dx * t), py = y - (start[1] + dy * t);
+            const double distanceSquared = px * px + py * py;
+            if (depth >= 0.0 && depth <= 1.0 &&
+                (distanceSquared < bestDistanceSquared ||
+                 (distanceSquared == bestDistanceSquared && depth < bestDepth)))
+            {
+                bestRow = rowMap.at(i);
+                bestDistanceSquared = distanceSquared;
+                bestDepth = depth;
+            }
         }
-    }
+    };
+
+    scanPoly(m_previewPolyData, m_previewActor, m_validPreviewRows);
+    scanPoly(m_invalidPreviewPolyData, m_invalidPreviewActor, m_invalidPreviewRows);
     return bestRow;
 }
 
@@ -1416,6 +1835,7 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
         vtkIdType faceKey = -1;
         vtkIdType cellId = -1;
         int faceLocalId = -1;
+        int vertexCount = 0;
         double p[4][3]{};
         std::array<double, 3> center{{0.0, 0.0, 0.0}};
         std::array<double, 3> inward{{0.0, 0.0, 0.0}};
@@ -1424,6 +1844,7 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
 
     QVector<FaceInfo> faces;
     faces.reserve(faceKeys.size());
+    bool hasTriangleFace = false;
 
     for (vtkIdType faceKey : faceKeys)
     {
@@ -1433,32 +1854,29 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
             continue;
 
         vtkCell* cell = grid->GetCell(cellId);
-        if (!cell || cell->GetCellDimension() != 3 ||
-            cell->GetCellType() != VTK_HEXAHEDRON || cell->GetNumberOfPoints() != 8)
-        {
-            if (errMsg)
-            {
-                *errMsg = QStringLiteral("所选区域的网格类型暂不支持锚杆布置，请改选六面体网格区域。");
-            }
-            return {};
-        }
+        if (!cell || cell->GetCellDimension() != 3)
+            continue;
 
         if (faceLocalId < 0 || faceLocalId >= cell->GetNumberOfFaces())
             continue;
         vtkCell* face = cell->GetFace(faceLocalId);
-        if (!face || face->GetNumberOfPoints() != 4)
+        const int nVerts = face ? static_cast<int>(face->GetNumberOfPoints()) : 0;
+        if (!face || (nVerts != 3 && nVerts != 4))
             continue;
+        if (nVerts == 3)
+            hasTriangleFace = true;
 
         FaceInfo info;
         info.faceKey = faceKey;
         info.cellId = cellId;
         info.faceLocalId = faceLocalId;
+        info.vertexCount = nVerts;
 
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < nVerts; ++i)
         {
             grid->GetPoint(face->GetPointId(i), info.p[i]);
             for (int axis = 0; axis < 3; ++axis)
-                info.center[axis] += info.p[i][axis] * 0.25;
+                info.center[axis] += info.p[i][axis] / static_cast<double>(nVerts);
         }
 
         double cellCenter[3]{};
@@ -1473,9 +1891,9 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
         const std::array<double, 3> e1{{info.p[1][0] - info.p[0][0],
                                         info.p[1][1] - info.p[0][1],
                                         info.p[1][2] - info.p[0][2]}};
-        const std::array<double, 3> e2{{info.p[3][0] - info.p[0][0],
-                                        info.p[3][1] - info.p[0][1],
-                                        info.p[3][2] - info.p[0][2]}};
+        const std::array<double, 3> e2{{info.p[nVerts - 1][0] - info.p[0][0],
+                                        info.p[nVerts - 1][1] - info.p[0][1],
+                                        info.p[nVerts - 1][2] - info.p[0][2]}};
         std::array<double, 3> rawNormal{{e1[1] * e2[2] - e1[2] * e2[1],
                                          e1[2] * e2[0] - e1[0] * e2[2],
                                          e1[0] * e2[1] - e1[1] * e2[0]}};
@@ -1486,7 +1904,7 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
             continue;
 
         info.inward = normalized(rawNormal);
-        info.areaWeight = rawNorm;
+        info.areaWeight = (nVerts == 3) ? (0.5 * rawNorm) : rawNorm;
         const std::array<double, 3> towardCell{{cellCenter[0] - info.center[0],
                                                 cellCenter[1] - info.center[1],
                                                 cellCenter[2] - info.center[2]}};
@@ -1504,12 +1922,13 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
     if (faces.isEmpty())
     {
         if (errMsg)
-            *errMsg = QStringLiteral("没有找到可用于区域布置的有效四边形表面。");
+            *errMsg = QStringLiteral("没有找到可用于区域布置的有效三维实体表面。");
         return {};
     }
 
-    // 只按共享边把选择结果分成区域。网格间隔只决定“隔几个面取一个”，
-    // 不再建立独立点阵，也不再把点投影回表面。
+    // 含三角面（四面体/三棱柱/金字塔）时自动走“实际间排距”算法，避免因非结构网格报错。
+    const bool effectiveUseSpacing = useSpacing || hasTriangleFace;
+
     double gridBounds[6]{};
     grid->GetBounds(gridBounds);
     const double gridDiagonal = std::sqrt(
@@ -1536,14 +1955,20 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
     QHash<QString, QVector<int>> edgeOwners;
     for (int faceIndex = 0; faceIndex < faces.size(); ++faceIndex)
     {
-        for (int edge = 0; edge < 4; ++edge)
+        const int nv = faces[faceIndex].vertexCount;
+        for (int edge = 0; edge < nv; ++edge)
         {
             edgeOwners[edgeKey(faces[faceIndex].p[edge],
-                               faces[faceIndex].p[(edge + 1) % 4])]
+                               faces[faceIndex].p[(edge + 1) % nv])]
                 .push_back(faceIndex);
         }
     }
 
+    // 按实际间排距允许平滑曲面（如洞室拱顶，相邻面夹角 <= 35°）归为同一区域，
+    // 随后再按局部法向偏差自动切片，既不拒绝弯曲表面又保证间排距投影不畸变。
+    const double kRegionCosTolerance = effectiveUseSpacing
+        ? std::cos(35.0 * 3.14159265358979323846 / 180.0)
+        : 0.9961946980917455; // cos(5 deg)
     QVector<QVector<int>> adjacency(faces.size());
     for (auto it = edgeOwners.constBegin(); it != edgeOwners.constEnd(); ++it)
     {
@@ -1552,13 +1977,11 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
         {
             for (int j = i + 1; j < owners.size(); ++j)
             {
-                // 共享边还不够：90 度折角的两个侧面不能算成同一个布置区域。
                 const FaceInfo& a = faces[owners[i]];
                 const FaceInfo& b = faces[owners[j]];
-                const double ndot = std::abs(a.inward[0] * b.inward[0]
-                                             + a.inward[1] * b.inward[1]
-                                             + a.inward[2] * b.inward[2]);
-                constexpr double kRegionCosTolerance = 0.9961946980917455; // cos(5 deg)
+                const double ndot = a.inward[0] * b.inward[0]
+                                  + a.inward[1] * b.inward[1]
+                                  + a.inward[2] * b.inward[2];
                 if (ndot < kRegionCosTolerance)
                     continue;
                 adjacency[owners[i]].push_back(owners[j]);
@@ -1569,10 +1992,12 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
 
     QVector<QVector<int>> regions;
     QVector<bool> visited(faces.size(), false);
+    const double kPatchMaxCos = std::cos(35.0 * 3.14159265358979323846 / 180.0);
     for (int seed = 0; seed < faces.size(); ++seed)
     {
         if (visited[seed])
             continue;
+        const std::array<double, 3> seedNormal = faces[seed].inward;
         QVector<int> region;
         QVector<int> stack{seed};
         visited[seed] = true;
@@ -1582,11 +2007,18 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
             region.push_back(current);
             for (int next : adjacency[current])
             {
-                if (!visited[next])
+                if (visited[next])
+                    continue;
+                if (effectiveUseSpacing)
                 {
-                    visited[next] = true;
-                    stack.push_back(next);
+                    const double d = seedNormal[0] * faces[next].inward[0]
+                                   + seedNormal[1] * faces[next].inward[1]
+                                   + seedNormal[2] * faces[next].inward[2];
+                    if (d < kPatchMaxCos)
+                        continue;
                 }
+                visited[next] = true;
+                stack.push_back(next);
             }
         }
         regions.push_back(region);
@@ -1678,20 +2110,27 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
         }
         if (regionSeedFaceIndex < 0)
         {
-            if (errMsg)
-                *errMsg = QStringLiteral("当前区域缺少点击基准面，请清除选择后重新点选该区域。");
-            return {};
+            // 子曲面片或框选区域未必包含点击基准面，自动取该片首面作为基准。
+            regionSeedFaceIndex = region.front();
+            regionSeedFaceKey = faces[regionSeedFaceIndex].faceKey;
         }
 
         const FaceInfo& seedFace = faces[regionSeedFaceIndex];
         std::array<double, 3> edgeA{{seedFace.p[1][0] - seedFace.p[0][0],
                                      seedFace.p[1][1] - seedFace.p[0][1],
                                      seedFace.p[1][2] - seedFace.p[0][2]}};
-        std::array<double, 3> edgeB{{seedFace.p[3][0] - seedFace.p[0][0],
-                                     seedFace.p[3][1] - seedFace.p[0][1],
-                                     seedFace.p[3][2] - seedFace.p[0][2]}};
         edgeA = normalized(edgeA);
-        edgeB = normalized(edgeB);
+        std::array<double, 3> edgeB{};
+        if (seedFace.vertexCount == 4)
+        {
+            edgeB = normalized({seedFace.p[3][0] - seedFace.p[0][0],
+                                seedFace.p[3][1] - seedFace.p[0][1],
+                                seedFace.p[3][2] - seedFace.p[0][2]});
+        }
+        else
+        {
+            edgeB = normalized(perpendicular(seedFace.inward, edgeA));
+        }
         if (std::abs(edgeA[0]) + std::abs(edgeA[1]) + std::abs(edgeA[2]) <= kDirectionEpsilon ||
             std::abs(edgeB[0]) + std::abs(edgeB[1]) + std::abs(edgeB[2]) <= kDirectionEpsilon)
         {
@@ -1786,7 +2225,7 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
             }
         };
 
-        if (useSpacing)
+        if (effectiveUseSpacing)
         {
             const auto uAxis = normalized(perpendicular(perpendicular(regionNormal, horizontal), regionNormal));
             if (uAxis == BarPoint{})
@@ -1801,26 +2240,46 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
                     v = -v;
             horizontal = uAxis;
             vertical = vAxis;
-            setGuide(qMax(pointDistance(seedFace.p[0], seedFace.p[1]),
-                          pointDistance(seedFace.p[0], seedFace.p[3])) * 2.4);
-            const double spacingU = m_surfaceSpacingU->value();
-            const double spacingV = m_surfaceSpacingV->value();
+            const double edgeScale = qMax(pointDistance(seedFace.p[0], seedFace.p[1]),
+                                          pointDistance(seedFace.p[0], seedFace.p[seedFace.vertexCount - 1]));
+            setGuide(edgeScale * 2.4);
+            // 当用户停留在“按网格间隔”但选中了三角面时，按平均边长 × 间隔自动折算为实际间排距。
+            double spacingU = m_surfaceSpacingU->value();
+            double spacingV = m_surfaceSpacingV->value();
+            if (!useSpacing)
+            {
+                double avgEdge = 0.0;
+                int edgeCount = 0;
+                for (int faceIndex : region)
+                {
+                    const auto& f = faces[faceIndex];
+                    for (int e = 0; e < f.vertexCount; ++e)
+                    {
+                        avgEdge += pointDistance(f.p[e], f.p[(e + 1) % f.vertexCount]);
+                        ++edgeCount;
+                    }
+                }
+                const double baseEdge = edgeCount > 0 ? qMax(1.0e-4, avgEdge / edgeCount) : 1.0;
+                spacingU = baseEdge * intervalU;
+                spacingV = baseEdge * intervalV;
+            }
             QSet<QPair<qint64, qint64>> placed;
             constexpr double epsilon = 1.0e-8;
             for (int faceIndex : region)
             {
                 const auto& face = faces[faceIndex];
+                const int nv = face.vertexCount;
                 std::array<QPointF, 4> uv{};
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < nv; ++i)
                 {
                     BarPoint p{};
                     for (int axis = 0; axis < 3; ++axis)
                         p[axis] = face.p[i][axis] - seedFace.center[axis];
                     uv[i] = QPointF(dot3(p, uAxis) / spacingU, dot3(p, vAxis) / spacingV);
                 }
-                const auto uBounds = std::minmax_element(uv.begin(), uv.end(),
+                const auto uBounds = std::minmax_element(uv.begin(), uv.begin() + nv,
                     [](const QPointF& a, const QPointF& b) { return a.x() < b.x(); });
-                const auto vBounds = std::minmax_element(uv.begin(), uv.end(),
+                const auto vBounds = std::minmax_element(uv.begin(), uv.begin() + nv,
                     [](const QPointF& a, const QPointF& b) { return a.y() < b.y(); });
                 const double u0 = uBounds.first->x(), u1 = uBounds.second->x();
                 const double v0 = vBounds.first->y(), v1 = vBounds.second->y();
@@ -1832,7 +2291,7 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
                         *errMsg = tr("间排距相对于区域尺寸过小，请增大间距或排距。");
                     return {};
                 }
-                // Scan the narrower axis and clip each row to the quad's edges.
+                // Scan the narrower axis and clip each row to the polygon's edges.
                 const bool scanV = (v1 - v0) <= (u1 - u0);
                 const auto rowOf = [scanV](const QPointF& p) { return scanV ? p.y() : p.x(); };
                 const auto colOf = [scanV](const QPointF& p) { return scanV ? p.x() : p.y(); };
@@ -1841,10 +2300,10 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
                 for (qint64 row = first; row <= last; ++row)
                 {
                     double lo = std::numeric_limits<double>::infinity(), hi = -lo;
-                    for (int i = 0; i < 4; ++i)
+                    for (int i = 0; i < nv; ++i)
                     {
                         const QPointF& a = uv[i];
-                        const QPointF& b = uv[(i + 1) % 4];
+                        const QPointF& b = uv[(i + 1) % nv];
                         const double ra = rowOf(a), rb = rowOf(b);
                         if (row < qMin(ra, rb) - epsilon || row > qMax(ra, rb) + epsilon)
                             continue;
@@ -1870,7 +2329,7 @@ BarElementPlacementWidget::buildSurfaceBars(QString* errMsg, int* selectedFaceCo
                     {
                         const QPair<qint64, qint64> index = scanV ? qMakePair(col, row) : qMakePair(row, col);
                         BarPoint start{};
-                        if (placed.contains(index) || !pointOnQuad(QPointF(index.first, index.second), uv, face.p, start))
+                        if (placed.contains(index) || !pointOnPolygon(QPointF(index.first, index.second), uv, nv, face.p, start))
                             continue;
                         if (!appendBar(face, start))
                             return {};
@@ -2075,6 +2534,38 @@ void BarElementPlacementWidget::applyPickedCoordinate(int nodeId,
         if (target == PickTarget::Start &&
             definitionMode() == DefinitionMode::HeadLengthDirection)
         {
+            // 若按当前默认方向沿杆长延伸会伸出实体网格，则自动推断朝向围岩内部的方向；
+            // 若当前方向已指向实体内部（例如用户或自动化用例显式指定了方向），则保持不动。
+            const double len = m_length ? m_length->value() : 0.0;
+            const std::array<double, 3> curDir = normalized({
+                m_direction[0]->value(), m_direction[1]->value(), m_direction[2]->value()});
+            if (len > kDirectionEpsilon && curDir != BarPoint{})
+            {
+                const double probeLen = qMin(len, 0.25);
+                const double curProbe[3] = {
+                    xyz[0] + probeLen * curDir[0],
+                    xyz[1] + probeLen * curDir[1],
+                    xyz[2] + probeLen * curDir[2]};
+                if (!isPointInsideSolid(curProbe, 0.005))
+                {
+                    std::array<double, 3> inferred{};
+                    if (tryInferInwardDirection(xyz, inferred))
+                    {
+                        const double infProbe[3] = {
+                            xyz[0] + probeLen * inferred[0],
+                            xyz[1] + probeLen * inferred[1],
+                            xyz[2] + probeLen * inferred[2]};
+                        if (isPointInsideSolid(infProbe, 0.005))
+                        {
+                            for (int axis = 0; axis < 3; ++axis)
+                            {
+                                const QSignalBlocker blocker(m_direction[axis]);
+                                m_direction[axis]->setValue(inferred[axis]);
+                            }
+                        }
+                    }
+                }
+            }
             updateEndFromLengthDirection(false);
         }
     }
@@ -2264,7 +2755,7 @@ void BarElementPlacementWidget::initializeMaterialNumber()
             record.matype >= 3 && record.matype <= 300)
         {
             m_assignedMatype = record.matype;
-            updateMaterialStatus();
+            refreshMaterialOptions();
             return;
         }
     }
@@ -2273,7 +2764,7 @@ void BarElementPlacementWidget::initializeMaterialNumber()
     if (m_assignedMatype >= 3 && m_assignedMatype <= 300 &&
         !usedByGrid.contains(m_assignedMatype))
     {
-        updateMaterialStatus();
+        refreshMaterialOptions();
         return;
     }
 
@@ -2297,20 +2788,80 @@ void BarElementPlacementWidget::initializeMaterialNumber()
             break;
         }
     }
-    updateMaterialStatus();
+    refreshMaterialOptions();
 }
 
-int BarElementPlacementWidget::resolveMaterialNumberForCreate()
+void BarElementPlacementWidget::refreshMaterialOptions()
 {
+    if (!m_materialCombo)
+        return;
+    const QSignalBlocker blocker(m_materialCombo);
+    const QString prevEntryId = m_selectedMaterialEntryId;
+    m_materialCombo->clear();
+
+    const QString autoLabel = (m_assignedMatype >= 3 && m_assignedMatype <= 300)
+                                  ? QStringLiteral("自动分配（编号 %1）").arg(m_assignedMatype)
+                                  : QStringLiteral("自动分配");
+    m_materialCombo->addItem(autoLabel, QString());
+    m_materialCombo->setItemData(0, 0, Qt::UserRole + 1);
+
+    int targetIdx = 0;
+    if (auto* materialService = ServiceRegistry::instance().getService<MaterialManagerService>())
+    {
+        const auto options = materialService->barMaterialOptions();
+        for (const BarMaterialOption& opt : options)
+        {
+            const QString label = opt.canonicalMatype >= 3
+                                      ? QStringLiteral("%1（编号 %2）").arg(opt.name).arg(opt.canonicalMatype)
+                                      : QStringLiteral("%1（待绑定）").arg(opt.name);
+            const int idx = m_materialCombo->count();
+            m_materialCombo->addItem(label, opt.entryId);
+            m_materialCombo->setItemData(idx, opt.canonicalMatype, Qt::UserRole + 1);
+
+            if (!prevEntryId.isEmpty() && opt.entryId == prevEntryId)
+                targetIdx = idx;
+            else if (prevEntryId.isEmpty() && targetIdx == 0 &&
+                     m_assignedMatype >= 3 && opt.canonicalMatype == m_assignedMatype)
+            {
+                targetIdx = idx;
+            }
+        }
+    }
+
+    m_materialCombo->setCurrentIndex(targetIdx);
+    m_selectedMaterialEntryId = m_materialCombo->itemData(targetIdx, Qt::UserRole).toString();
+    const int selectedMatype = m_materialCombo->itemData(targetIdx, Qt::UserRole + 1).toInt();
+    if (selectedMatype >= 3 && selectedMatype <= 300)
+        m_assignedMatype = selectedMatype;
+}
+
+int BarElementPlacementWidget::resolveMaterialNumberForCreate(QString* outMaterialEntryToBind)
+{
+    if (outMaterialEntryToBind)
+        outMaterialEntryToBind->clear();
     auto* service = ServiceRegistry::instance().getService<MeshModuleControllerService>();
     if (!service)
         return 0;
+
+    if (m_materialCombo && m_materialCombo->currentIndex() > 0)
+    {
+        const QString entryId = m_materialCombo->currentData(Qt::UserRole).toString();
+        const int canonicalMatype = m_materialCombo->currentData(Qt::UserRole + 1).toInt();
+        if (canonicalMatype >= 3 && canonicalMatype <= 300)
+        {
+            m_assignedMatype = canonicalMatype;
+            return canonicalMatype;
+        }
+        if (outMaterialEntryToBind && !entryId.isEmpty())
+            *outMaterialEntryToBind = entryId;
+    }
 
     const auto records = service->barElementRecords();
     for (const BarElementRecordInfo& record : records)
     {
         if (!record.placementUuid.trimmed().isEmpty() && record.placementUuid == m_uuid &&
-            record.matype >= 3 && record.matype <= 300)
+            record.matype >= 3 && record.matype <= 300 &&
+            (!outMaterialEntryToBind || outMaterialEntryToBind->isEmpty()))
         {
             m_assignedMatype = record.matype;
             return m_assignedMatype;
@@ -2348,12 +2899,7 @@ int BarElementPlacementWidget::resolveMaterialNumberForCreate()
 
 void BarElementPlacementWidget::updateMaterialStatus()
 {
-    if (!m_materialStatus)
-        return;
-    m_materialStatus->setStyleSheet(QString());
-    m_materialStatus->setText(m_assignedMatype >= 3 && m_assignedMatype <= 300
-                                  ? QStringLiteral("自动分配")
-                                  : QStringLiteral("暂不可用"));
+    refreshMaterialOptions();
 }
 
 QString BarElementPlacementWidget::previewPropId(const QString& suffix) const
@@ -2515,6 +3061,24 @@ void BarElementPlacementWidget::ensurePreviewActors()
     m_visual->addProp(previewPropId(QStringLiteral("geometry")), m_previewActor,
                       QStringLiteral("网格"), QStringLiteral("锚杆布置预览"), false, false);
 
+    // 越界锚杆独立红色预览，提醒端点未落在实体网格内。
+    m_invalidPreviewPolyData = vtkSmartPointer<vtkPolyData>::New();
+    auto invalidMapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    invalidMapper->SetInputData(m_invalidPreviewPolyData);
+    invalidMapper->ScalarVisibilityOff();
+    m_invalidPreviewActor = vtkSmartPointer<vtkActor>::New();
+    m_invalidPreviewActor->SetMapper(invalidMapper);
+    m_invalidPreviewActor->PickableOff();
+    auto* invalidProp = m_invalidPreviewActor->GetProperty();
+    invalidProp->SetLineWidth(3.0);
+    invalidProp->SetPointSize(7.5);
+    invalidProp->RenderLinesAsTubesOn();
+    invalidProp->RenderPointsAsSpheresOn();
+    invalidProp->SetOpacity(1.0);
+    invalidProp->SetColor(0.93, 0.25, 0.25);
+    m_visual->addProp(previewPropId(QStringLiteral("invalid-geometry")), m_invalidPreviewActor,
+                      QStringLiteral("网格"), QStringLiteral("越界锚杆预览"), false, false);
+
     // 区域布置方向指示：只显示本次最后点击面的两个网格方向。
     m_surfaceGuidePolyData = vtkSmartPointer<vtkPolyData>::New();
     auto guideMapper = vtkSmartPointer<vtkPolyDataMapper>::New();
@@ -2578,6 +3142,7 @@ void BarElementPlacementWidget::removePreviewActors()
     if (m_visual)
     {
         m_visual->removeProp(previewPropId(QStringLiteral("geometry")), false);
+        m_visual->removeProp(previewPropId(QStringLiteral("invalid-geometry")), false);
         m_visual->removeProp(previewPropId(QStringLiteral("surface-guide")), false);
         m_visual->removeProp(previewPropId(QStringLiteral("surface-guide-u")), false);
         m_visual->removeProp(previewPropId(QStringLiteral("surface-guide-v")), false);
@@ -2588,6 +3153,10 @@ void BarElementPlacementWidget::removePreviewActors()
     }
     m_previewPolyData = nullptr;
     m_previewActor = nullptr;
+    m_invalidPreviewPolyData = nullptr;
+    m_invalidPreviewActor = nullptr;
+    m_validPreviewRows.clear();
+    m_invalidPreviewRows.clear();
     m_recordHighlightPolyData = nullptr;
     m_recordHighlightActor = nullptr;
     m_surfaceGuidePolyData = nullptr;
@@ -2608,6 +3177,49 @@ void BarElementPlacementWidget::updatePreview()
     auto lines = vtkSmartPointer<vtkCellArray>::New();
     auto verts = vtkSmartPointer<vtkCellArray>::New();
 
+    auto invalidPoints = vtkSmartPointer<vtkPoints>::New();
+    invalidPoints->SetDataTypeToDouble();
+    auto invalidLines = vtkSmartPointer<vtkCellArray>::New();
+    auto invalidVerts = vtkSmartPointer<vtkCellArray>::New();
+
+    m_validPreviewRows.clear();
+    m_invalidPreviewRows.clear();
+
+    const BoundaryPolicy policy = boundaryPolicy();
+    auto appendPreviewSegment = [&](int rowIdx, const std::array<double, 3>& start,
+                                    const std::array<double, 3>& end, bool markBothEnds,
+                                    int& validCount, int& clippedCount, int& invalidCount)
+    {
+        const BarValidationResult vr = validateBarSegment(start, end, policy);
+        if (vr.startValid && vr.endValid)
+        {
+            const vtkIdType p0 = points->InsertNextPoint(start.data());
+            const vtkIdType p1 = points->InsertNextPoint(vr.effectiveEnd.data());
+            vtkIdType ids[2] = {p0, p1};
+            lines->InsertNextCell(2, ids);
+            verts->InsertNextCell(1, &ids[0]);
+            if (markBothEnds)
+                verts->InsertNextCell(1, &ids[1]);
+            m_validPreviewRows.push_back(rowIdx);
+            ++validCount;
+            if (vr.clipped)
+                ++clippedCount;
+        }
+        else
+        {
+            const vtkIdType p0 = invalidPoints->InsertNextPoint(start.data());
+            const vtkIdType p1 = invalidPoints->InsertNextPoint(end.data());
+            vtkIdType ids[2] = {p0, p1};
+            invalidLines->InsertNextCell(2, ids);
+            if (!vr.startValid)
+                invalidVerts->InsertNextCell(1, &ids[0]);
+            if (!vr.endValid)
+                invalidVerts->InsertNextCell(1, &ids[1]);
+            m_invalidPreviewRows.push_back(rowIdx);
+            ++invalidCount;
+        }
+    };
+
     if (m_surfaceGuideActor)
         m_surfaceGuideActor->SetVisibility(false);
     if (m_surfaceULabelActor)
@@ -2619,7 +3231,41 @@ void BarElementPlacementWidget::updatePreview()
     {
         int selectedFaces = 0;
         QString error;
-        const QVector<PreviewBar> bars = buildSurfaceBars(&error, &selectedFaces, nullptr);
+        QVector<PreviewBar> bars = buildSurfaceBars(&error, &selectedFaces, nullptr);
+
+        // 若用户尚未手动切过朝向，且当前全部锚杆指向模型外而反向后有有效锚杆，自动翻回围岩侧。
+        if (error.isEmpty() && !bars.isEmpty() && !m_surfaceDirectionUserSet && m_surfaceDirectionMode)
+        {
+            const int sampleCount = qMin(bars.size(), 16);
+            int curIn = 0;
+            int flipIn = 0;
+            for (int i = 0; i < sampleCount; ++i)
+            {
+                const int idx = (sampleCount == bars.size()) ? i : (i * bars.size()) / sampleCount;
+                const auto& b = bars.at(idx);
+                const double probeLen = qMin(pointDistance(b.start.data(), b.end.data()), 0.25);
+                const double pCur[3] = {
+                    b.start[0] + probeLen * b.direction[0],
+                    b.start[1] + probeLen * b.direction[1],
+                    b.start[2] + probeLen * b.direction[2]};
+                const double pFlip[3] = {
+                    b.start[0] - probeLen * b.direction[0],
+                    b.start[1] - probeLen * b.direction[1],
+                    b.start[2] - probeLen * b.direction[2]};
+                if (isPointInsideSolid(pCur, 0.005))
+                    ++curIn;
+                if (isPointInsideSolid(pFlip, 0.005))
+                    ++flipIn;
+            }
+            if (curIn == 0 && flipIn > 0)
+            {
+                const int flippedIdx = (m_surfaceDirectionMode->currentData().toInt() == 0) ? 1 : 0;
+                const QSignalBlocker blocker(m_surfaceDirectionMode);
+                m_surfaceDirectionMode->setCurrentIndex(m_surfaceDirectionMode->findData(flippedIdx));
+                bars = buildSurfaceBars(&error, &selectedFaces, nullptr);
+            }
+        }
+
         const bool hasBars = error.isEmpty() && !bars.isEmpty();
         if (!hasBars && m_previewPickInteractor)
             stopPreviewBarPick();
@@ -2663,10 +3309,20 @@ void BarElementPlacementWidget::updatePreview()
             }
         }
 
+        int validCount = 0;
+        int clippedCount = 0;
+        int invalidCount = 0;
+        for (int i = 0; i < bars.size(); ++i)
+        {
+            const PreviewBar& bar = bars.at(i);
+            appendPreviewSegment(i, bar.start, bar.end, false, validCount, clippedCount, invalidCount);
+        }
+
+        const int effectiveCount = (policy == BoundaryPolicy::SkipInvalid) ? validCount : bars.size();
         if (m_createButton)
         {
-            m_createButton->setText(error.isEmpty() && !bars.isEmpty()
-                                        ? QStringLiteral("生成 %1 根").arg(bars.size())
+            m_createButton->setText(error.isEmpty() && effectiveCount > 0
+                                        ? QStringLiteral("生成 %1 根").arg(effectiveCount)
                                         : QStringLiteral("生成锚杆"));
         }
         if (m_clearSurfaceButton)
@@ -2674,6 +3330,7 @@ void BarElementPlacementWidget::updatePreview()
 
         if (m_surfaceStatus)
         {
+            m_surfaceStatus->setStyleSheet(QString());
             if (!error.isEmpty())
             {
                 m_surfaceStatus->setText(friendlyBarError(error));
@@ -2689,24 +3346,19 @@ void BarElementPlacementWidget::updatePreview()
             else
             {
                 m_surfaceDraftInvalidated = false;
-                m_surfaceStatus->setText(
-                    QStringLiteral("已选 %1 个网格面 · 预计 %2 根锚杆")
-                        .arg(selectedFaces).arg(bars.size()));
+                QString summary = QStringLiteral("已选 %1 面 · 预计 %2 根")
+                                      .arg(selectedFaces).arg(bars.size());
+                if (clippedCount > 0)
+                    summary += QStringLiteral("（%1 根截断至边界）").arg(clippedCount);
+                if (invalidCount > 0)
+                {
+                    summary += (policy == BoundaryPolicy::SkipInvalid)
+                                   ? QStringLiteral(" · 将跳过 %1 根越界").arg(invalidCount)
+                                   : QStringLiteral(" · %1 根端点越界（红线）").arg(invalidCount);
+                    m_surfaceStatus->setStyleSheet(QStringLiteral("color: #c2410c;"));
+                }
+                m_surfaceStatus->setText(summary);
             }
-        }
-
-        // 区域布置最多允许 5000 根，全部预览。不能只显示“前 300 根”，
-        // 否则 faceKey/遍历顺序会让预览看起来像随机缺一块。
-        const int previewCount = bars.size();
-        for (int i = 0; i < previewCount; ++i)
-        {
-            const PreviewBar& bar = bars.at(i);
-            const vtkIdType p0 = points->InsertNextPoint(bar.start.data());
-            const vtkIdType p1 = points->InsertNextPoint(bar.end.data());
-            vtkIdType ids[2] = {p0, p1};
-            lines->InsertNextCell(2, ids);
-            // 只标记露在施工面上的锚头，避免两端点重叠成密集点阵。
-            verts->InsertNextCell(1, &ids[0]);
         }
 
         if (m_startLabelActor)
@@ -2716,12 +3368,33 @@ void BarElementPlacementWidget::updatePreview()
     }
     else if (placementMode() == PlacementMode::TextFile)
     {
-        for (const auto& bar : m_textBars)
+        int validCount = 0;
+        int clippedCount = 0;
+        int invalidCount = 0;
+        for (int i = 0; i < m_textBars.size(); ++i)
         {
-            const vtkIdType ids[2] = {points->InsertNextPoint(bar.start.data()),
-                                      points->InsertNextPoint(bar.end.data())};
-            lines->InsertNextCell(2, ids);
-            verts->InsertNextCell(1, ids);
+            const auto& bar = m_textBars.at(i);
+            appendPreviewSegment(i, bar.start, bar.end, false, validCount, clippedCount, invalidCount);
+        }
+        if (m_textStatus)
+        {
+            m_textStatus->setStyleSheet(QString());
+            if (m_textBars.isEmpty())
+            {
+                m_textStatus->setText(tr("尚未读取锚杆坐标"));
+            }
+            else
+            {
+                QString summary = tr("已读取 %1 根锚杆").arg(m_textBars.size());
+                if (clippedCount > 0)
+                    summary += QStringLiteral("（%1 根截断至边界）").arg(clippedCount);
+                if (invalidCount > 0)
+                {
+                    summary += QStringLiteral(" · %1 根端点越界（红线）").arg(invalidCount);
+                    m_textStatus->setStyleSheet(QStringLiteral("color: #c2410c;"));
+                }
+                m_textStatus->setText(summary);
+            }
         }
         if (m_startLabelActor)
             m_startLabelActor->SetVisibility(false);
@@ -2739,28 +3412,44 @@ void BarElementPlacementWidget::updatePreview()
         const int previewCount = qMin(requestedCount, kPreviewBarLimit);
         const std::array<double, 3> offset = currentArrayOffset();
 
-        if (m_createButton)
-        {
-            m_createButton->setText(requestedCount > 1
-                                        ? QStringLiteral("添加 %1 根").arg(requestedCount)
-                                        : QStringLiteral("添加锚杆"));
-        }
-
+        int validCount = 0;
+        int clippedCount = 0;
+        int invalidCount = 0;
         for (int copy = 0; copy < previewCount; ++copy)
         {
-            double first[3]{};
-            double second[3]{};
+            std::array<double, 3> first{};
+            std::array<double, 3> second{};
             for (int axis = 0; axis < 3; ++axis)
             {
                 first[axis] = m_start[axis]->value() + copy * offset[axis];
                 second[axis] = m_end[axis]->value() + copy * offset[axis];
             }
-            const vtkIdType p0 = points->InsertNextPoint(first);
-            const vtkIdType p1 = points->InsertNextPoint(second);
-            vtkIdType ids[2] = {p0, p1};
-            lines->InsertNextCell(2, ids);
-            verts->InsertNextCell(1, &ids[0]);
-            verts->InsertNextCell(1, &ids[1]);
+            appendPreviewSegment(copy, first, second, true, validCount, clippedCount, invalidCount);
+        }
+
+        if (m_lengthLabel)
+        {
+            const double dx = m_end[0]->value() - m_start[0]->value();
+            const double dy = m_end[1]->value() - m_start[1]->value();
+            const double dz = m_end[2]->value() - m_start[2]->value();
+            const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
+            QString text = QStringLiteral("锚杆长度  %1").arg(QString::number(length, 'g', 10));
+            m_lengthLabel->setStyleSheet(QString());
+            if (clippedCount > 0)
+                text += QStringLiteral("（%1 根截断至边界）").arg(clippedCount);
+            if (invalidCount > 0)
+            {
+                text += QStringLiteral(" · %1 根端点在实体外").arg(invalidCount);
+                m_lengthLabel->setStyleSheet(QStringLiteral("color: #c2410c;"));
+            }
+            m_lengthLabel->setText(text);
+        }
+
+        if (m_createButton)
+        {
+            m_createButton->setText(requestedCount > 1
+                                        ? QStringLiteral("添加 %1 根").arg(requestedCount)
+                                        : QStringLiteral("添加锚杆"));
         }
 
         if (m_startLabelActor)
@@ -2790,6 +3479,14 @@ void BarElementPlacementWidget::updatePreview()
     m_previewPolyData->SetLines(lines);
     m_previewPolyData->SetVerts(verts);
     m_previewPolyData->Modified();
+
+    if (m_invalidPreviewPolyData)
+    {
+        m_invalidPreviewPolyData->SetPoints(invalidPoints);
+        m_invalidPreviewPolyData->SetLines(invalidLines);
+        m_invalidPreviewPolyData->SetVerts(invalidVerts);
+        m_invalidPreviewPolyData->Modified();
+    }
 
     if (m_visual)
         m_visual->render();
@@ -2836,10 +3533,15 @@ QJsonObject BarElementPlacementWidget::saveJson()
         obj[QStringLiteral("text_bars")] = textBars;
     obj[QStringLiteral("surface_whole_face")] = m_surfaceWholeFace->isChecked();
     obj[QStringLiteral("surface_direction_mode")] = m_surfaceDirectionMode->currentData().toInt();
-    // installation_stage 保留正数级次用于兼容旧工程；
-    // installation_layer 保存真实的负 LAYER，与网格和 IIIN.DAT 保持一致。
-    obj[QStringLiteral("installation_stage")] = std::abs(m_installationLayer->value());
-    obj[QStringLiteral("installation_layer")] = m_installationLayer->value();
+    // installation_stage 保存正数施工级，installation_layer 保存真实负 LAYER，与网格和 IIIN.DAT 保持一致。
+    const int layerVal = installationLayerValue();
+    obj[QStringLiteral("installation_stage")] = std::abs(layerVal);
+    obj[QStringLiteral("installation_layer")] = layerVal;
+    obj[QStringLiteral("anchoring_mode")] = m_anchoringMode ? m_anchoringMode->currentData().toInt() : 0;
+    obj[QStringLiteral("segment_count")] = segmentCountForCreate();
+    obj[QStringLiteral("boundary_policy")] = static_cast<int>(boundaryPolicy());
+    if (!m_selectedMaterialEntryId.isEmpty())
+        obj[QStringLiteral("material_entry_id")] = m_selectedMaterialEntryId;
     obj[QStringLiteral("array_mode")] = m_arrayMode->currentData().toInt();
     obj[QStringLiteral("array_offset")] = offset;
     obj[QStringLiteral("array_spacing")] = m_arraySpacing->value();
@@ -2869,6 +3571,7 @@ void BarElementPlacementWidget::loadJson(const QJsonObject& obj)
     {
         m_assignedMatype = 0;
     }
+    m_selectedMaterialEntryId = obj.value(QStringLiteral("material_entry_id")).toString();
 
     const int storedArrayCount = obj.value(QStringLiteral("array_count")).toInt(1);
     m_arrayCount->setValue(qMax(2, storedArrayCount));
@@ -2970,16 +3673,40 @@ void BarElementPlacementWidget::loadJson(const QJsonObject& obj)
     const int surfaceDirection = obj.value(QStringLiteral("surface_direction_mode")).toInt(0);
     const int surfaceDirectionIndex = m_surfaceDirectionMode->findData(surfaceDirection);
     if (surfaceDirectionIndex >= 0)
+    {
+        const QSignalBlocker blocker(m_surfaceDirectionMode);
         m_surfaceDirectionMode->setCurrentIndex(surfaceDirectionIndex);
-    int installationLayer = 0;
+    }
+    m_surfaceDirectionUserSet = obj.contains(QStringLiteral("surface_direction_mode"));
+
+    int installationStage = 1;
     if (obj.contains(QStringLiteral("installation_layer")))
-        installationLayer = obj.value(QStringLiteral("installation_layer")).toInt(0);
-    if (installationLayer == 0)
-        installationLayer = obj.value(QStringLiteral("installation_stage")).toInt(1);
-    // 旧工程的 installation_layer 与 installation_stage 可能是正数，
-    // 载入时转换成当前的负 LAYER 约定。
-    installationLayer = -std::max(1, std::abs(installationLayer));
-    m_installationLayer->setValue(std::clamp(installationLayer, -999, -1));
+        installationStage = std::abs(obj.value(QStringLiteral("installation_layer")).toInt(1));
+    else if (obj.contains(QStringLiteral("installation_stage")))
+        installationStage = std::abs(obj.value(QStringLiteral("installation_stage")).toInt(1));
+    m_installationLayer->setValue(std::clamp(std::max(1, installationStage), 1, 999));
+
+    const int storedSegs = obj.value(QStringLiteral("segment_count")).toInt(1);
+    const int anchoringMode = obj.contains(QStringLiteral("anchoring_mode"))
+                                  ? obj.value(QStringLiteral("anchoring_mode")).toInt(0)
+                                  : (storedSegs > 1 ? 1 : 0);
+    if (m_anchoringMode)
+    {
+        const int aIdx = m_anchoringMode->findData(anchoringMode);
+        m_anchoringMode->setCurrentIndex(aIdx >= 0 ? aIdx : 0);
+    }
+    if (m_segmentCount)
+        m_segmentCount->setValue(std::clamp(storedSegs > 1 ? storedSegs : 4, 2, 50));
+
+    // 旧工程或自动化夹具未显式配置越界策略时保持“原样生成”，避免改变历史行为。
+    const int policyVal = obj.value(QStringLiteral("boundary_policy"))
+                              .toInt(static_cast<int>(BoundaryPolicy::KeepRaw));
+    if (m_boundaryPolicy)
+    {
+        const int pIdx = m_boundaryPolicy->findData(policyVal);
+        m_boundaryPolicy->setCurrentIndex(pIdx >= 0 ? pIdx : 0);
+    }
+
     const int placement = obj.value(QStringLiteral("placement_mode"))
                               .toInt(static_cast<int>(PlacementMode::Manual));
     const int placementIndex = m_placementMode->findData(placement);
@@ -2988,6 +3715,7 @@ void BarElementPlacementWidget::loadJson(const QJsonObject& obj)
 
     updateDefinitionUi();
     updateArrayUi();
+    updateAnchoringUi();
     updateMaterialStatus();
     updatePlacementUi();
     refreshRecords();
@@ -3028,6 +3756,16 @@ void BarElementPlacementWidget::refreshRecords()
             return !record.placementUuid.trimmed().isEmpty();
         });
 
+    QHash<int, QString> barMatNames;
+    if (auto* materialService = ServiceRegistry::instance().getService<MaterialManagerService>())
+    {
+        for (const BarMaterialOption& opt : materialService->barMaterialOptions())
+        {
+            if (opt.canonicalMatype >= 3)
+                barMatNames.insert(opt.canonicalMatype, opt.name);
+        }
+    }
+
     bool foundMatype = false;
     int rowToRestore = -1;
     for (const BarElementRecordInfo& record : records)
@@ -3043,9 +3781,21 @@ void BarElementPlacementWidget::refreshRecords()
 
         const int row = m_records->rowCount();
         m_records->insertRow(row);
+        const int stage = qMax(1, qAbs(record.installationLayer));
+        const QString matLabel = barMatNames.contains(record.matype)
+                                     ? barMatNames.value(record.matype)
+                                     : QStringLiteral("MAT %1").arg(record.matype);
         auto* countItem = new QTableWidgetItem(
-            QStringLiteral("%1 根锚杆").arg(record.cellCount));
+            QStringLiteral("%1 单元 · 第%2级 · %3").arg(record.cellCount).arg(stage).arg(matLabel));
         countItem->setData(Qt::UserRole, record.id);
+        countItem->setData(Qt::UserRole + 1, record.installationLayer);
+        countItem->setData(Qt::UserRole + 2, record.matype);
+        countItem->setToolTip(QStringLiteral("记录 #%1：%2 个杆单元，安装于第 %3 级（LAYER=%4），材料分区 %5")
+                                  .arg(record.id)
+                                  .arg(record.cellCount)
+                                  .arg(stage)
+                                  .arg(-stage)
+                                  .arg(record.matype));
         countItem->setTextAlignment(Qt::AlignVCenter | Qt::AlignLeft);
         m_records->setItem(row, 0, countItem);
         if (record.id == selectedRecordId)
@@ -3066,6 +3816,8 @@ void BarElementPlacementWidget::refreshRecords()
     m_records->setVisible(hasRecords);
     if (m_recordEmptyLabel)
         m_recordEmptyLabel->setVisible(!hasRecords);
+    if (m_editRecordButton)
+        m_editRecordButton->setEnabled(false);
     if (hasRecords)
     {
         const int tableHeight = qBound(120, m_records->rowCount() * 32 + 2, 260);
@@ -3076,6 +3828,99 @@ void BarElementPlacementWidget::refreshRecords()
     }
 
     updateMaterialStatus();
+}
+
+void BarElementPlacementWidget::editSelectedRecord()
+{
+    if (!m_records)
+        return;
+    const int row = m_records->currentRow();
+    QTableWidgetItem* item = (row >= 0) ? m_records->item(row, 0) : nullptr;
+    if (!item)
+        return;
+
+    const int recordId = item->data(Qt::UserRole).toInt();
+    const int curLayer = item->data(Qt::UserRole + 1).toInt();
+    const int curMatype = item->data(Qt::UserRole + 2).toInt();
+    if (recordId <= 0)
+        return;
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("修改锚杆记录"));
+    auto* dlgLayout = new QVBoxLayout(&dlg);
+    auto* dlgForm = new QFormLayout();
+
+    auto* stageSpin = new QSpinBox(&dlg);
+    stageSpin->setRange(1, 999);
+    stageSpin->setPrefix(QStringLiteral("第 "));
+    stageSpin->setSuffix(QStringLiteral(" 级"));
+    stageSpin->setValue(qMax(1, qAbs(curLayer)));
+    dlgForm->addRow(QStringLiteral("安装施工级"), stageSpin);
+
+    auto* matCombo = new QComboBox(&dlg);
+    matCombo->addItem(QStringLiteral("保持当前（编号 %1）").arg(curMatype), QString());
+    matCombo->setItemData(0, curMatype, Qt::UserRole + 1);
+    int initialIdx = 0;
+    if (auto* materialService = ServiceRegistry::instance().getService<MaterialManagerService>())
+    {
+        for (const BarMaterialOption& opt : materialService->barMaterialOptions())
+        {
+            const QString label = opt.canonicalMatype >= 3
+                                      ? QStringLiteral("%1（编号 %2）").arg(opt.name).arg(opt.canonicalMatype)
+                                      : QStringLiteral("%1（绑定当前编号 %2）").arg(opt.name).arg(curMatype);
+            const int idx = matCombo->count();
+            matCombo->addItem(label, opt.entryId);
+            matCombo->setItemData(idx, opt.canonicalMatype >= 3 ? opt.canonicalMatype : curMatype,
+                                  Qt::UserRole + 1);
+            if (opt.canonicalMatype == curMatype && initialIdx == 0)
+                initialIdx = idx;
+        }
+    }
+    matCombo->setCurrentIndex(initialIdx);
+    dlgForm->addRow(QStringLiteral("锚杆材料"), matCombo);
+    dlgLayout->addLayout(dlgForm);
+
+    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    dlgLayout->addWidget(btns);
+    connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+
+    auto* service = ServiceRegistry::instance().getService<MeshModuleControllerService>();
+    if (!service)
+        return;
+
+    const int newLayer = -qMax(1, stageSpin->value());
+    const int newMatype = matCombo->currentData(Qt::UserRole + 1).toInt();
+    const QString bindEntryId = matCombo->currentData(Qt::UserRole).toString();
+    QString err;
+    if (!service->updateBarElementRecord(recordId, newLayer, newMatype, &err))
+    {
+        QMessageBox::warning(this, QStringLiteral("修改锚杆记录失败"),
+                             err.isEmpty() ? QStringLiteral("无法修改该批锚杆。") : err);
+        return;
+    }
+    if (!bindEntryId.isEmpty() && newMatype >= 3)
+    {
+        if (auto* materialService = ServiceRegistry::instance().getService<MaterialManagerService>())
+        {
+            bool alreadyAssigned = false;
+            for (const BarMaterialOption& opt : materialService->barMaterialOptions())
+            {
+                if (opt.entryId == bindEntryId && opt.canonicalMatype >= 3)
+                {
+                    alreadyAssigned = true;
+                    break;
+                }
+            }
+            if (!alreadyAssigned)
+                materialService->assignMatypesToMaterial(bindEntryId, {newMatype}, nullptr);
+        }
+    }
+    refreshRecords();
+    setActionStatus(QStringLiteral("已更新记录（第 %1 级 · 编号 %2）")
+                        .arg(stageSpin->value()).arg(newMatype));
 }
 
 void BarElementPlacementWidget::createBars()
@@ -3089,7 +3934,8 @@ void BarElementPlacementWidget::createBars()
         return;
     }
 
-    const int matype = resolveMaterialNumberForCreate();
+    QString materialEntryToBind;
+    const int matype = resolveMaterialNumberForCreate(&materialEntryToBind);
     if (matype < 3 || matype > 300)
     {
         QMessageBox::warning(this, QStringLiteral("无法生成锚杆"),
@@ -3099,7 +3945,12 @@ void BarElementPlacementWidget::createBars()
 
     QString resultMessage;
     int barCount = 0;
+    int clippedCount = 0;
+    int skippedCount = 0;
     const bool textImport = placementMode() == PlacementMode::TextFile;
+    const int segCount = segmentCountForCreate();
+    const int layerVal = installationLayerValue();
+    const BoundaryPolicy policy = boundaryPolicy();
 
     if (isSurfaceSemiAuto() || textImport)
     {
@@ -3122,16 +3973,32 @@ void BarElementPlacementWidget::createBars()
         placements.reserve(bars.size());
         for (const PreviewBar& bar : bars)
         {
+            const BarValidationResult vr = validateBarSegment(bar.start, bar.end, policy);
+            if (!(vr.startValid && vr.endValid) && policy == BoundaryPolicy::SkipInvalid)
+            {
+                ++skippedCount;
+                continue;
+            }
+            if (vr.clipped)
+                ++clippedCount;
+
             BarElementPlacement placement;
             placement.start = bar.start;
-            placement.end = bar.end;
-            placement.segmentCount = 1;
+            placement.end = vr.clipped ? vr.effectiveEnd : bar.end;
+            placement.segmentCount = segCount;
             placement.arrayCount = 1;
             placement.arrayOffset = {{0.0, 0.0, 0.0}};
-            placement.installationLayer = m_installationLayer ? m_installationLayer->value() : -1;
+            placement.installationLayer = layerVal;
             placement.matype = matype;
             placement.placementUuid = m_uuid;
             placements.push_back(placement);
+        }
+
+        if (placements.isEmpty())
+        {
+            QMessageBox::warning(this, QStringLiteral("无法生成锚杆"),
+                                 QStringLiteral("所有预览锚杆均有端点位于实体网格外，请调整方向或长度后重试。"));
+            return;
         }
 
         if (!service->appendBarElementsBatch(placements, &resultMessage))
@@ -3151,20 +4018,19 @@ void BarElementPlacementWidget::createBars()
             !updateEndFromLengthDirection(true))
             return;
 
-        BarElementPlacement placement;
+        std::array<double, 3> baseStart{};
+        std::array<double, 3> baseEnd{};
         for (int axis = 0; axis < 3; ++axis)
         {
-            placement.start[axis] = m_start[axis]->value();
-            placement.end[axis] = m_end[axis]->value();
+            baseStart[axis] = m_start[axis]->value();
+            baseEnd[axis] = m_end[axis]->value();
         }
-        placement.segmentCount = 1;
-        placement.installationLayer = m_installationLayer ? m_installationLayer->value() : -1;
-        placement.matype = matype;
-        placement.placementUuid = m_uuid;
+        int arrayCount = 1;
+        std::array<double, 3> arrayOffset{{0.0, 0.0, 0.0}};
         if (m_arrayMode->currentData().toInt() == 1)
         {
-            placement.arrayCount = m_arrayCount->value();
-            placement.arrayOffset = currentArrayOffset();
+            arrayCount = m_arrayCount->value();
+            arrayOffset = currentArrayOffset();
             if (m_arraySpacing->value() <= kDirectionEpsilon)
             {
                 QMessageBox::warning(this, QStringLiteral("锚杆阵列"),
@@ -3172,15 +4038,10 @@ void BarElementPlacementWidget::createBars()
                 return;
             }
         }
-        else
-        {
-            placement.arrayCount = 1;
-            placement.arrayOffset = {{0.0, 0.0, 0.0}};
-        }
 
-        const double dx = placement.end[0] - placement.start[0];
-        const double dy = placement.end[1] - placement.start[1];
-        const double dz = placement.end[2] - placement.start[2];
+        const double dx = baseEnd[0] - baseStart[0];
+        const double dy = baseEnd[1] - baseStart[1];
+        const double dz = baseEnd[2] - baseStart[2];
         if (std::sqrt(dx * dx + dy * dy + dz * dz) <= 1.0e-12)
         {
             QMessageBox::warning(this, QStringLiteral("锚杆位置"),
@@ -3188,16 +4049,84 @@ void BarElementPlacementWidget::createBars()
             return;
         }
 
-        if (!service->appendBarElements(placement, &resultMessage))
+        if (policy == BoundaryPolicy::KeepRaw)
         {
-            QMessageBox::warning(
-                this, QStringLiteral("无法添加锚杆"),
-                friendlyBarError(resultMessage.isEmpty()
-                                     ? QStringLiteral("无法修改当前网格。")
-                                     : resultMessage));
-            return;
+            BarElementPlacement placement;
+            placement.start = baseStart;
+            placement.end = baseEnd;
+            placement.segmentCount = segCount;
+            placement.installationLayer = layerVal;
+            placement.matype = matype;
+            placement.placementUuid = m_uuid;
+            placement.arrayCount = arrayCount;
+            placement.arrayOffset = arrayOffset;
+
+            if (!service->appendBarElements(placement, &resultMessage))
+            {
+                QMessageBox::warning(
+                    this, QStringLiteral("无法添加锚杆"),
+                    friendlyBarError(resultMessage.isEmpty()
+                                         ? QStringLiteral("无法修改当前网格。")
+                                         : resultMessage));
+                return;
+            }
+            barCount = placement.arrayCount;
         }
-        barCount = placement.arrayCount;
+        else
+        {
+            QVector<BarElementPlacement> placements;
+            placements.reserve(arrayCount);
+            for (int copy = 0; copy < arrayCount; ++copy)
+            {
+                std::array<double, 3> s{};
+                std::array<double, 3> e{};
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    s[axis] = baseStart[axis] + copy * arrayOffset[axis];
+                    e[axis] = baseEnd[axis] + copy * arrayOffset[axis];
+                }
+                const BarValidationResult vr = validateBarSegment(s, e, policy);
+                if (!(vr.startValid && vr.endValid) && policy == BoundaryPolicy::SkipInvalid)
+                {
+                    ++skippedCount;
+                    continue;
+                }
+                if (vr.clipped)
+                    ++clippedCount;
+                BarElementPlacement placement;
+                placement.start = s;
+                placement.end = vr.clipped ? vr.effectiveEnd : e;
+                placement.segmentCount = segCount;
+                placement.arrayCount = 1;
+                placement.arrayOffset = {{0.0, 0.0, 0.0}};
+                placement.installationLayer = layerVal;
+                placement.matype = matype;
+                placement.placementUuid = m_uuid;
+                placements.push_back(placement);
+            }
+            if (placements.isEmpty())
+            {
+                QMessageBox::warning(this, QStringLiteral("无法添加锚杆"),
+                                     QStringLiteral("锚杆端点均位于实体网格外，请调整位置、方向或长度后重试。"));
+                return;
+            }
+            if (!service->appendBarElementsBatch(placements, &resultMessage))
+            {
+                QMessageBox::warning(
+                    this, QStringLiteral("无法添加锚杆"),
+                    friendlyBarError(resultMessage.isEmpty()
+                                         ? QStringLiteral("无法修改当前网格。")
+                                         : resultMessage));
+                return;
+            }
+            barCount = placements.size();
+        }
+    }
+
+    if (!materialEntryToBind.isEmpty())
+    {
+        if (auto* materialService = ServiceRegistry::instance().getService<MaterialManagerService>())
+            materialService->assignMatypesToMaterial(materialEntryToBind, {matype}, nullptr);
     }
 
     auto& picker = PickManager::instance();
@@ -3231,6 +4160,12 @@ void BarElementPlacementWidget::createBars()
         updatePreview();
     }
     QString status = QStringLiteral("已生成 %1 根锚杆").arg(barCount);
+    if (segCount > 1)
+        status += QStringLiteral("（每根 %1 段）").arg(segCount);
+    if (clippedCount > 0)
+        status += QStringLiteral("，%1 根截断至边界").arg(clippedCount);
+    if (skippedCount > 0)
+        status += QStringLiteral("，跳过 %1 根越界").arg(skippedCount);
     setActionStatus(status);
 }
 

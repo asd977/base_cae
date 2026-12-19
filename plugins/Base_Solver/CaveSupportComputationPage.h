@@ -41,6 +41,7 @@ class CaveSupportComputationPage : public BasePage
     // 由实际“开挖体”节点数量统一控制开挖级数，避免 ICAVE 与开挖文件数量不一致。
     void setExcavationLevelCount(int count);
     int excavationLevelCount() const;
+    int excavationEndStage() const;
 
     // Solver 计算前校验和内部输入转换使用。界面只显示业务概念。
     int calculationTypeCode() const;
@@ -106,9 +107,9 @@ class CaveSupportComputationPage : public BasePage
         int icase = 1;
         QString iexcaSta = "-1";
         QString iexcaEnd = "-3";
-        QString ifEall = "1";
+        QString ifEall = "0";
         QString ifJall = "0";
-        QString ifE1toa = "0";
+        QString ifE1toa = "1";
         QString ifJ1toa = "0";
         QString jaMethod = "1";
         QString ifChen = "0";
@@ -117,6 +118,8 @@ class CaveSupportComputationPage : public BasePage
 
     void setupBusinessUi();
     void hideInternalControls();
+    bool isStagedExcavationMode() const;
+    void applyExcavationTaskControlsToCombos();
     void syncTaskCheckboxesFromCombos();
     bool creepScheduleEnabled() const;
     void saveCurrentCase();
@@ -126,6 +129,7 @@ class CaveSupportComputationPage : public BasePage
 
     QVector<QVariantMap> availableSeepageResults() const;
     void refreshSeepageSources();
+    void updateExcavationEndOptions();
     void updateCraneBeamInstallStages();
     void refreshBoltSupportUi();
     void refreshCraneBeamUi();
@@ -169,6 +173,8 @@ class CaveSupportComputationPage : public BasePage
 
     QGroupBox* m_boltSupportGroup = nullptr;
     QComboBox* m_boltReleaseCombo = nullptr;
+    QComboBox* m_excavationEndCombo = nullptr;
+    int m_excavationEndStage = 0; // 0 表示全部开挖，1..N-1 表示计算至指定终止级
 
     QGroupBox* m_craneBeamGroup = nullptr;
     QGroupBox* m_optionalFeaturesGroup = nullptr;

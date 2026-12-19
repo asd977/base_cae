@@ -563,6 +563,51 @@ static void sceneVisibilityChecks(QApplication& app,QWidget* frame,VisualWidgetS
         capture(QString("boundary-%1").arg(cycle));
         cycles.append(QJsonObject{{"materialContextVisible",materialOk},{"boundaryMeshVisible",boundaryOk},{"hiddenChoicePreserved",!hidden->GetVisibility()}});
     }
+    // Verify Mesh Display Control '显示网格线' checkbox end-to-end with translucent opacity and post-view hiding.
+    {
+        tree->setCurrentItem(meshPage);app.processEvents();
+        context->GetProperty()->EdgeVisibilityOn();
+        EventManager::instance().sendEvent(PublicConstants::kActionPreprocessMeshDisplayPanel);
+        app.processEvents();
+        QCheckBox* edgeCheck=nullptr;
+        QSlider* opacitySlider=nullptr;
+        for(QWidget* w:QApplication::allWidgets()) {
+            if(auto* cb=qobject_cast<QCheckBox*>(w);cb && cb->objectName()==QStringLiteral("checkBoxShowEdges"))
+                edgeCheck=cb;
+            if(auto* sl=qobject_cast<QSlider*>(w);sl && sl->objectName()==QStringLiteral("visualizationOpacitySlider"))
+                opacitySlider=sl;
+        }
+        check(edgeCheck!=nullptr && edgeCheck->text()==QStringLiteral("显示网格线"),
+              "Mesh Display Control exposes checkBoxShowEdges ('显示网格线')");
+        check(opacitySlider!=nullptr,"visualizationOpacitySlider exists in scene visibility test");
+        check(!edgeCheck->isHidden(),"checkBoxShowEdges is visible in mesh view");
+
+        opacitySlider->setValue(30);app.processEvents();
+        check(context->GetProperty()->GetEdgeVisibility()==0 && !edgeCheck->isChecked(),
+              "Translucent opacity auto-hides mesh edges and unchecks checkBoxShowEdges");
+
+        edgeCheck->setChecked(true);app.processEvents();
+        check(context->GetProperty()->GetEdgeVisibility()==1,
+              "Checking checkBoxShowEdges restores mesh edges while translucent");
+
+        opacitySlider->setValue(50);app.processEvents();
+        check(context->GetProperty()->GetEdgeVisibility()==1,
+              "Explicit edge visibility persists across translucent opacity drags");
+
+        opacitySlider->setValue(100);app.processEvents();
+        edgeCheck->setChecked(false);app.processEvents();
+        check(context->GetProperty()->GetEdgeVisibility()==0,
+              "Unchecking checkBoxShowEdges hides mesh edges when opaque");
+
+        edgeCheck->setChecked(true);app.processEvents();
+        check(context->GetProperty()->GetEdgeVisibility()==1,
+              "Re-checking checkBoxShowEdges enables mesh edges when opaque");
+
+        tree->setCurrentItem(cloud);app.processEvents();
+        check(edgeCheck->isHidden(),"checkBoxShowEdges is hidden while post-processing view is active");
+        tree->setCurrentItem(meshPage);app.processEvents();
+        check(!edgeCheck->isHidden(),"checkBoxShowEdges reappears after leaving post-processing view");
+    }
     tree->setCurrentItem(geometry);picker.resetProjectState();
     registry.registerService<MeshModuleControllerService>(originalMesh);
     registry.registerService<ProjectManagerService>(originalTree);
@@ -622,12 +667,20 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
         EventManager::instance().sendEvent(action);
     registry.getService<PreProcessingService>()->newProject();
     EventManager::instance().sendEvent(PublicConstants::kActionGeomTerrainSurface);
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessCavernTemplate);
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessSlopeTemplate);
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessEarthRockfillDam);
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessGravityDam);
+    EventManager::instance().sendEvent(PublicConstants::kActionPreprocessSeepageTemplate);
     registry.getService<PostProcessingService>()->newProject();
     EventManager::instance().sendEvent(PublicConstants::kActionPostProcessNephogram);
+    EventManager::instance().sendEvent(PublicConstants::kActionPostProcessContourReader);
     auto* workspace=frame->findChild<QWidget*>("settingWorkspace");check(workspace,"real settings workspace");
     auto* stack=workspace->findChild<QStackedWidget*>("projectSettingStackWidget");check(stack,"real settings stack");
     QMap<QString,ProjectNode*> pages;
-    const QStringList classes{"MaterialModelWidget","MaterialEntryWidget","SolverSettingWidget","GeneralStaticWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel","NephogramSettingWidget",
+    const QStringList classes{"MaterialModelWidget","MaterialEntryWidget","SolverSettingWidget","GeneralStaticWidget","StressBoundaryPage","SeepageBoundaryPage","SlopeStabilityWidget","TerrainSurfacePanel",
+        "CavernTemplateDialog","SlopeTemplateDialog","EarthRockfillDamDialog","GravityDamDialog","SeepageTemplateDialog",
+        "NephogramSettingWidget","PostContourReaderWidget",
         "DamAnalysisWidget","SeepageWidget","CaveExcavationWidget","GeoStressMeasurePointPage","GeoStressSideFacePage","GeoStressOuterForcePage","CaveSupportComputationPage","CaveCraneBeamAreaPage","CaveExcavationBodyPage","DisplacementConstraintWidget",
         "BodyForcePage","PointForcePage","LinearForcePage","FaceLoadPage","TemperatureLoadPage","BeamLoadPage","SeismicAndAddedMassPage"};
     for(QTreeWidgetItemIterator it(tree);*it;++it)
@@ -679,28 +732,38 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
             check(rfMode && rfMode->count()==3 && rfMode->currentData().toInt()==0
                   && rfMode->currentText()==QStringLiteral("不使用"),
                   "equivalent rock reinforcement defaults to disabled (不使用)");
-            // 临时切到逐级开挖加固 + 基于实际杆单元，验证提示联动与截图
-            auto* chkJ1=page->findChild<QCheckBox*>("chkIfJ1toa");
-            auto* chkJall=page->findChild<QCheckBox*>("chkIfJall");
-            if (chkJ1) {
-                const bool prevJ1 = chkJ1->isChecked();
-                const bool prevJall = chkJall ? chkJall->isChecked() : false;
-                chkJ1->setChecked(true);
-                if (chkJall) chkJall->setChecked(false);
+            // 临时切到逐级开挖 + 加固 + 基于实际杆单元，验证提示联动、互斥模式与截图
+            auto* endStageCombo=page->findChild<QComboBox*>("comboExcavationEndStage");
+            check(endStageCombo && endStageCombo->currentData().toInt()==0
+                  && endStageCombo->currentText().contains(QStringLiteral("全部开挖")),
+                  "excavation end range defaults to all stages");
+            auto* radioStaged=page->findChild<QRadioButton*>("radioExcavationStaged");
+            auto* radioOnce=page->findChild<QRadioButton*>("radioExcavationOnce");
+            auto* chkReinf=page->findChild<QCheckBox*>("chkTaskReinforced");
+            auto* craneGroup=page->findChild<QGroupBox*>("groupCraneBeam");
+            check(radioStaged && radioOnce && chkReinf,
+                  "excavation mode radios and support task checkboxes present");
+            if (radioStaged && radioOnce && chkReinf) {
+                const bool prevStaged = radioStaged->isChecked();
+                const bool prevReinf = chkReinf->isChecked();
+                radioStaged->setChecked(true);
+                chkReinf->setChecked(true);
                 app.processEvents();
                 check(boltCombo->isVisibleTo(page), "bolt release ratio visible for staged reinforced excavation");
+                check(craneGroup && craneGroup->isVisibleTo(page), "crane beam group visible for staged excavation");
                 rfMode->setCurrentIndex(1);
                 app.processEvents();
                 check(rfNotice && rfNotice->isVisibleTo(page), "equivalent reinforcement overlap notice visible when enabled");
                 page->getWidget()->grab().save(output + "/cave-support-settings.png");
                 rfMode->setCurrentIndex(0);
-                // 仅选一次成洞加固时隐藏 5 步比例下拉框
-                chkJ1->setChecked(false);
-                if (chkJall) chkJall->setChecked(true);
+                // 切到一次成洞 + 加固时隐藏 5 步比例下拉框与吊车梁分组，杜绝 TASK 2 覆写 TASK 4 LOAD_JA
+                radioOnce->setChecked(true);
                 app.processEvents();
-                check(!boltCombo->isVisibleTo(page), "bolt 5-step ratio combo hidden when only once-excavation reinforced is checked");
-                if (chkJall) chkJall->setChecked(prevJall);
-                chkJ1->setChecked(prevJ1);
+                check(!boltCombo->isVisibleTo(page), "bolt 5-step ratio combo hidden for once-excavation reinforced");
+                check(!craneGroup || !craneGroup->isVisibleTo(page), "crane beam group hidden for once-excavation");
+                radioStaged->setChecked(prevStaged);
+                radioOnce->setChecked(!prevStaged);
+                chkReinf->setChecked(prevReinf);
                 app.processEvents();
             }
         }
@@ -756,6 +819,27 @@ static void settingsLayoutAudit(QApplication& app,QWidget* frame,const QString& 
             for(int column=0;column<values.size();++column)table->setItem(0,column,new QTableWidgetItem(values[column]));
             auto* delegate=dynamic_cast<QStyledItemDelegate*>(table->itemDelegate());check(delegate,"numeric table delegate");
             check(delegate->displayText(table->item(0,1)->data(Qt::DisplayRole),table->locale())=="0.25","native numeric table has padded decimals");
+        }
+        if(cls=="CavernTemplateDialog" || cls=="SlopeTemplateDialog" ||
+           cls=="EarthRockfillDamDialog" || cls=="GravityDamDialog" || cls=="SeepageTemplateDialog") {
+            const QString advName =
+                cls=="CavernTemplateDialog" ? QStringLiteral("cavernAdvancedGroup")
+                : cls=="SlopeTemplateDialog" ? QStringLiteral("slopeAdvancedGroup")
+                : cls=="EarthRockfillDamDialog" ? QStringLiteral("earthDamAdvancedGroup")
+                : cls=="GravityDamDialog" ? QStringLiteral("gravityDamAdvancedGroup")
+                : QStringLiteral("seepageAdvancedGroup");
+            auto* adv=page->findChild<QGroupBox*>(advName);
+            check(adv && adv->isCheckable() && !adv->isChecked(),qPrintable(cls+" advanced group defaults collapsed"));
+            if(cls=="SeepageTemplateDialog") {
+                auto* typeCombo=page->findChild<QComboBox*>("seepageTypeCombo");
+                check(typeCombo && typeCombo->count()==3,"SeepageTemplateDialog has 3 engineering modes");
+                const auto savedBefore=page->saveJson();
+                for(int ti=0;ti<typeCombo->count();++ti) {
+                    typeCombo->setCurrentIndex(ti);app.processEvents();
+                    check(layoutOverlaps(page)==0,qPrintable("SeepageTemplateDialog zero overlaps for mode "+QString::number(ti)));
+                }
+                page->loadJson(savedBefore);app.processEvents();
+            }
         }
         const auto state=page->saveJson();const auto originalStyle=page->styleSheet();
         QByteArray materialBefore;
@@ -2019,6 +2103,16 @@ static void integrationChecks(QApplication& app, const QString& output, const QS
               "mesh.imported.surface hides black wireframe edges when translucent");
         check(std::abs(hlActor->GetProperty()->GetOpacity() - 1.0) < 1e-3,
               "cave.stage.overview highlight stays 100% opaque regardless of global opacity");
+        // Verify explicit mesh edge override persists across translucent opacity drags.
+        surfActor->GetProperty()->EdgeVisibilityOn();
+        EventManager::instance().sendEvent(
+            QStringLiteral("mesh.display.edges.changed"),
+            QVariantMap{{QStringLiteral("visible"), true},
+                        {QStringLiteral("userExplicit"), true}});
+        opacitySlider->setValue(50);
+        app.processEvents();
+        check(surfActor->GetProperty()->GetEdgeVisibility() == 1,
+              "explicit mesh edge override persists across translucent opacity drags");
         opacitySlider->setValue(100);
         app.processEvents();
         check(std::abs(surfActor->GetProperty()->GetOpacity() - 1.0) < 1e-3,

@@ -114,8 +114,8 @@ struct PostContourStyle
 
 struct PostFieldDisplayStyle
 {
-    // 仅用于有明确离散语义的结果：0=正常显示，2=隐藏零值区域。
-    int zeroDisplayMode{0};
+    int zeroDisplayMode{0}; // 2 hides only cells whose selected velocity component is zero throughout.
+    bool velocityOverlay{false};
     bool thresholdEnabled{false};
     double threshold{0.0};
     int belowTransparency{80};
@@ -209,6 +209,14 @@ inline QString postNormalizedFieldKey(const QString& fieldName)
     key.remove(QRegularExpression(QStringLiteral("(?:\\([^()]*\\)|\\[[^\\[\\]]*\\])\\s*$")));
     key.remove(QRegularExpression(QStringLiteral("\\s+")));
     return key;
+}
+
+inline bool postIsVelocityField(const QString& fieldName)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral(R"(^\s*(?:[UV]_?[XYZ]|VMAG)\s*[\(\[]\s*(?:mm|cm|m)/s\s*[\)\]]\s*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return pattern.match(fieldName).hasMatch();
 }
 
 inline bool postIsFailureTypeField(const QString& fieldName)
@@ -1198,6 +1206,7 @@ inline QJsonObject savePostDisplaySettings()
     {
         QJsonObject display;
         display[QStringLiteral("zeroDisplayMode")] = it.value().zeroDisplayMode;
+        display[QStringLiteral("velocityOverlay")] = it.value().velocityOverlay;
         display[QStringLiteral("thresholdEnabled")] = it.value().thresholdEnabled;
         display[QStringLiteral("threshold")] = it.value().threshold;
         display[QStringLiteral("belowTransparency")] = it.value().belowTransparency;
@@ -1276,10 +1285,12 @@ inline void loadPostDisplaySettings(const QJsonObject& obj)
     for (auto it = fieldDisplay.constBegin(); it != fieldDisplay.constEnd(); ++it)
     {
         PostFieldDisplayStyle style;
-        // 不再提供“隐藏未破坏区域”或通用 0 值隐藏功能。
-        // 兼容旧工程时也强制恢复完整几何显示。
-        style.zeroDisplayMode = 0;
         const auto display = it.value().toObject();
+        if (postIsVelocityField(it.key()))
+        {
+            style.zeroDisplayMode = display.value(QStringLiteral("zeroDisplayMode")).toInt() == 2 ? 2 : 0;
+            style.velocityOverlay = display.value(QStringLiteral("velocityOverlay")).toBool();
+        }
         style.thresholdEnabled = display.value(QStringLiteral("thresholdEnabled")).toBool(false);
         style.threshold = display.value(QStringLiteral("threshold")).toDouble(0.0);
         if (!std::isfinite(style.threshold)) style.thresholdEnabled = false;
@@ -1784,7 +1795,8 @@ inline vtkSmartPointer<vtkUnstructuredGrid> postApplyZeroHideFilter(
         cellArray->GetRange(range);
     else
         pointArray->GetRange(range);
-    const double tolerance = std::max({std::abs(range[0]), std::abs(range[1]), 1.0}) * 1.0e-12;
+    const double tolerance = postIsVelocityField(fieldName) ? 0.0 :
+        std::max({std::abs(range[0]), std::abs(range[1]), 1.0}) * 1.0e-12;
 
     auto ids = vtkSmartPointer<vtkIdList>::New();
     ids->Allocate(source->GetNumberOfCells());

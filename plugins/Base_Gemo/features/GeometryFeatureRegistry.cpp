@@ -26,6 +26,7 @@
 #include "../terrain/TerrainSurfaceBuilder.h"
 #include <EarthRockfillDamDialog.h>
 #include <GravityDamDialog.h>
+#include <SeepageTemplateDialog.h>
 #include <SlopeTemplateDialog.h>
 
 #include <QJsonArray>
@@ -510,38 +511,23 @@ const QVector<FeatureDescriptor>& descriptors()
             false,
             false,
             [] { return new GravityDamDialog(); },
-            [](const FeatureData& feature, IGeometryService& service, QString*)
+            [](const FeatureData& feature, IGeometryService& /*service*/, QString* errorMessage)
             {
                 const QJsonObject& state = feature.state;
+                const GravityDamParams params = GravityDamParams::fromJson(state);
                 if (state.value(QStringLiteral("linkGeology")).toBool(false))
                 {
                     const QString targetUuid = state.value(QStringLiteral("targetGeology")).toString();
                     if (!targetUuid.isEmpty() &&
                         TemplateGeometryBuilder::recreateGravityDamLinked(
-                            feature.uuid, feature.title, targetUuid,
-                            state.value(QStringLiteral("height")).toDouble(),
-                            state.value(QStringLiteral("crestWidth")).toDouble(),
-                            state.value(QStringLiteral("upstreamSlope")).toDouble(),
-                            state.value(QStringLiteral("downstreamSlope")).toDouble(),
-                            state.value(QStringLiteral("length")).toDouble(),
-                            coordinateValue(state, QLatin1Char('x')),
-                            coordinateValue(state, QLatin1Char('y')),
-                            coordinateValue(state, QLatin1Char('z'))))
+                            feature.uuid, feature.title, targetUuid, params,
+                            params.x, params.y, params.z, errorMessage))
                     {
                         return true;
                     }
                 }
-                return service.recreateGravityDam(
-                    feature.uuid, feature.title,
-                    state.value(QStringLiteral("height")).toDouble(),
-                    state.value(QStringLiteral("crestWidth")).toDouble(),
-                    state.value(QStringLiteral("upstreamSlope")).toDouble(),
-                    state.value(QStringLiteral("downstreamSlope")).toDouble(),
-                    state.value(QStringLiteral("length")).toDouble(),
-                    state.value(QStringLiteral("layerCount")).toInt(),
-                    coordinateValue(state, QLatin1Char('x')),
-                    coordinateValue(state, QLatin1Char('y')),
-                    coordinateValue(state, QLatin1Char('z')));
+                return TemplateGeometryBuilder::recreateGravityDam(
+                    feature.uuid, feature.title, params, errorMessage);
             }
         },
         {
@@ -554,50 +540,26 @@ const QVector<FeatureDescriptor>& descriptors()
             false,
             false,
             [] { return new EarthRockfillDamDialog(); },
-            [](const FeatureData& feature, IGeometryService& service, QString*)
+            [](const FeatureData& feature, IGeometryService& /*service*/, QString* errorMessage)
             {
                 const QJsonObject& state = feature.state;
+                const EarthRockfillDamParams params = EarthRockfillDamParams::fromJson(state);
                 if (state.value(QStringLiteral("linkGeology")).toBool(false))
                 {
                     const QString targetUuid = state.value(QStringLiteral("targetGeology")).toString();
-                    const double up = state.contains(QStringLiteral("upW"))
-                        ? state.value(QStringLiteral("upW")).toDouble()
-                        : state.value(QStringLiteral("up")).toDouble();
-                    const double down = state.contains(QStringLiteral("downW"))
-                        ? state.value(QStringLiteral("downW")).toDouble()
-                        : state.value(QStringLiteral("down")).toDouble();
                     if (!targetUuid.isEmpty() &&
                         TemplateGeometryBuilder::recreateEarthRockfillDamLinked(
-                            feature.uuid, feature.title, targetUuid,
-                            state.value(QStringLiteral("h")).toDouble(),
-                            state.value(QStringLiteral("crest")).toDouble(),
-                            up, down,
-                            state.value(QStringLiteral("len")).toDouble(),
+                            feature.uuid, feature.title, targetUuid, params,
                             state.value(QStringLiteral("posX")).toDouble(0.0),
                             state.value(QStringLiteral("posY")).toDouble(0.0),
-                            state.value(QStringLiteral("posZ")).toDouble(0.0)))
+                            state.value(QStringLiteral("posZ")).toDouble(0.0),
+                            errorMessage))
                     {
                         return true;
                     }
                 }
-                return service.recreateEarthRockfillDam(
-                    feature.uuid, feature.title,
-                    state.value(QStringLiteral("h")).toDouble(),
-                    state.value(QStringLiteral("crest")).toDouble(),
-                    state.contains(QStringLiteral("upW"))
-                        ? state.value(QStringLiteral("upW")).toDouble()
-                        : state.value(QStringLiteral("up")).toDouble(),
-                    state.contains(QStringLiteral("downW"))
-                        ? state.value(QStringLiteral("downW")).toDouble()
-                        : state.value(QStringLiteral("down")).toDouble(),
-                    state.value(QStringLiteral("len")).toDouble(),
-                    state.value(QStringLiteral("layers")).toInt(),
-                    state.contains(QStringLiteral("coreTop"))
-                        ? state.value(QStringLiteral("coreTop")).toDouble()
-                        : state.value(QStringLiteral("core")).toDouble(),
-                    state.value(QStringLiteral("coreBottom")).toDouble(22.0),
-                    state.value(QStringLiteral("filter")).toDouble(4.0),
-                    state.value(QStringLiteral("coreOffset")).toDouble(0.0));
+                return TemplateGeometryBuilder::recreateEarthRockfillDam(
+                    feature.uuid, feature.title, params, errorMessage);
             }
         },
         {
@@ -610,45 +572,26 @@ const QVector<FeatureDescriptor>& descriptors()
             false,
             false,
             [] { return new SlopeTemplateDialog(); },
-            [](const FeatureData& feature, IGeometryService& service, QString*)
+            [](const FeatureData& feature, IGeometryService& /*service*/, QString* errorMessage)
             {
                 const QJsonObject& state = feature.state;
+                const SlopeTemplateParams params = SlopeTemplateParams::fromJson(state);
                 if (state.value(QStringLiteral("linkGeology")).toBool(false))
                 {
                     const QString targetUuid = state.value(QStringLiteral("targetGeology")).toString();
-                    const double slope = state.contains(QStringLiteral("w"))
-                        ? state.value(QStringLiteral("w")).toDouble()
-                        : state.value(QStringLiteral("s")).toDouble();
                     if (!targetUuid.isEmpty() &&
-                        TemplateGeometryBuilder::recreateSlopeTemplateLinked(
-                            feature.uuid, feature.title, targetUuid,
-                            state.value(QStringLiteral("h")).toDouble(),
-                            state.value(QStringLiteral("bw")).toDouble(),
-                            slope,
-                            state.value(QStringLiteral("l")).toDouble(),
-                            state.value(QStringLiteral("bc")).toInt(),
-                            state.value(QStringLiteral("top")).toDouble(20.0),
-                            state.value(QStringLiteral("toe")).toDouble(30.0),
-                            state.value(QStringLiteral("baseH")).toDouble(15.0),
+                        TemplateGeometryBuilder::recreateSlopeLinked(
+                            feature.uuid, feature.title, targetUuid, params,
                             state.value(QStringLiteral("posX")).toDouble(0.0),
                             state.value(QStringLiteral("posY")).toDouble(0.0),
-                            state.value(QStringLiteral("posZ")).toDouble(0.0)))
+                            state.value(QStringLiteral("posZ")).toDouble(0.0),
+                            errorMessage))
                     {
                         return true;
                     }
                 }
-                return service.recreateSlopeTemplate(
-                    feature.uuid, feature.title,
-                    state.value(QStringLiteral("h")).toDouble(),
-                    state.value(QStringLiteral("bw")).toDouble(),
-                    state.contains(QStringLiteral("w"))
-                        ? state.value(QStringLiteral("w")).toDouble()
-                        : state.value(QStringLiteral("s")).toDouble(),
-                    state.value(QStringLiteral("l")).toDouble(),
-                    state.value(QStringLiteral("bc")).toInt(),
-                    state.value(QStringLiteral("top")).toDouble(20.0),
-                    state.value(QStringLiteral("toe")).toDouble(30.0),
-                    state.value(QStringLiteral("baseH")).toDouble(15.0));
+                return TemplateGeometryBuilder::recreateSlope(
+                    feature.uuid, feature.title, params, errorMessage);
             }
         },
         {
@@ -661,39 +604,43 @@ const QVector<FeatureDescriptor>& descriptors()
             false,
             false,
             [] { return new CavernTemplateDialog(); },
-            [](const FeatureData& feature, IGeometryService& service, QString*)
+            [](const FeatureData& feature, IGeometryService& /*service*/, QString* errorMessage)
             {
                 const QJsonObject& state = feature.state;
+                const CavernTemplateParams params = CavernTemplateParams::fromJson(state);
                 if (state.value(QStringLiteral("linkGeology")).toBool(false))
                 {
                     const QString targetUuid = state.value(QStringLiteral("targetGeology")).toString();
                     if (!targetUuid.isEmpty() &&
-                        TemplateGeometryBuilder::recreateCavernTemplateLinked(
-                            feature.uuid, feature.title, targetUuid,
-                            state.value(QStringLiteral("span")).toDouble(),
-                            state.value(QStringLiteral("wh")).toDouble(),
-                            state.value(QStringLiteral("ah")).toDouble(),
-                            state.value(QStringLiteral("len")).toDouble(),
+                        TemplateGeometryBuilder::recreateCavernLinked(
+                            feature.uuid, feature.title, targetUuid, params,
                             state.value(QStringLiteral("posX")).toDouble(0.0),
                             state.value(QStringLiteral("posY")).toDouble(0.0),
-                            state.value(QStringLiteral("posZ")).toDouble(0.0)))
+                            state.value(QStringLiteral("posZ")).toDouble(0.0),
+                            errorMessage))
                     {
                         return true;
                     }
                 }
-                const double stages = state.contains(QStringLiteral("stage"))
-                    ? state.value(QStringLiteral("stage")).toDouble()
-                    : qMax(1, qRound(state.value(QStringLiteral("lining")).toDouble()));
-                return service.recreateCavernTemplate(
-                    feature.uuid, feature.title,
-                    state.value(QStringLiteral("span")).toDouble(),
-                    state.value(QStringLiteral("wh")).toDouble(),
-                    state.value(QStringLiteral("ah")).toDouble(),
-                    state.value(QStringLiteral("len")).toDouble(),
-                    stages,
-                    state.value(QStringLiteral("sideRock")).toDouble(18.0),
-                    state.value(QStringLiteral("topRock")).toDouble(16.0),
-                    state.value(QStringLiteral("bottomRock")).toDouble(8.0));
+                return TemplateGeometryBuilder::recreateCavern(
+                    feature.uuid, feature.title, params, errorMessage);
+            }
+        },
+        {
+            PublicConstants::kPagePreprocessSeepageTemplate,
+            QStringLiteral("SeepageTemplate"),
+            QStringLiteral("渗流与防渗"),
+            {},
+            {},
+            true,
+            false,
+            false,
+            [] { return new SeepageTemplateDialog(); },
+            [](const FeatureData& feature, IGeometryService& /*service*/, QString* errorMessage)
+            {
+                const SeepageTemplateParams params = SeepageTemplateParams::fromJson(feature.state);
+                return TemplateGeometryBuilder::recreateSeepage(
+                    feature.uuid, feature.title, params, errorMessage);
             }
         },
         {

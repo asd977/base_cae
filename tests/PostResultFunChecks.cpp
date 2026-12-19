@@ -150,12 +150,12 @@ void stagedBoltFixture()
     for (int id = 1; id <= 8; ++id)
         displacements += QByteArray::number(id) + " 0.01 0 0\n";
 
-    for (const QString stage : {"J01", "J02", "E02"})
+    for (const QString stage : {"J01", "J02", "J03", "E02"})
     {
         const bool showBolt = stage == "J02";
         const QDir source(project.filePath(stage));
         write(source.filePath("IIIN.DAT"), rock + installed);
-        write(source.filePath("IIIN.TXT"), rock + (showBolt ? installed : inactive));
+        write(source.filePath("IIIN.TXT"), rock + (stage == "J03" ? inactive : installed));
         write(source.filePath("IIDISP.TXT"), displacements);
         const auto files = PostResultAutoPrepare::resultFiles(project.path(), source.path(), false);
         const auto displacement = std::find_if(files.cbegin(), files.cend(), [](const auto& file) {

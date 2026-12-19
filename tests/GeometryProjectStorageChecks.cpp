@@ -42,9 +42,12 @@ int main(int argc, char** argv)
     const QString brep=QDir(moved.path()).filePath("input.brep");
     { QFile file(brep);if(!file.open(QIODevice::WriteOnly)||file.write(raw)!=raw.size())return 9; }
     { QFile file(brep+".shape-index.json");if(!file.open(QIODevice::WriteOnly))return 10;
-      file.write(QJsonDocument(QJsonObject{{"format",1},{"3",QJsonArray{2,1}},{"count3",2}}).toJson()); }
+      file.write(QJsonDocument(QJsonObject{{"format",1},{"3",QJsonArray{2,1}},{"count3",2},
+          {"solidNames",QJsonObject{{"1","围岩"},{"2","第1级开挖"}}}}).toJson()); }
     const auto map=SmeshShapeIndexMap::load(brep);
     if (!map.valid()||map.requireIndex(3,1)!=2||map.requireIndex(3,2)!=1||map.requireIndex(3,3)!=0) return 11;
+    const auto solidNames = map.solidNames();
+    if (solidNames.value(1)!=QStringLiteral("围岩") || solidNames.value(2)!=QStringLiteral("第1级开挖")) return 17;
     SurfaceDomainData::Definition domains;domains.faceDomains.fill(1,96);domains.materialGroups[1]=1;
     QString error;
     if (!SurfaceDomainData::write(brep,domains,error)) return 12;

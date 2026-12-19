@@ -76,6 +76,7 @@ public:
 signals:
     void openGeoStressRequested();
     void openCaveSupportRequested();
+    void boltCheckRequested();
     void refreshRequested();
     void stageNavigationRequested(int stageIndex, bool focusCraneBeam);
     void stageHighlightRequested(int stageIndex);

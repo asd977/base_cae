@@ -1134,7 +1134,6 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
                     matIds.insert(key.id);
                 }
                 QStringList rebornIds;
-                QStringList origIds;
                 QStringList legacyIds;
                 for (int mid : matIds)
                 {
@@ -1145,13 +1144,10 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
                         continue;
                     if (info.excavationState == 1)
                         rebornIds << QString::number(mid);
-                    else if (info.excavationState == 0)
-                        origIds << QString::number(mid);
-                    else if (info.excavationState != -1)
+                    else if (info.excavationState != 0 && info.excavationState != -1)
                         legacyIds << QString::number(mid);
                 }
                 rebornIds.sort();
-                origIds.sort();
                 legacyIds.sort();
                 if (!rebornIds.isEmpty())
                 {
@@ -1161,13 +1157,8 @@ void CaveExcavationBodyPage::refreshSelectedGroupList()
                 }
                 else if (!legacyIds.isEmpty())
                 {
-                    text += QStringLiteral(" [材料 %1 状态异常，需设为开挖岩类]")
+                    text += QStringLiteral(" [材料 %1 状态异常，请修正岩类分区]")
                                 .arg(legacyIds.join(QStringLiteral("、")));
-                    materialWarning = true;
-                }
-                else if (!origIds.isEmpty())
-                {
-                    text += QStringLiteral(" [当前为普通围岩，加固计算需改为开挖岩类]");
                     materialWarning = true;
                 }
             }

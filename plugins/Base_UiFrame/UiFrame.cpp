@@ -1326,9 +1326,12 @@ void UiFrame::applyThemeToUi()
                     color: #ffffff;
                     background: @file@;
                     border: none;
-                    border-radius: 3px;
-                    padding: 0px 15px;
-                    margin: 3px 6px 2px 6px;
+                    border-top-left-radius: 4px;
+                    border-top-right-radius: 4px;
+                    border-bottom-left-radius: 0px;
+                    border-bottom-right-radius: 0px;
+                    padding: 0px 6px;
+                    margin: 0px 3px 1px 6px;
                     font-size: 10pt;
                     font-weight: 600;
                 }
@@ -1343,7 +1346,29 @@ void UiFrame::applyThemeToUi()
                     color: #ffffff;
                     background: @filePressed@;
                 }
+
+                QToolButton#geoCaeFileButton::menu-indicator {
+                    image: none;
+                    width: 0px;
+                }
+
+                QToolButton#geoCaeFileButton::menu-button {
+                    width: 0px;
+                    border: none;
+                }
             )"), c));
+
+            button->ensurePolished();
+            QFont fileFont = button->font();
+            fileFont.setPointSize(10);
+            fileFont.setWeight(QFont::DemiBold);
+            const QFontMetrics fm(fileFont);
+            const QString label = button->text();
+            const int textWidth = qMax(fm.horizontalAdvance(label), fm.boundingRect(label).width());
+            // 左右各留约 12px 蓝色内边距，再加 margin-left(6) + margin-right(3)，
+            // 避免被 QToolButton 菜单指示器/最小宽度撑宽显得扁平。
+            button->setFixedWidth(qMax(48, textWidth + 24) + 9);
+            m_ribbon->updateRibbonGeometry();
         }
 
     }
@@ -1649,10 +1674,13 @@ void UiFrame::buildRibbonAppButton()
     QAbstractButton* btn = m_ribbon->applicationButton();
     btn->setObjectName(QStringLiteral("geoCaeFileButton"));
     btn->setText(QStringLiteral("文件"));
-    btn->setMinimumWidth(64);
     m_applicationMenu = new SARibbonMenu(this);
     auto* appBtn = qobject_cast<SARibbonApplicationButton*>(btn);
-    appBtn->setMenu(m_applicationMenu);
+    if (appBtn)
+    {
+        appBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        appBtn->setMenu(m_applicationMenu);
+    }
 
     auto* actNew = makeAction(this, ":/resources/menu/minimal/app-new.svg", "新建工程");
     auto* actOpen = makeAction(this, ":/resources/menu/minimal/app-open.svg", "打开工程");
@@ -1832,29 +1860,68 @@ void UiFrame::buildRibbonTabs()
 
             auto* actTemplateMain =
                 makeAction(this, ":/resources/menu/geometry/template.svg", "模板");
-            actTemplateMain->setToolTip("创建重力坝、土石坝、边坡或洞室模板");
+            actTemplateMain->setToolTip("按工程类别快速创建洞室、边坡、土石坝、重力坝与渗流防渗共形模板");
             auto* templateMenu = new SARibbonMenu(this);
 
-            auto* actGravityDam =
-                makeAction(this, ":/resources/menu/minimal/analysis-dam.svg", "&重力坝");
-            auto* actEarthRockfillDam =
-                makeAction(this, ":/resources/menu/geometry/dam-earth.svg", "&土石坝");
-            auto* actSlopeTemplate =
-                makeAction(this, ":/resources/menu/minimal/analysis-slope.svg", "&边坡");
-            auto* actCavernTemplate =
-                makeAction(this, ":/resources/menu/minimal/analysis-cave.svg", "&洞室");
+            auto addPresetSubmenu = [&](const QString& iconPath, const QString& groupTitle,
+                                        const char* eventKey,
+                                        const QList<QPair<QString, int>>& items) {
+                auto* sub = new SARibbonMenu(groupTitle, templateMenu);
+                sub->setIcon(themedIcon(iconPath));
+                for (const auto& item : items)
+                {
+                    auto* act = sub->addAction(item.first);
+                    QObject::connect(act, &QAction::triggered, this, [eventKey, item]() {
+                        EventManager::instance().sendEvent(
+                            eventKey,
+                            QVariantMap{{QStringLiteral("preset"), item.second},
+                                        {QStringLiteral("title"), item.first}});
+                    });
+                }
+                templateMenu->addMenu(sub);
+            };
 
-            templateMenu->addAction(actGravityDam);
-            templateMenu->addAction(actEarthRockfillDam);
-            templateMenu->addAction(actSlopeTemplate);
-            templateMenu->addAction(actCavernTemplate);
+            addPresetSubmenu(QStringLiteral(":/resources/menu/minimal/analysis-cave.svg"),
+                             QStringLiteral("洞室"),
+                             PublicConstants::kActionPreprocessCavernTemplate,
+                             {{QStringLiteral("标准城门洞（单洞）"), 0},
+                              {QStringLiteral("大型地下厂房（吊车梁）"), 1},
+                              {QStringLiteral("马蹄形引水隧洞"), 2},
+                              {QStringLiteral("双洞并行洞室群"), 3},
+                              {QStringLiteral("T 型交叉洞室"), 4},
+                              {QStringLiteral("圆形盾构 / TBM 隧洞"), 5}});
+
+            addPresetSubmenu(QStringLiteral(":/resources/menu/minimal/analysis-slope.svg"),
+                             QStringLiteral("边坡"),
+                             PublicConstants::kActionPreprocessSlopeTemplate,
+                             {{QStringLiteral("多级均质岩质边坡"), 0},
+                              {QStringLiteral("顺层软弱夹层边坡"), 1},
+                              {QStringLiteral("上覆强风化层边坡"), 2},
+                              {QStringLiteral("复合地质边坡（覆盖+夹层）"), 3}});
+
+            addPresetSubmenu(QStringLiteral(":/resources/menu/geometry/dam-earth.svg"),
+                             QStringLiteral("土石坝"),
+                             PublicConstants::kActionPreprocessEarthRockfillDam,
+                             {{QStringLiteral("粘土心墙堆石坝"), 0},
+                              {QStringLiteral("心墙坝 + 地基防渗墙"), 1},
+                              {QStringLiteral("混凝土面板堆石坝（CFRD）"), 2},
+                              {QStringLiteral("均质土坝（排水棱体）"), 3}});
+
+            addPresetSubmenu(QStringLiteral(":/resources/menu/minimal/analysis-dam.svg"),
+                             QStringLiteral("重力坝"),
+                             PublicConstants::kActionPreprocessGravityDam,
+                             {{QStringLiteral("经典重力坝"), 0},
+                              {QStringLiteral("折坡重力坝（含廊道与坝基）"), 1}});
+
+            addPresetSubmenu(QStringLiteral(":/resources/menu/minimal/analysis-seepage.svg"),
+                             QStringLiteral("渗流与防渗"),
+                             PublicConstants::kActionPreprocessSeepageTemplate,
+                             {{QStringLiteral("坝基防渗墙渗流"), 0},
+                              {QStringLiteral("深基坑止水帷幕降水"), 1},
+                              {QStringLiteral("岩基灌浆帷幕 + 排水孔幕"), 2}});
+
             actTemplateMain->setMenu(templateMenu);
             addActionToPanel(panel, actTemplateMain, 3);
-
-            bindEvent(this, actGravityDam, PublicConstants::kActionPreprocessGravityDam);
-            bindEvent(this, actEarthRockfillDam, PublicConstants::kActionPreprocessEarthRockfillDam);
-            bindEvent(this, actSlopeTemplate, PublicConstants::kActionPreprocessSlopeTemplate);
-            bindEvent(this, actCavernTemplate, PublicConstants::kActionPreprocessCavernTemplate);
         }
 
 
@@ -2092,6 +2159,10 @@ void UiFrame::buildRibbonTabs()
             addActionToPanel(commonPanel, actMohrCoulomb, 2);
             addActionToPanel(commonPanel, actHoekBrown, 2);
             addActionToPanel(commonPanel, actDp, 2);
+            auto* darcy = makeAction(this, ":/resources/menu/minimal/mat-builtin-seepage.svg",
+                                     "达西渗流材料");
+            addActionToPanel(commonPanel, darcy, 2);
+            addMaterialAction(darcy, QStringLiteral("darcy_seepage"));
 
             addActionToPanel(otherPanel, actSoilEmu, 2);
             addActionToPanel(otherPanel, actSoilEmuCrush, 2);

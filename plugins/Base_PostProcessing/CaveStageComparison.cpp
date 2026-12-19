@@ -211,7 +211,7 @@ void readForces(const QDir& directory, const QHash<int, int>& materials, Stage& 
     }
 }
 
-Stage readStage(const QString& path, const Position& point, int preferredNode)
+Stage readStage(const QString& path, const Position& point, int preferredNode, int level, bool supported)
 {
     Stage result;
     if (path.isEmpty())
@@ -247,8 +247,10 @@ Stage readStage(const QString& path, const Position& point, int preferredNode)
         const int material = row.at(header.width + 2).toInt();
         if (kind == 1 && id > 0)
         {
-            result.bolts[id].active = material > 1;
-            if (material > 1)
+            const int layer = row.value(header.width + 3).toInt();
+            const bool active = supported && material > 1 && layer >= -level;
+            result.bolts[id].active = active;
+            if (active)
                 barMaterials.insert(id, material);
         }
         else if (material > 1 && !candidates.isEmpty() && isContinuum(kind, header.dimension))
@@ -335,8 +337,8 @@ Result compare(const Case& baseline, const Case& comparison, const Monitor& moni
     std::sort(levels.begin(), levels.end());
     for (int level : levels)
     {
-        result.rows.push_back({level, readStage(baseline.stages.value(level), *point, monitor.node),
-            readStage(comparison.stages.value(level), *point, monitor.node)});
+        result.rows.push_back({level, readStage(baseline.stages.value(level), *point, monitor.node, level, baseline.supported),
+            readStage(comparison.stages.value(level), *point, monitor.node, level, comparison.supported)});
     }
     if (std::none_of(result.rows.cbegin(), result.rows.cend(),
                      [](const Row& row) { return row.baseline.available || row.comparison.available; }))

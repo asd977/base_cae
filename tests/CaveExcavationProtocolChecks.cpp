@@ -2,7 +2,9 @@
 #include "plugins/Base_Solver/SolverLogFormatter.h"
 #include "plugins/Base_Solver/SolverMeshProtocol.h"
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QHash>
+#include <QMap>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <iostream>
@@ -76,6 +78,114 @@ int main(int argc, char** argv)
         require(CaveExcavationProtocol::dynamicStateSubdirectory(false,true,true,true,3,true)=="CASE01JACA/J03","final crane stage directory precedes dynamics");
         require(CaveExcavationProtocol::dynamicStateSubdirectory(true,true,true,true,2,true)=="CASE01LINE","lining is the last static task");
         require(CaveExcavationProtocol::dynamicStateSubdirectory(false,false,false,false,1,false)=="CASE01EALL","whole excavation result");
+
+        // Verify BoundaryTopology: free-face exclusion, degenerate-face deduplication,
+        // and multi-stage prior-excavated interface exclusion (3D + 2D)
+        {
+            using Topo = CaveExcavationProtocol::BoundaryTopology;
+
+            // 1) 3D collapsed-hex wedge vs tet/pyramid + unshared free/slit faces
+            Topo topo3d(3);
+            // Excavated elem 1 (collapsed hex wedge [0,1,2,2, 3,4,5,5]):
+            //  - shared with excavated elem 2 via collapsed triangle (3,4,5,5)
+            //  - shared with retained elem 3 via collapsed triangle (0,2,2,1)
+            //  - collapsed zero-area edge face (2,5,5,2) -> must be dropped
+            //  - unshared free quad faces (0,1,4,3), (1,2,5,4), (0,3,5,2) -> must be dropped
+            topo3d.addElementFace(1, {0, 2, 2, 1}); // retained interface (collapsed tri)
+            topo3d.addElementFace(1, {3, 4, 5, 5}); // internal face with elem 2 (collapsed tri)
+            topo3d.addElementFace(1, {2, 5, 5, 2}); // zero-area collapsed edge face
+            topo3d.addElementFace(1, {0, 1, 4, 3}); // free outer face
+            topo3d.addElementFace(1, {1, 2, 5, 4}); // free outer face
+            topo3d.addElementFace(1, {0, 3, 5, 2}); // free outer face
+
+            // Excavated elem 2 (3-node tet sharing triangle (3,5,4) with elem 1 + collapsed apex)
+            topo3d.addElementFace(2, {3, 5, 4});    // matches elem 1's (3,4,5,5)
+            topo3d.addElementFace(2, {3, 4, 6});    // unshared slit face
+            topo3d.addElementFace(2, {4, 5, 6});    // shared with retained elem 4
+            topo3d.addElementFace(2, {5, 3, 6});    // unshared slit face
+            topo3d.addElementFace(2, {6, 6, 6, 6}); // zero-area collapsed apex
+
+            // Retained elem 3 (3-node tet sharing (0,1,2) with elem 1)
+            topo3d.addElementFace(3, {0, 1, 2});
+            topo3d.addElementFace(3, {0, 1, 7});
+            topo3d.addElementFace(3, {1, 2, 7});
+            topo3d.addElementFace(3, {2, 0, 7});
+
+            // Retained elem 4 (3-node tet sharing (4,6,5) with elem 2)
+            topo3d.addElementFace(4, {4, 6, 5});
+            topo3d.addElementFace(4, {4, 5, 8});
+            topo3d.addElementFace(4, {5, 6, 8});
+            topo3d.addElementFace(4, {6, 4, 8});
+
+            const auto faces12 = topo3d.extractInterfaceFaces({1, 2}, {1, 2});
+            require(faces12.size() == 2,
+                    "3D collapsed-hex/tet excavation must emit exactly 2 retained interface faces");
+            require(faces12[0].element == 1 &&
+                        faces12[0].pointIds == QVector<qint64>({0, 2, 1}),
+                    "collapsed-hex retained triangle keeps exact 3-node orientation without duplicate");
+            require(faces12[1].element == 2 &&
+                        faces12[1].pointIds == QVector<qint64>({4, 5, 6}),
+                    "second excavated element emits only its retained interface face");
+
+            // 2) 3D multi-stage excavation: E02-02 must exclude already-excavated E01 interface
+            //    and free faces, keeping only the interface with still-retained elem 30.
+            Topo stages3d(3);
+            auto addCubeFaces = [&](int ke, qint64 z0, qint64 z1) {
+                const qint64 a = z0 * 4 + 0, b = z0 * 4 + 1, c = z0 * 4 + 2, d = z0 * 4 + 3;
+                const qint64 e = z1 * 4 + 0, f = z1 * 4 + 1, g = z1 * 4 + 2, h = z1 * 4 + 3;
+                stages3d.addElementFace(ke, {a, d, c, b}); // bottom
+                stages3d.addElementFace(ke, {e, f, g, h}); // top
+                stages3d.addElementFace(ke, {a, b, f, e});
+                stages3d.addElementFace(ke, {b, c, g, f});
+                stages3d.addElementFace(ke, {c, d, h, g});
+                stages3d.addElementFace(ke, {d, a, e, h});
+            };
+            addCubeFaces(10, 0, 1); // stage -1
+            addCubeFaces(20, 1, 2); // stage -2
+            addCubeFaces(30, 2, 3); // retained rock
+
+            const auto e01 = stages3d.extractInterfaceFaces({10}, {10});
+            require(e01.size() == 1 && e01[0].element == 10 &&
+                        e01[0].pointIds == QVector<qint64>({4, 5, 6, 7}),
+                    "E01-01 emits only interface with stage-2 rock, excluding 5 free outer faces");
+
+            const auto e02 = stages3d.extractInterfaceFaces({20}, {10, 20});
+            require(e02.size() == 1 && e02[0].element == 20 &&
+                        e02[0].pointIds == QVector<qint64>({8, 9, 10, 11}),
+                    "E02-02 excludes already-excavated stage-1 face and outer free faces");
+
+            const auto t01_02 = stages3d.extractInterfaceFaces({10, 20}, {10, 20});
+            require(t01_02.size() == 1 && t01_02[0].element == 20 &&
+                        t01_02[0].pointIds == QVector<qint64>({8, 9, 10, 11}),
+                    "T01-02 emits only cumulative retained interface face");
+
+            // 3) 2D edges: collapsed edge (c,c) discarded, free outer edges excluded,
+            //    and stage-2 excludes already-excavated stage-1 edge.
+            Topo topo2d(2);
+            // elem 1 (stage -1): collapsed quad [0, 1, 2, 2]
+            topo2d.addElementFace(1, {0, 1});
+            topo2d.addElementFace(1, {1, 2}); // shared with elem 2
+            topo2d.addElementFace(1, {2, 2}); // degenerate collapsed edge -> dropped
+            topo2d.addElementFace(1, {2, 0});
+            // elem 2 (stage -2): triangle [1, 3, 2]
+            topo2d.addElementFace(2, {1, 3});
+            topo2d.addElementFace(2, {3, 2}); // shared with retained elem 3
+            topo2d.addElementFace(2, {2, 1}); // shared with elem 1
+            // elem 3 (retained): triangle [2, 3, 4]
+            topo2d.addElementFace(3, {2, 3});
+            topo2d.addElementFace(3, {3, 4});
+            topo2d.addElementFace(3, {4, 2});
+
+            const auto e01_2d = topo2d.extractInterfaceFaces({1}, {1});
+            require(e01_2d.size() == 1 && e01_2d[0].element == 1 &&
+                        e01_2d[0].pointIds == QVector<qint64>({1, 2}),
+                    "2D E01 emits only shared interface edge, dropping collapsed and free edges");
+
+            const auto e02_2d = topo2d.extractInterfaceFaces({2}, {1, 2});
+            require(e02_2d.size() == 1 && e02_2d[0].element == 2 &&
+                        e02_2d[0].pointIds == QVector<qint64>({3, 2}),
+                    "2D E02 excludes already-excavated edge and free edges");
+        }
 
         // Verify analysis-mode-aware solver log mapping (IAUTO=5/6/3/4/8 + strict HG != "已收敛")
         {
@@ -216,6 +326,94 @@ int main(int argc, char** argv)
             if (!CaveExcavationProtocol::prepareElementInputs(
                     QDir(args[2]), QDir(args[3]), args[4].toInt(), &error))
                 throw std::runtime_error(error.toStdString());
+            return 0;
+        }
+        if (args.size() == 3 && args[1] == "--check-iiin")
+        {
+            QFile file(args[2]);
+            require(file.open(QIODevice::ReadOnly | QIODevice::Text), "open IIIN.DAT failed");
+            QTextStream in(&file);
+            int numnp = 0, madim = 0, nelemt = 0, manod = 0, matma = 0;
+            in >> numnp >> madim >> nelemt >> manod >> matma;
+            in.readLine();
+            in.readLine();
+            for (int i = 0; i < numnp; ++i)
+                in.readLine();
+
+            QElapsedTimer timer;
+            timer.start();
+            CaveExcavationProtocol::BoundaryTopology topo(madim);
+            QMap<int, QVector<int>> stageElems;
+            constexpr int hexFaces[6][4] = {
+                {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4},
+                {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}
+            };
+            QVector<qint64> nodes(manod);
+            for (int i = 0; i < nelemt; ++i)
+            {
+                int ke = 0, ketype = 0, matype = 0, ilay = 0;
+                in >> ke;
+                for (int j = 0; j < manod; ++j)
+                    in >> nodes[j];
+                in >> ketype >> matype >> ilay;
+                in.readLine();
+                if (ketype == 1 || ketype == 2 || ketype == 10 || ketype == 21)
+                    continue;
+                if (madim == 3 && manod >= 8)
+                {
+                    for (int f = 0; f < 6; ++f)
+                    {
+                        qint64 fpts[4] = {
+                            nodes[hexFaces[f][0]], nodes[hexFaces[f][1]],
+                            nodes[hexFaces[f][2]], nodes[hexFaces[f][3]]
+                        };
+                        topo.addElementFace(ke, fpts, 4);
+                    }
+                }
+                if (ilay < 0)
+                    stageElems[-ilay].push_back(ke);
+            }
+            const qint64 buildMs = timer.elapsed();
+
+            QSet<int> cumulative;
+            for (auto it = stageElems.cbegin(); it != stageElems.cend(); ++it)
+            {
+                const int stage = it.key();
+                const QVector<int>& e = it.value();
+                for (int ke : e)
+                    cumulative.insert(ke);
+                QVector<int> t = cumulative.values().toVector();
+                std::sort(t.begin(), t.end());
+
+                const auto eFaces = topo.extractInterfaceFaces(e, cumulative);
+                const auto tFaces = topo.extractInterfaceFaces(t, cumulative);
+                require(!eFaces.isEmpty() && !tFaces.isEmpty(), "stage interface must be non-empty");
+                for (const auto& face : eFaces)
+                {
+                    require(face.pointIds.size() >= 3 && face.pointIds.size() <= 4, "valid face node count");
+                    QSet<qint64> uniq(face.pointIds.begin(), face.pointIds.end());
+                    require(uniq.size() == face.pointIds.size(), "no duplicate vertices before padding");
+                }
+                std::cout << "Stage -" << stage << ": E=" << eFaces.size()
+                          << " T=" << tFaces.size();
+                if (stage == 1)
+                {
+                    int node63527Count = 0;
+                    int node68694Count = 0;
+                    for (const auto& face : eFaces)
+                    {
+                        if (face.pointIds.contains(63527))
+                            ++node63527Count;
+                        if (face.pointIds.contains(68694))
+                            ++node68694Count;
+                    }
+                    std::cout << " (node63527=" << node63527Count
+                              << ", node68694=" << node68694Count << ")";
+                }
+                std::cout << "\n";
+            }
+            std::cout << "PASS: IIIN topology check finished in " << timer.elapsed()
+                      << " ms (build=" << buildMs << " ms)\n";
             return 0;
         }
         for (const QVector<int>& nodes : {QVector<int>{146, 178}, QVector<int>{4, 7, 9},

@@ -79,6 +79,10 @@ class GEOMETRY_EXPORT CadBody : public QObject
     QVector<FaceGroup> faceGroups() const { return m_faceGroups; }
     void addFaceGroup(const FaceGroup& group) { m_faceGroups.append(group); }
 
+    // 1-based solid index (matching TopExp::MapShapes(*_shape, TopAbs_SOLID)) -> semantic zone name
+    void setSolidNames(const QHash<int, QString>& names) { m_solidNames = names; }
+    QHash<int, QString> solidNames() const { return m_solidNames; }
+
   private:
     enum class PresentationState
     {
@@ -96,6 +100,7 @@ class GEOMETRY_EXPORT CadBody : public QObject
     bool m_hasDisplayColor = false;
     PresentationState m_presentationState = PresentationState::NotMaterialized;
     QVector<FaceGroup> m_faceGroups;
+    QHash<int, QString> m_solidNames;
 };
 
 using GeomShapeObject = CadBody;

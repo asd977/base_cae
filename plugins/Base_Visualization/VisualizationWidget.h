@@ -183,6 +183,7 @@ class VisualizationWidget : public QWidget, public VisualWidgetService
     bool m_isScaleVisible = false;
     double m_globalOpacity = 1.0;
     bool m_globalOpacityEdgeSuppressed = false;
+    bool m_userEdgeOverrideTranslucent = false;
     int m_savedSurfaceEdgeVisibilityForOpacity = 1;
     int m_defaultMultiSamples = 0;
     bool m_transparencyRenderingEnabled = false;

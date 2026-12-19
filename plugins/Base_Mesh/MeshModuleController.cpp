@@ -10,6 +10,7 @@
 #include <MeshGroupingWidget.h>
 #include <MeshImportSettingsWidget.h>
 #include <MeshQualityCheckWidget.h>
+#include "MeshTopologyAudit.h"
 #include <MeshSingleMeshingWidget.h>
 #include "MeshSmeshSubmeshWidget.h"
 #include "core/MeshFaceSizePolicy.h"
@@ -202,7 +203,7 @@ static const char* kMeshMapFileName = PublicConstants::kMeshMapFileName;
 static constexpr char kMeshBinaryCacheFileName[] = u8"工程数据/mesh_snapshot.cache.vtu";
 static constexpr char kMeshSurfaceCacheFileName[] = u8"工程数据/mesh_surface_mapped_v2.cache.vtp";
 static constexpr char kMeshLegacyOuterSurfaceCacheFileName[] = u8"工程数据/mesh_surface.cache.vtp";
-static constexpr int kMeshDisplayCacheVersion = 3;
+static constexpr int kMeshDisplayCacheVersion = 4;
 static constexpr char kMeshLineCacheFileName[] = u8"工程数据/mesh_line.cache.vtu";
 // 与 MeshGridIO 的 IIIN 退化拓扑恢复规则同步。旧二进制缓存没有此版本标记，
 // 或版本较低时，必须从 IIIN 权威快照重新解析，避免旧 TOPOLOGY_TYPE 锁死。
@@ -1442,6 +1443,7 @@ static quint64 packEdgePointIds(int a, int b)
 static QByteArray packFacePointIds(QVector<int> ids)
 {
     std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
 
     QByteArray key;
     key.reserve(ids.size() * int(sizeof(qint32)));
@@ -2451,6 +2453,7 @@ static QByteArray meshDisplayFaceKey(vtkIdList* pointIds)
     }
 
     std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
 
     QByteArray key;
     key.reserve(ids.size() * int(sizeof(vtkIdType)));
@@ -2955,17 +2958,31 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
                 fref.matype = matypeVal;
                 fref.layer = layerVal;
                 fref.originalFaceId = static_cast<uint8_t>(fi);
-                fref.npts = static_cast<uint8_t>(fPts);
                 bool validIdx = true;
+                uint8_t uniqueCount = 0;
                 for (int k = 0; k < fPts; ++k)
                 {
                     if (localIds[k] < 0 || localIds[k] >= nCellPts) { validIdx = false; break; }
-                    fref.pts[k] = cellPts[localIds[k]];
+                    const vtkIdType pid = cellPts[localIds[k]];
+                    bool dup = false;
+                    for (uint8_t j = 0; j < uniqueCount; ++j)
+                    {
+                        if (fref.pts[j] == pid)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup)
+                        fref.pts[uniqueCount++] = pid;
                 }
-                if (!validIdx)
+                // 跳过非法索引与退化零面积面（唯一顶点少于 3 个）；
+                // 退化六面体的三角面 [a,b,c,c] 去重后可与四面体/金字塔 [a,b,c] 正常配对消去。
+                if (!validIdx || uniqueCount < 3)
                     continue;
+                fref.npts = uniqueCount;
 
-                const LinearFaceKey key = sortFaceKey(fref.pts, fPts);
+                const LinearFaceKey key = sortFaceKey(fref.pts, uniqueCount);
                 auto [it, inserted] = linearFaceMap.try_emplace(key);
                 auto& slot = it->second;
                 if (inserted || slot.count == 0)
@@ -2975,6 +2992,8 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
                 }
                 else if (slot.count == 1)
                 {
+                    if (slot.first.cellId == cid)
+                        continue;
                     slot.second = fref;
                     slot.count = 2;
                 }
@@ -2986,6 +3005,17 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
                         vec.push_back(slot.first);
                         vec.push_back(slot.second);
                     }
+                    bool alreadyOwned = false;
+                    for (const LinearFaceRef& existing : vec)
+                    {
+                        if (existing.cellId == cid)
+                        {
+                            alreadyOwned = true;
+                            break;
+                        }
+                    }
+                    if (alreadyOwned)
+                        continue;
                     vec.push_back(fref);
                     slot.count = 3;
                 }
@@ -3055,6 +3085,23 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
         return (hasLayer && a.layer != b.layer) || (hasMatype && a.matype != b.matype);
     };
 
+    // 当两侧单元同时可见且分属不同材料/施工层时，同一内部交界面只发射单侧代表面，
+    // 消除半透明视图下双面完全重合引起的 Z-fighting 斑驳，同时将内部透明剥离层数减半。
+    // 当筛选隐藏其中一侧后，另一侧自然变为 slot.count == 1 仍完整显示与可拾取。
+    auto pickPreferredLinearOwner = [](const LinearFaceRef& a,
+                                       const LinearFaceRef& b) noexcept -> const LinearFaceRef&
+    {
+        const bool aNegLayer = (a.layer < 0);
+        const bool bNegLayer = (b.layer < 0);
+        if (aNegLayer != bNegLayer)
+            return aNegLayer ? a : b;
+        if (a.layer != b.layer)
+            return (a.layer < b.layer) ? a : b;
+        if (a.matype != b.matype)
+            return (a.matype < b.matype) ? a : b;
+        return (a.originalCellId <= b.originalCellId) ? a : b;
+    };
+
     for (const auto& entry : linearFaceMap)
     {
         const LinearFaceSlot& slot = entry.second;
@@ -3065,34 +3112,50 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
         else if (slot.count == 2)
         {
             if (diffLinearDomain(slot.first, slot.second))
-            {
-                emitLinearFace(slot.first);
-                emitLinearFace(slot.second);
-            }
+                emitLinearFace(pickPreferredLinearOwner(slot.first, slot.second));
         }
         else if (slot.count >= 3)
         {
             const auto ovIt = linearOverflow.find(entry.first);
             if (ovIt == linearOverflow.end()) continue;
             const auto& owners = ovIt->second;
-            for (std::size_t i = 0; i < owners.size(); ++i)
+            bool hasDomainDiff = false;
+            for (std::size_t i = 0; i < owners.size() && !hasDomainDiff; ++i)
             {
-                bool visibleInterface = false;
-                for (std::size_t j = 0; j < owners.size(); ++j)
+                for (std::size_t j = i + 1; j < owners.size(); ++j)
                 {
-                    if (i != j && diffLinearDomain(owners[i], owners[j]))
+                    if (diffLinearDomain(owners[i], owners[j]))
                     {
-                        visibleInterface = true;
+                        hasDomainDiff = true;
                         break;
                     }
                 }
-                if (visibleInterface)
-                    emitLinearFace(owners[i]);
+            }
+            if (hasDomainDiff && !owners.empty())
+            {
+                const LinearFaceRef* best = &owners[0];
+                for (std::size_t i = 1; i < owners.size(); ++i)
+                    best = &pickPreferredLinearOwner(*best, owners[i]);
+                emitLinearFace(*best);
             }
         }
     }
 
-           // 外表面：只有一个 owner；内部材料/分层交界面：两个 owner 但 MATYPE/LAYER 不同，也需要显示和可拾取。
+    auto pickPreferredGeneralOwner = [](const MeshDisplayFaceRef& a,
+                                        const MeshDisplayFaceRef& b) noexcept -> const MeshDisplayFaceRef&
+    {
+        const bool aNegLayer = (a.layer < 0);
+        const bool bNegLayer = (b.layer < 0);
+        if (aNegLayer != bNegLayer)
+            return aNegLayer ? a : b;
+        if (a.layer != b.layer)
+            return (a.layer < b.layer) ? a : b;
+        if (a.matype != b.matype)
+            return (a.matype < b.matype) ? a : b;
+        return (a.originalCellId <= b.originalCellId) ? a : b;
+    };
+
+    // 外表面：只有一个 owner；内部材料/分层交界面：两侧均可见时仅发射单侧代表面，避免重合双面 Z-fighting。
     for (auto it = faceMap.constBegin(); it != faceMap.constEnd(); ++it)
     {
         const QVector<MeshDisplayFaceRef>& owners = it.value();
@@ -3105,22 +3168,25 @@ static vtkSmartPointer<vtkPolyData> meshDisplayBuildMappedSurface(vtkUnstructure
             continue;
         }
 
-        for (int i = 0; i < owners.size(); ++i)
+        bool hasDomainDiff = false;
+        for (int i = 0; i < owners.size() && !hasDomainDiff; ++i)
         {
-            bool visibleInterface = false;
-            for (int j = 0; j < owners.size(); ++j)
+            for (int j = i + 1; j < owners.size(); ++j)
             {
-                if (i == j)
-                    continue;
                 if (meshDisplayDifferentDomain(owners[i], owners[j], hasMatype, hasLayer))
                 {
-                    visibleInterface = true;
+                    hasDomainDiff = true;
                     break;
                 }
             }
+        }
 
-            if (visibleInterface)
-                meshDisplayAddSurfaceFace(out, polys, originalCellIds, originalFaceIds, originalFaceKeys, srcCellData, owners[i]);
+        if (hasDomainDiff)
+        {
+            const MeshDisplayFaceRef* best = &owners[0];
+            for (int i = 1; i < owners.size(); ++i)
+                best = &pickPreferredGeneralOwner(*best, owners[i]);
+            meshDisplayAddSurfaceFace(out, polys, originalCellIds, originalFaceIds, originalFaceKeys, srcCellData, *best);
         }
     }
 
@@ -4458,6 +4524,10 @@ bool MeshModuleController::loadProject()
 void MeshModuleController::closeProject()
 {
     MeshSmeshWorkflowState::reset();
+    m_lastNonConformingReport = {};
+    if (m_qualityCheckWidget)
+        m_qualityCheckWidget->clearNonConformingBreakdown();
+    clearQualityHighlight();
     if (auto* qualityProcess = findChild<QProcess*>(QStringLiteral("gridQualityProcess"));
         qualityProcess && qualityProcess->state() != QProcess::NotRunning)
     {
@@ -4648,6 +4718,7 @@ QVector<MeshIdType> MeshModuleController::cellIdsOfTag(const MeshTagKey& key) co
         if (!std::is_sorted(ids.begin(), ids.end()))
         {
             std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
             ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
         }
         else if (std::adjacent_find(ids.begin(), ids.end()) != ids.end())
@@ -4672,6 +4743,7 @@ QVector<MeshIdType> MeshModuleController::pointIdsOfTag(const MeshTagKey& key) c
         if (!std::is_sorted(ids.begin(), ids.end()))
         {
             std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
             ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
         }
         else if (std::adjacent_find(ids.begin(), ids.end()) != ids.end())
@@ -5448,6 +5520,12 @@ void MeshModuleController::ensureQualityCheckPanel()
                 this, &MeshModuleController::runQualityCheck);
         connect(m_qualityCheckWidget, &MeshQualityCheckWidget::stopRequested,
                 this, &MeshModuleController::stopQualityCheck);
+        connect(m_qualityCheckWidget, &MeshQualityCheckWidget::clearHighlightRequested,
+                this, &MeshModuleController::clearQualityHighlight);
+        connect(m_qualityCheckWidget, &MeshQualityCheckWidget::nonConformingCategorySelected,
+                this, &MeshModuleController::applyNonConformingCategoryHighlight);
+        connect(m_qualityCheckWidget, &MeshQualityCheckWidget::locateNonConformingCategoryRequested,
+                this, &MeshModuleController::locateNonConformingCategory);
     }
 
     if (m_qualityCheckWidget->property("uiFrameDockWidget").isValid())
@@ -5573,17 +5651,139 @@ void MeshModuleController::stopQualityCheck()
     process->kill();
 }
 
-void MeshModuleController::runQualityCheck()
+namespace
 {
-    const QString projectDir =
-        PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
 
-    if (projectDir.isEmpty())
+QColor nonConformingSwatchColor(const QString& key)
+{
+    if (key == QStringLiteral("bad_volume"))
+        return QColor(168, 31, 235);
+    if (key == QStringLiteral("multi_owner"))
+        return QColor(224, 16, 26);
+    if (key == QStringLiteral("interior_gap"))
+        return QColor(235, 41, 122);
+    if (key == QStringLiteral("quad_tri_warped"))
+        return QColor(255, 92, 20);
+    if (key == QStringLiteral("quad_tri_partial"))
+        return QColor(255, 140, 31);
+    if (key == QStringLiteral("quad_tri_planar"))
+        return QColor(245, 199, 46);
+    return QColor();
+}
+
+HighlightStyle nonConformingHighlightStyle(const QString& key)
+{
+    HighlightStyle style;
+    const QColor c = nonConformingSwatchColor(key);
+    style.r = c.isValid() ? c.redF() : 1.0;
+    style.g = c.isValid() ? c.greenF() : 0.24;
+    style.b = c.isValid() ? c.blueF() : 0.10;
+    style.opacity = (key == QStringLiteral("quad_tri_planar")) ? 0.78 : 0.92;
+    style.edgeVisible = true;
+    if (key == QStringLiteral("quad_tri_planar"))
     {
-        QMessageBox::warning(nullptr, "网格质量检查", "当前未找到工程目录，无法执行网格质量检查。");
-        return;
+        style.edgeR = 0.55;
+        style.edgeG = 0.36;
+        style.edgeB = 0.02;
+        style.lineWidth = 1.8;
+    }
+    else
+    {
+        style.edgeR = 1.0;
+        style.edgeG = 0.95;
+        style.edgeB = 0.20;
+        style.lineWidth = 2.4;
+    }
+    style.polygonOffsetFactor = -3.0;
+    style.polygonOffsetUnits = -6.0;
+    return style;
+}
+
+QString severityTextForDefect(MeshTopologyAudit::DefectSeverity sev)
+{
+    switch (sev)
+    {
+    case MeshTopologyAudit::DefectSeverity::Severe:
+        return QStringLiteral("严重");
+    case MeshTopologyAudit::DefectSeverity::Moderate:
+        return QStringLiteral("中");
+    case MeshTopologyAudit::DefectSeverity::Mild:
+        return QStringLiteral("轻");
+    case MeshTopologyAudit::DefectSeverity::None:
+    default:
+        return QStringLiteral("正常");
+    }
+}
+
+} // namespace
+
+void MeshModuleController::clearQualityHighlight()
+{
+    HighlightOverlay::instance().clearChannel(QStringLiteral("mesh.quality.bad"), true);
+    if (m_qualityCheckWidget)
+        m_qualityCheckWidget->setHasHighlight(false);
+}
+
+void MeshModuleController::applyNonConformingCategoryHighlight(const QString& categoryKey)
+{
+    HighlightOverlay::instance().clearChannel(QStringLiteral("mesh.quality.bad"), false);
+
+    bool anyShown = false;
+    for (const auto& cat : m_lastNonConformingReport.categories)
+    {
+        if (!cat.highlightPolyData || cat.faceCount <= 0)
+            continue;
+        if (!categoryKey.isEmpty() && cat.key != categoryKey)
+            continue;
+
+        HighlightOverlay::instance().setPolyData(
+            QStringLiteral("mesh.quality.bad"),
+            QStringLiteral("nc.") + cat.key,
+            QStringLiteral("网格"),
+            cat.label,
+            cat.highlightPolyData,
+            nonConformingHighlightStyle(cat.key),
+            false);
+        anyShown = true;
     }
 
+    if (m_visualWidgetService)
+        m_visualWidgetService->render();
+    if (m_qualityCheckWidget)
+        m_qualityCheckWidget->setHasHighlight(anyShown);
+}
+
+void MeshModuleController::locateNonConformingCategory(const QString& categoryKey)
+{
+    applyNonConformingCategoryHighlight(categoryKey);
+
+    double bounds[6] = {
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()
+    };
+    bool hasBounds = false;
+    for (const auto& cat : m_lastNonConformingReport.categories)
+    {
+        if (!cat.hasBounds || cat.faceCount <= 0)
+            continue;
+        if (!categoryKey.isEmpty() && cat.key != categoryKey)
+            continue;
+        bounds[0] = std::min(bounds[0], cat.bounds[0]);
+        bounds[1] = std::max(bounds[1], cat.bounds[1]);
+        bounds[2] = std::min(bounds[2], cat.bounds[2]);
+        bounds[3] = std::max(bounds[3], cat.bounds[3]);
+        bounds[4] = std::min(bounds[4], cat.bounds[4]);
+        bounds[5] = std::max(bounds[5], cat.bounds[5]);
+        hasBounds = true;
+    }
+
+    if (hasBounds && m_visualWidgetService)
+        m_visualWidgetService->focusBounds(bounds, 1.8, true);
+}
+
+void MeshModuleController::runQualityCheck()
+{
     if (!m_hasGrid || !m_importedGrid || m_importedGrid->GetNumberOfCells() <= 0)
     {
         QMessageBox::warning(nullptr, "网格质量检查", "当前没有可检查的网格，请先导入或生成网格。");
@@ -5601,6 +5801,198 @@ void MeshModuleController::runQualityCheck()
         return;
     updateQualityCheckContext(false);
     const MeshQualityCheckOptions options = m_qualityCheckWidget->options();
+
+    if (options.checkCase == MeshQualityCheckWidget::kNonConformingCheckCase)
+    {
+        const auto outputLog = [](const QString& message) {
+            const QString text = message.trimmed();
+            if (text.isEmpty())
+                return;
+            if (auto* output = ServiceRegistry::instance().getService<OutputService>())
+                output->outputLog(text);
+        };
+
+        QElapsedTimer timer;
+        timer.start();
+        const MeshTopologyAudit::NonConformingReport report =
+            MeshTopologyAudit::analyzeNonConformingFaces(m_importedGrid);
+        const qint64 elapsedMs = timer.elapsed();
+        m_lastNonConformingReport = report;
+
+        if (report.totalSolidCells <= 0)
+        {
+            clearQualityHighlight();
+            m_qualityCheckWidget->clearNonConformingBreakdown();
+            const QString msg = QStringLiteral("当前网格不包含三维实体单元，无需执行三维内部不共形面检查。");
+            m_qualityCheckWidget->setStatus(msg);
+            outputLog(QStringLiteral("[网格质量] ") + msg);
+            return;
+        }
+
+        // Build overview text + detailed table rows (even when clean, show all 6 checks as 正常).
+        QStringList overviewParts;
+        overviewParts << QStringLiteral("已检查 %1 个实体单元（%2 ms）")
+                             .arg(report.totalSolidCells)
+                             .arg(elapsedMs);
+        if (report.degenerateHex7Count > 0)
+            overviewParts << QStringLiteral("7 节点退化六面体 %1 个").arg(report.degenerateHex7Count);
+        if (report.excavationInterfaceFaceCount > 0)
+            overviewParts << QStringLiteral("跨开挖交界面 %1 面").arg(report.excavationInterfaceFaceCount);
+        else if (report.excavationInvolvedFaceCount > 0)
+            overviewParts << QStringLiteral("涉及开挖区 %1 面").arg(report.excavationInvolvedFaceCount);
+        const QString overviewText = overviewParts.join(QStringLiteral(" ｜ "));
+
+        QVector<MeshNonConformingDisplayItem> displayItems;
+        if (report.hasAnyIssue())
+        {
+            const int badVolTotal = report.negativeVolumeCellCount +
+                                    report.zeroVolumeCellCount +
+                                    report.sliverCellCount;
+            const int severeTypes =
+                (badVolTotal > 0 ? 1 : 0) + (report.multiOwnerFaceCount > 0 ? 1 : 0);
+
+            MeshNonConformingDisplayItem allItem;
+            allItem.key = QString();
+            allItem.label = QStringLiteral("全部异常（按等级分色）");
+            allItem.severityLevel = (severeTypes > 0)
+                                        ? 3
+                                        : ((report.interiorGapFaceCount > 0 ||
+                                            report.quadTriWarpedFaceCount > 0 ||
+                                            report.partialQuadTriFaceCount > 0)
+                                               ? 2
+                                               : 1);
+            allItem.severityText = QStringLiteral("汇总");
+            allItem.countSummary =
+                QStringLiteral("%1 面 / %2 单元")
+                    .arg(report.totalNonConformingFaces + report.multiOwnerFaceCount)
+                    .arg(report.affectedCellIds.size());
+            allItem.detailText =
+                QStringLiteral("点击下方任意类别可单独高亮该类缺陷；双击行或点击“定位选中”可直接飞至对应区域。建议优先排查标为“严重”的项。");
+            allItem.hasItems = true;
+            displayItems.push_back(allItem);
+        }
+
+        for (const auto& cat : report.categories)
+        {
+            MeshNonConformingDisplayItem item;
+            item.key = cat.key;
+            item.label = cat.label;
+            item.severityLevel = static_cast<int>(cat.severity);
+            item.severityText = severityTextForDefect(cat.severity);
+            item.countSummary = cat.countSummary;
+            item.detailText = cat.detailText;
+            item.swatchColor = nonConformingSwatchColor(cat.key);
+            item.hasItems = (cat.faceCount > 0);
+            displayItems.push_back(item);
+        }
+
+        m_qualityCheckWidget->setNonConformingBreakdown(overviewText, displayItems);
+
+        if (!report.hasAnyIssue())
+        {
+            clearQualityHighlight();
+            const QString summary =
+                QStringLiteral("未发现内部不共形面、重叠共面或负/零体积单元（已检查 %1 个实体单元，耗时 %2 ms）。")
+                    .arg(report.totalSolidCells)
+                    .arg(elapsedMs);
+            m_qualityCheckWidget->setStatus(summary);
+            outputLog(QStringLiteral("[网格质量] 内部不共形面检查通过：%1").arg(summary));
+            return;
+        }
+
+        applyNonConformingCategoryHighlight(QString());
+
+        QVector<QPair<int, int>> matCounts;
+        matCounts.reserve(report.faceCountByMatype.size());
+        for (auto it = report.faceCountByMatype.constBegin();
+             it != report.faceCountByMatype.constEnd(); ++it)
+            matCounts.push_back(qMakePair(it.value(), it.key()));
+        std::sort(matCounts.begin(), matCounts.end(),
+                  [](const QPair<int, int>& a, const QPair<int, int>& b) {
+                      return a.first != b.first ? a.first > b.first : a.second < b.second;
+                  });
+        QStringList matParts;
+        const int maxListed = qMin(matCounts.size(), 6);
+        for (int i = 0; i < maxListed; ++i)
+        {
+            matParts.push_back(
+                QStringLiteral("MATYPE=%1(%2面)").arg(matCounts[i].second).arg(matCounts[i].first));
+        }
+
+        const int badVolTotal = report.negativeVolumeCellCount +
+                                report.zeroVolumeCellCount +
+                                report.sliverCellCount;
+        QString statusText =
+            QStringLiteral("发现 %1 个不共形面")
+                .arg(report.totalNonConformingFaces);
+        if (report.multiOwnerFaceCount > 0)
+            statusText += QStringLiteral("、%1 个重叠共面").arg(report.multiOwnerFaceCount);
+        if (badVolTotal > 0)
+            statusText += QStringLiteral("、%1 个畸形/负体积单元").arg(badVolTotal);
+        statusText += QStringLiteral("（共涉及 %1 个单元），已按严重度分色高亮。")
+                          .arg(report.affectedCellIds.size());
+        m_qualityCheckWidget->setStatus(statusText, true);
+
+        QStringList logLines;
+        logLines << QStringLiteral("[网格质量] 内部不共形面与拓扑检查完成（已检查 %1 个实体单元，耗时 %2 ms）：")
+                        .arg(report.totalSolidCells)
+                        .arg(elapsedMs);
+        logLines << QStringLiteral("  · [严重] 负/零体积及极扁单元：%1 个（负体积 %2、零体积 %3、极扁 %4）")
+                        .arg(badVolTotal)
+                        .arg(report.negativeVolumeCellCount)
+                        .arg(report.zeroVolumeCellCount)
+                        .arg(report.sliverCellCount);
+        logLines << QStringLiteral("  · [严重] 3 单元以上空间重叠共面：%1 面%2")
+                        .arg(report.multiOwnerFaceCount)
+                        .arg(report.multiOwnerExcavOverlapCount > 0
+                                 ? QStringLiteral("（其中 %1 面同时叠压开挖体与围岩）")
+                                       .arg(report.multiOwnerExcavOverlapCount)
+                                 : QString());
+        logLines << QStringLiteral("  · [中] 内部错位缝 / 空腔面：%1 处（%2 面）")
+                        .arg(report.interiorGapComponentCount)
+                        .arg(report.interiorGapFaceCount);
+        logLines << QStringLiteral("  · [中] 1 四边形对 2 三角形（严重翘曲/折叠）：%1 组（%2 面，含 %3 组折叠；全部 1四对2三 二面角中位 %4° / 最大 %5°）")
+                        .arg(report.quadTriWarpedPairCount)
+                        .arg(report.quadTriWarpedFaceCount)
+                        .arg(report.quadTriFoldedPairCount)
+                        .arg(report.quadTriMedianDihedralDeg, 0, 'f', 1)
+                        .arg(report.quadTriMaxDihedralDeg, 0, 'f', 1);
+        logLines << QStringLiteral("  · [中] 1 四边形对 1 三角形（半匹配错位）：%1 组（%2 面）")
+                        .arg(report.partialQuadTriPairCount)
+                        .arg(report.partialQuadTriFaceCount);
+        logLines << QStringLiteral("  · [轻] 1 四边形对 2 三角形（平整/弱不协调，二面角 ≤ 30°）：%1 组（%2 面）")
+                        .arg(report.quadTriPlanarPairCount)
+                        .arg(report.quadTriPlanarFaceCount);
+        if (report.degenerateHex7Count > 0)
+        {
+            logLines << QStringLiteral("  · 附加拓扑：7 节点退化六面体 %1 个")
+                            .arg(report.degenerateHex7Count);
+        }
+        if (report.excavationInvolvedFaceCount > 0 || report.excavationInterfaceFaceCount > 0)
+        {
+            logLines << QStringLiteral("  · 开挖区影响：涉及开挖单元 %1 面，其中跨开挖交界面 %2 面")
+                            .arg(report.excavationInvolvedFaceCount)
+                            .arg(report.excavationInterfaceFaceCount);
+        }
+        if (report.degenerateFacesDropped > 0)
+        {
+            logLines << QStringLiteral("  · 已跳过零面积退化面：%1 个")
+                            .arg(report.degenerateFacesDropped);
+        }
+        if (!matParts.isEmpty())
+            logLines << QStringLiteral("  · 主要分布域：%1").arg(matParts.join(QStringLiteral("、")));
+        outputLog(logLines.join(QLatin1Char('\n')));
+        return;
+    }
+
+    const QString projectDir =
+        PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
+
+    if (projectDir.isEmpty())
+    {
+        QMessageBox::warning(nullptr, "网格质量检查", "当前未找到工程目录，无法执行网格质量检查。");
+        return;
+    }
 
     QStringList unsupportedJacobianTypes;
     if (options.checkCase == 0 || options.checkCase == 15)
@@ -6050,12 +6442,14 @@ void MeshModuleController::runQualityCheck()
                             QStringLiteral("mesh.quality.bad"), QStringLiteral("elements"),
                             QStringLiteral("网格"), QStringLiteral("质量异常单元"),
                             m_importedGrid, badList, badStyle, true);
+                        if (m_qualityCheckWidget)
+                            m_qualityCheckWidget->setHasHighlight(true);
                         outputLog(QStringLiteral("[网格质量] 已在三维视口以高亮洋红色定位 %1 个异常单元。").arg(badList.size()));
                     }
                 }
                 else
                 {
-                    HighlightOverlay::instance().clearChannel(QStringLiteral("mesh.quality.bad"), true);
+                    clearQualityHighlight();
                 }
 
                 if (processSucceeded && !runtime->reportedError
@@ -6527,7 +6921,9 @@ void MeshModuleController::displayCurrentGrid(bool fitView)
     auto* surfProp = surfActor->GetProperty();
     surfProp->SetRepresentationToSurface();
     surfProp->SetColor(0.78, 0.78, 0.78);
-    surfProp->EdgeVisibilityOn();
+    const QVariant savedEdges =
+        PublicVariables::instance().get(QStringLiteral("mesh.display.edges.visible"));
+    surfProp->SetEdgeVisibility((!savedEdges.isValid() || savedEdges.toBool()) ? 1 : 0);
     surfProp->SetEdgeColor(0.0, 0.0, 0.0);
     surfProp->SetLineWidth(1.0);
     // 当前 Mapper 还是空输入，不能在 addProp 阶段提前重置相机。
@@ -6608,6 +7004,10 @@ QString MeshModuleController::sourceMeshFilePath() const
 void MeshModuleController::markGridModifiedFromDatSource()
 {
     m_datSourceClean = false;
+    m_lastNonConformingReport = {};
+    if (m_qualityCheckWidget)
+        m_qualityCheckWidget->clearNonConformingBreakdown();
+    clearQualityHighlight();
 }
 
 int MeshModuleController::verticalAxis() const
@@ -9941,6 +10341,151 @@ bool MeshModuleController::removeBarElementRecord(int recordId, QString* errMsg)
     m_splitCacheNonLine = nullptr;
     syncPickMapGroupingFromGrid(m_importedGrid);
     displayCurrentGrid();
+    PickManager::instance().updateStructure();
+    EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
+    if (m_gridEditingWidget)
+        m_gridEditingWidget->setEditableGrid(m_importedGrid, QString());
+    return true;
+}
+
+bool MeshModuleController::moveIsolatedBarEndpoints(
+    vtkUnstructuredGrid* expected, const QHash<qint64, std::array<double, 3>>& positions)
+{
+    if (!expected || expected != m_importedGrid.GetPointer() || positions.isEmpty())
+        return false;
+    vtkPoints* points = expected->GetPoints();
+    auto* types = expected->GetCellData()->GetArray("KETYPE");
+    QSet<qint64> seen;
+    for (vtkIdType i = 0; i < expected->GetNumberOfCells(); ++i)
+    {
+        vtkIdType count = 0;
+        const vtkIdType* ids = nullptr;
+        expected->GetCellPoints(i, count, ids);
+        for (vtkIdType j = 0; j < count; ++j)
+        {
+            const qint64 pid = ids[j];
+            auto it = positions.constFind(pid);
+            if (it == positions.cend())
+                continue;
+            if (seen.contains(pid) || count != 2 || expected->GetCellType(i) != VTK_LINE ||
+                (types && int(types->GetTuple1(i)) != 1))
+                return false;
+            double other[3];
+            points->GetPoint(ids[1-j], other);
+            double length2 = 0;
+            for (int k = 0; k < 3; ++k)
+            {
+                const double delta = it.value()[k] - other[k];
+                length2 += delta * delta;
+            }
+            if (!std::isfinite(length2) || length2 < 1.e-10)
+                return false;
+            seen.insert(pid);
+        }
+    }
+    if (seen.size() != positions.size())
+        return false;
+    // Validate the entire selection before editing any point.
+    for (auto it = positions.cbegin(); it != positions.cend(); ++it)
+        points->SetPoint(it.key(), it.value().data());
+    points->Modified();
+    expected->Modified();
+    markGridModifiedFromDatSource();
+    m_splitCacheSource = nullptr;
+    m_splitCacheLine = nullptr;
+    m_splitCacheNonLine = nullptr;
+    m_loadedLineDisplayCache = nullptr;
+    displayCurrentGrid(false);
+    PickManager::instance().updateStructure();
+    if (m_gridEditingWidget)
+        m_gridEditingWidget->setEditableGrid(m_importedGrid, QString());
+    EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
+    return true;
+}
+
+bool MeshModuleController::updateBarElementRecord(int recordId, int installationLayer, int matype,
+                                                  QString* errMsg)
+{
+    const auto fail = [errMsg](const QString& message)
+    {
+        if (errMsg)
+            *errMsg = message;
+        return false;
+    };
+    if (errMsg)
+        errMsg->clear();
+    if (!m_importedGrid || recordId <= 0)
+        return fail(QStringLiteral("锚杆生成记录无效。"));
+    if (matype != 0 && (matype < FIRST_AUTO_MATYPE || matype > MAX_SOLVER_MATYPE))
+        return fail(QStringLiteral("锚杆材料编号必须在 3 至 300 之间。"));
+
+    normalizeGridAttributeTupleCounts(m_importedGrid);
+    vtkDataArray* recordIds = m_importedGrid->GetCellData()->GetArray("BAR_GROUP");
+    vtkDataArray* matypes = m_importedGrid->GetCellData()->GetArray("MATYPE");
+    vtkDataArray* layers = m_importedGrid->GetCellData()->GetArray("LAYER");
+    if (!recordIds || !matypes || !layers)
+        return fail(QStringLiteral("当前网格缺少锚杆记录属性，无法修改。"));
+
+    const vtkIdType totalCells = m_importedGrid->GetNumberOfCells();
+    if (matype >= FIRST_AUTO_MATYPE)
+    {
+        int hostDimension = 0;
+        for (vtkIdType cid = 0; cid < totalCells; ++cid)
+        {
+            hostDimension = qMax(hostDimension, meshDisplayCellDimensionFast(m_importedGrid, cid));
+            if (hostDimension >= 3)
+                break;
+        }
+        if (hostDimension >= 2)
+        {
+            for (vtkIdType cid = 0; cid < totalCells && cid < matypes->GetNumberOfTuples(); ++cid)
+            {
+                if (meshDisplayCellDimensionFast(m_importedGrid, cid) == hostDimension &&
+                    static_cast<int>(matypes->GetTuple1(cid)) == matype)
+                {
+                    return fail(QStringLiteral("材料编号 %1 已被实体网格使用，请改用独立锚杆材料编号。")
+                                    .arg(matype));
+                }
+            }
+        }
+    }
+
+    const int normalizedLayer = -qMax(1, qAbs(installationLayer));
+    bool found = false;
+    bool changed = false;
+    for (vtkIdType cid = 0; cid < totalCells; ++cid)
+    {
+        if (meshDisplayCellDimensionFast(m_importedGrid, cid) != 1 ||
+            cid >= recordIds->GetNumberOfTuples() ||
+            static_cast<int>(recordIds->GetTuple1(cid)) != recordId)
+        {
+            continue;
+        }
+        found = true;
+        if (static_cast<int>(layers->GetTuple1(cid)) != normalizedLayer)
+        {
+            layers->SetTuple1(cid, normalizedLayer);
+            changed = true;
+        }
+        if (matype >= FIRST_AUTO_MATYPE &&
+            static_cast<int>(matypes->GetTuple1(cid)) != matype)
+        {
+            matypes->SetTuple1(cid, matype);
+            changed = true;
+        }
+    }
+    if (!found)
+        return fail(QStringLiteral("未找到指定的锚杆生成记录。"));
+    if (!changed)
+        return true;
+
+    markGridModifiedFromDatSource();
+    layers->Modified();
+    matypes->Modified();
+    m_importedGrid->GetCellData()->Modified();
+    m_importedGrid->Modified();
+    syncPickMapGroupingFromGrid(m_importedGrid);
+    displayCurrentGrid(false);
     PickManager::instance().updateStructure();
     EventManager::instance().sendEvent(QStringLiteral("mesh.groups.changed"), {});
     if (m_gridEditingWidget)

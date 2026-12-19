@@ -206,12 +206,23 @@ void MaterialModelWidget::refreshTable()
             ordered.append(d);
     }
 
-    m_summaryLabel->setText(
-        QStringLiteral("共 %1 项（原岩 %2｜开挖 %3｜再生 %4，双击行可跳转）")
-            .arg(entries.size())
-            .arg(countOrig)
-            .arg(countExc)
-            .arg(countReborn));
+    if (countExc > 0)
+    {
+        m_summaryLabel->setText(
+            QStringLiteral("共 %1 项（原岩 %2｜半开挖 %3｜再生 %4，双击行可跳转）")
+                .arg(entries.size())
+                .arg(countOrig)
+                .arg(countExc)
+                .arg(countReborn));
+    }
+    else
+    {
+        m_summaryLabel->setText(
+            QStringLiteral("共 %1 项（原岩 %2｜再生 %3，双击行可跳转）")
+                .arg(entries.size())
+                .arg(countOrig)
+                .arg(countReborn));
+    }
 
     m_table->setColumnCount(5);
     m_table->setHorizontalHeaderLabels({QStringLiteral("材料"), QStringLiteral("区域"),
@@ -226,7 +237,7 @@ void MaterialModelWidget::refreshTable()
         const bool isOrig = (st == QStringLiteral("0"));
         QString stateText = QStringLiteral("原岩");
         if (st == QStringLiteral("-1"))
-            stateText = QStringLiteral("开挖");
+            stateText = QStringLiteral("半开挖");
         else if (st == QStringLiteral("1"))
             stateText = QStringLiteral("再生");
         else if (!isOrig)

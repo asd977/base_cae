@@ -286,6 +286,42 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
     TopExp::MapShapes(importedShape, regionType, sourceRegions);
     info.sourceRegionCount = sourceRegions.Extent();
     info.outputRegionCount = sourceRegions.Extent();
+
+    QHash<int, QString> origSolidNames;
+    if (request.dimension == 3 &&
+        QFileInfo::exists(request.inputGeometryPath + QStringLiteral(".shape-index.json")))
+    {
+        const auto indexMap = SmeshShapeIndexMap::load(request.inputGeometryPath);
+        if (indexMap.valid())
+        {
+            origSolidNames = indexMap.solidNames();
+            for (auto it = origSolidNames.cbegin(); it != origSolidNames.cend(); ++it)
+                info.domainData.names.insert(it.key(), it.value());
+        }
+    }
+    auto remapSolidNames = [&]() {
+        if (origSolidNames.isEmpty())
+            return;
+        QMap<int, QString> mapped;
+        for (auto it = origSolidNames.cbegin(); it != origSolidNames.cend(); ++it)
+        {
+            const auto imgs = info.controlImages[3].value(it.key());
+            if (imgs.isEmpty())
+            {
+                mapped.insert(it.key(), it.value());
+            }
+            else
+            {
+                for (int outId : imgs)
+                {
+                    if (outId > 0)
+                        mapped.insert(outId, it.value());
+                }
+            }
+        }
+        if (!mapped.isEmpty())
+            info.domainData.names = mapped;
+    };
     if (request.dimension == 2)
     {
         QVector<int> domains(sourceRegions.Extent(), 0);
@@ -397,6 +433,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             info.sharedInterfaceCount = cache.sharedInterfaceCount;
             info.processed = true;
             info.topologyCacheHit = true;
+            remapSolidNames();
             return true;
         }
     }
@@ -541,6 +578,7 @@ bool prepareConformalGeometry(const SmeshMeshingRequest& request,
             }
         }
     }
+    remapSolidNames();
 
     int tinyEdgeCount = 0;
     int sliverFaceCount = 0;

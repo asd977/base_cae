@@ -86,6 +86,7 @@ constexpr char kActionPreprocessGravityDam[] = "new_gravity_dam";
 constexpr char kActionPreprocessEarthRockfillDam[] = "new_earthrockfill_dam";
 constexpr char kActionPreprocessSlopeTemplate[] = "new_slope_template";
 constexpr char kActionPreprocessCavernTemplate[] = "new_cavern_template";
+constexpr char kActionPreprocessSeepageTemplate[] = "new_seepage_template";
 
 // --- 基本体2D  ---
 constexpr char kActionGeomCreatePlanarRect[] = "geom_planar_rect";
@@ -255,6 +256,7 @@ constexpr char kPagePreprocessGravityDam[] = "gravity_dam";
 constexpr char kPagePreprocessEarthRockfillDam[] = "earthrockfill_dam";
 constexpr char kPagePreprocessSlopeTemplate[] = "slope_template";
 constexpr char kPagePreprocessCavernTemplate[] = "cavern_template";
+constexpr char kPagePreprocessSeepageTemplate[] = "seepage_template";
 constexpr char kPagePreprocessHelix[] = "helix";
 
 constexpr char kPageGeomExtrude[] = "extrude";

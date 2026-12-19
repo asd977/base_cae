@@ -52,6 +52,10 @@ add_executable(SolverDirectoryProtocolChecks SolverDirectoryProtocolChecks.cpp)
 target_link_libraries(SolverDirectoryProtocolChecks PRIVATE Qt6::Core)
 add_test(NAME SolverDirectoryProtocolChecks COMMAND SolverDirectoryProtocolChecks)
 
+add_executable(EmbeddedBarChecks EmbeddedBarChecks.cpp)
+target_link_libraries(EmbeddedBarChecks PRIVATE Qt6::Core)
+add_test(NAME EmbeddedBarChecks COMMAND EmbeddedBarChecks)
+
 add_executable(CaveExcavationProtocolChecks CaveExcavationProtocolChecks.cpp)
 target_include_directories(CaveExcavationProtocolChecks PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(CaveExcavationProtocolChecks PRIVATE Qt6::Core)
@@ -224,6 +228,16 @@ cae_vtk_autoinit(GdalTerrainChecks)
 add_test(NAME GdalTerrainChecks COMMAND GdalTerrainChecks)
 set_tests_properties(GdalTerrainChecks PROPERTIES ENVIRONMENT "PATH=${_smesh_test_path}")
 
+add_executable(TemplateGeometryChecks TemplateGeometryChecks.cpp)
+target_include_directories(TemplateGeometryChecks PRIVATE
+    "${CMAKE_SOURCE_DIR}/core"
+    "${CMAKE_SOURCE_DIR}/interfaces"
+    "${CMAKE_SOURCE_DIR}/plugins/Base_Gemo/builders"
+    "${CMAKE_SOURCE_DIR}/plugins/Base_Gemo/workbench")
+target_link_libraries(TemplateGeometryChecks PRIVATE Base_Gemo core Qt6::Core CAE::OCC)
+add_test(NAME TemplateGeometryChecks COMMAND TemplateGeometryChecks)
+set_tests_properties(TemplateGeometryChecks PROPERTIES TIMEOUT 120 ENVIRONMENT "PATH=${_smesh_test_path}")
+
 add_executable(TerrainDisplayChecks TerrainDisplayChecks.cpp
     ../plugins/Base_Gemo/builders/DxfReader.cpp ../res.qrc)
 target_include_directories(TerrainDisplayChecks PRIVATE "${CMAKE_SOURCE_DIR}/core" "${CMAKE_SOURCE_DIR}/interfaces" "${CMAKE_SOURCE_DIR}/plugins/Base_Gemo/workbench")
@@ -232,6 +246,16 @@ add_dependencies(TerrainDisplayChecks Base_Gemo Base_UiFrame Base_Visualization 
 cae_vtk_autoinit(TerrainDisplayChecks)
 add_test(NAME TerrainDisplayChecks COMMAND TerrainDisplayChecks)
 set_tests_properties(TerrainDisplayChecks PROPERTIES TIMEOUT 180 ENVIRONMENT "PATH=${_smesh_test_path}")
+
+add_executable(CaveBoltRepairChecks CaveBoltRepairChecks.cpp
+    ../plugins/Base_Solver/CaveBoltRepairDialog.cpp ../res.qrc)
+target_include_directories(CaveBoltRepairChecks PRIVATE
+    "${CMAKE_SOURCE_DIR}/core" "${CMAKE_SOURCE_DIR}/interfaces" "${CMAKE_SOURCE_DIR}/plugins/Base_Solver")
+target_link_libraries(CaveBoltRepairChecks PRIVATE core Qt6::Widgets CAE::VTK)
+cae_vtk_autoinit(CaveBoltRepairChecks)
+add_dependencies(CaveBoltRepairChecks Base_UiFrame Base_Visualization Base_ProjectManager Base_Output Base_Mesh)
+add_test(NAME CaveBoltRepairChecks COMMAND CaveBoltRepairChecks)
+set_tests_properties(CaveBoltRepairChecks PROPERTIES TIMEOUT 90 ENVIRONMENT "PATH=${_smesh_test_path};QT_QPA_PLATFORM=windows")
 
 add_executable(MeshGroupingWorkflowChecks MeshGroupingWorkflowChecks.cpp
     ../plugins/Base_Solver/CaveExcavationBodyPage.cpp

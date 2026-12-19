@@ -148,7 +148,8 @@ class GeometryWorkbench : public QObject, public PreProcessingService
     bool discardUnappliedGeometryNode(const QString& uuid);
 
     void newGeometryWidget(const QString& kind, const QString& pageType, const QString& defaultTitle,
-                           const QString& initialSketchTool = QString());
+                           const QString& initialSketchTool = QString(),
+                           int initialPreset = -1);
     void newExtrudeWidget(const QString& profileUuid = QString());
     void newRevolveWidget(const QString& sourceUuid = QString());
     void newSweepWidget(const QString& profileUuid = QString(), const QString& pathUuid = QString());

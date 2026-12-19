@@ -1,6 +1,8 @@
 ﻿#include "MaterialEntryWidget.h"
 
 #include <CustomComboBox.h>
+#include <PublicConstants.h>
+#include <PublicVariables.h>
 
 #include <QAbstractItemView>
 #include <QAbstractScrollArea>
@@ -493,6 +495,21 @@ QColor blendColor(const QColor& base, const QColor& accent, qreal accentWeight)
                             base.blueF() * (1.0 - w) + accent.blueF() * w);
 }
 
+double permeabilityDisplayFactor(const QString& unit)
+{
+    if (unit == QStringLiteral("m/s")) return 1.0e-7;
+    if (unit == QStringLiteral("cm/s")) return 1.0e-5;
+    return 1.0;
+}
+
+QString permeabilityText(const QString& text, double factor)
+{
+    if (factor == 1.0) return text;
+    bool ok = false;
+    const double value = text.toDouble(&ok);
+    return ok && std::isfinite(value) ? QString::number(value * factor, 'g', 15) : text;
+}
+
 QDoubleValidator* createMaterialNumberValidator(QObject* parent)
 {
     auto* validator = new QDoubleValidator(parent);
@@ -879,6 +896,12 @@ MaterialEntryWidget::~MaterialEntryWidget()
 void MaterialEntryWidget::beforeLoad()
 {
     m_beforeUnloadHandled = false;
+    if (m_seepageCombo && m_seepageCombo->currentData().toString() == QStringLiteral("jk_corewall_anisotropic_seepage"))
+    {
+        const bool planar = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt() == 2;
+        if (planar == m_seepageValueEdits.contains(QStringLiteral("渗透系数Kz(Lu)")))
+            rebuildSeepageFields(lookupEntry());
+    }
     m_viewPickEnabled = false;
     if (m_viewPickCheck && m_viewPickCheck->isChecked())
     {
@@ -1265,7 +1288,9 @@ void MaterialEntryWidget::onSeepageValueEdited(const QString& text)
         return;
 
     const QString column = lineEdit->property("columnName").toString();
-    entry->seepageProperties.insert(column, text);
+    const bool permeability = column.startsWith(QStringLiteral("渗透系数K"));
+    entry->seepageProperties.insert(column, permeability
+        ? permeabilityText(text, 1.0 / permeabilityDisplayFactor(entry->permeabilityUnit)) : text);
     m_materialManager->notifyEntryUpdated(m_entryId, false);
 }
 
@@ -1298,14 +1323,34 @@ void MaterialEntryWidget::rebuildSeepageFields(MaterialEntry* entry)
             break;
         }
     }
-    if (m_seepageFieldsWidget && m_advancedLayout)
-        m_advancedLayout->setRowVisible(m_seepageFieldsWidget, selectedSeepageModel != nullptr);
+    auto* parentForm = m_modelKey == QStringLiteral("darcy_seepage") ? m_basicLayout : m_advancedLayout;
+    if (m_seepageFieldsWidget && parentForm)
+        parentForm->setRowVisible(m_seepageFieldsWidget, selectedSeepageModel != nullptr);
     if (!selectedSeepageModel)
         return;
 
+    auto* units = new QComboBox(m_seepageFieldsWidget);
+    units->setObjectName(QStringLiteral("permeabilityUnit"));
+    units->addItems({QStringLiteral("Lu"), QStringLiteral("cm/s"), QStringLiteral("m/s")});
+    units->setCurrentText(entry->permeabilityUnit);
+    units->setToolTip(QStringLiteral("按工程约定换算 1 Lu = 1×10⁻⁵ cm/s = 1×10⁻⁷ m/s"));
+    m_seepageFieldsLayout->addRow(QStringLiteral("渗透系数单位"), units);
+    connect(units, &QComboBox::currentTextChanged, this, [this](const QString& unit) {
+        auto* current = lookupEntry();
+        if (!current || m_isUpdating) return;
+        current->permeabilityUnit = unit;
+        for (auto it = m_seepageValueEdits.cbegin(); it != m_seepageValueEdits.cend(); ++it)
+            if (it.key().startsWith(QStringLiteral("渗透系数K")))
+                it.value()->setText(permeabilityText(current->seepageProperties.value(it.key()),
+                                                     permeabilityDisplayFactor(unit)));
+        m_materialManager->notifyEntryUpdated(m_entryId, false);
+    });
+
+    const bool planar = PublicVariables::instance().get(PublicConstants::kMeshDimension).toInt() == 2;
     for (int columnIndex = 0; columnIndex < selectedSeepageModel->columns.size(); ++columnIndex)
     {
         const QString& column = selectedSeepageModel->columns.at(columnIndex);
+        if (planar && column == QStringLiteral("渗透系数Kz(Lu)")) continue;
         if (MaterialManager::isAutoNumberColumn(column))
         {
             continue;
@@ -1317,6 +1362,10 @@ void MaterialEntryWidget::rebuildSeepageFields(MaterialEntry* entry)
             entry->seepageProperties.value(
                 column, defaultMaterialPropertyValue(selectedSeepageModel->key, column)),
             this);
+        const bool permeability = column.startsWith(QStringLiteral("渗透系数K"));
+        if (permeability)
+            seepageValueEdit->setText(permeabilityText(seepageValueEdit->text(),
+                                                       permeabilityDisplayFactor(entry->permeabilityUnit)));
         seepageValueEdit->setMinimumWidth(10);
         seepageValueEdit->setValidator(createMaterialNumberValidator(seepageValueEdit));
         seepageValueEdit->setProperty("columnName", column);
@@ -1330,7 +1379,7 @@ void MaterialEntryWidget::rebuildSeepageFields(MaterialEntry* entry)
         const QString toolTip = parameterHelpText(selectedSeepageModel->key, column);
         seepageValueEdit->setToolTip(toolTip);
         QWidget* fieldWidget =
-            createParameterFieldWidget(seepageValueEdit, unit, m_seepageFieldsWidget);
+            createParameterFieldWidget(seepageValueEdit, permeability ? QString() : unit, m_seepageFieldsWidget);
         m_seepageFieldsLayout->addRow(
             createParameterLabel(label, toolTip, m_seepageFieldsWidget), fieldWidget);
         m_seepageValueEdits.insert(column, seepageValueEdit);
@@ -1874,14 +1923,19 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
         {
             auto* optionBox = new QComboBox(targetParent);
             optionBox->setObjectName(QStringLiteral("excavationStateCombo"));
-            // 与求解器 LXCONMAT (CAE07.f90) 一致：仅识别 0 原岩、-1 开挖/半开挖、1 再生材料。
+            // 普通围岩参与开挖时由导出编译器自动派生开挖材料，日常仅展示“普通围岩 / 再生材料”；
+            // 旧工程中保留的半开挖岩类（-1）在加载时动态兼容显示，确保老算例不丢失参数。
             optionBox->addItem(QStringLiteral("普通围岩（原岩）"), QStringLiteral("0"));
-            optionBox->addItem(QStringLiteral("开挖岩类（开挖/半开挖）"), QStringLiteral("-1"));
-            optionBox->addItem(QStringLiteral("再生材料（衬砌/回填）"), QStringLiteral("1"));
+            optionBox->addItem(QStringLiteral("再生材料（衬砌/吊车梁）"), QStringLiteral("1"));
             const QString storedValue = entry->properties.value(column).trimmed();
-            int optionIndex = optionBox->findData(storedValue.isEmpty() ? QStringLiteral("0")
-                                                                        : storedValue);
-            if (optionIndex < 0 && !storedValue.isEmpty())
+            const QString effectiveValue = storedValue.isEmpty() ? QStringLiteral("0") : storedValue;
+            int optionIndex = optionBox->findData(effectiveValue);
+            if (optionIndex < 0 && effectiveValue == QStringLiteral("-1"))
+            {
+                optionBox->addItem(QStringLiteral("半开挖岩类（二维部分释放）"), QStringLiteral("-1"));
+                optionIndex = optionBox->count() - 1;
+            }
+            else if (optionIndex < 0 && !storedValue.isEmpty())
             {
                 optionBox->addItem(QStringLiteral("原工程设置（%1，求解器不识别）").arg(storedValue),
                                    storedValue);
@@ -1890,17 +1944,17 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
             optionBox->setCurrentIndex(optionIndex >= 0 ? optionIndex : 0);
             optionBox->setProperty("columnName", column);
             optionBox->setToolTip(
-                QStringLiteral("求解器开挖计算仅识别：普通围岩（0）、开挖岩类（-1）与再生材料（1）。"));
+                QStringLiteral("普通围岩参与开挖时将由系统自动识别；衬砌、吊车梁等后浇混凝土请设为「再生材料」。"));
             connect(optionBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                     &MaterialEntryWidget::onOptionValueChanged);
             targetLayout->addRow(QStringLiteral("开挖状态"), optionBox);
 
-            // 紧随“开挖状态”提供母岩材料下拉选择（仅开挖/再生状态可见）
+            // 紧随“开挖状态”提供母岩材料下拉选择（仅再生/半开挖状态可见）
             m_motherRockCombo = new QComboBox(targetParent);
             m_motherRockCombo->setObjectName(QStringLiteral("motherRockCombo"));
             m_motherRockCombo->setProperty("columnName", QStringLiteral("母岩材料编号"));
             m_motherRockCombo->setToolTip(
-                QStringLiteral("指定该开挖或再生材料在开挖前对应的原始母岩，用于初始地应力替换与模型树分组。"));
+                QStringLiteral("指定该再生或半开挖材料在开挖前对应的原始母岩，用于初始地应力替换与模型树分组。"));
             refreshMotherRockOptions();
             connect(m_motherRockCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                     &MaterialEntryWidget::onOptionValueChanged);
@@ -2200,10 +2254,19 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     // ===== 附加渗流 / 流变模型属于专业扩展，统一放在“高级参数” =====
     m_advancedLayout->addRow(createSubsectionLabel(QStringLiteral("附加模型"), advancedPage));
 
-    m_seepageCombo = new CustomComboBox(advancedPage);
+    const bool darcy = model->key == QStringLiteral("darcy_seepage");
+    auto* seepageForm = darcy ? m_basicLayout : m_advancedLayout;
+    auto* seepagePage = darcy ? basicPage : advancedPage;
+    if (darcy)
+    {
+        basicGroup->setTitle(QStringLiteral("达西渗流参数"));
+        basicGroup->setToolTip(QStringLiteral("适用于独立渗流计算"));
+        advancedGroup->hide();
+    }
+    m_seepageCombo = new CustomComboBox(seepagePage);
     m_seepageCombo->setMinimumWidth(10);
     m_seepageCombo->setToolTip(QStringLiteral("选择附加渗流模型；选中后可调整下方渗流参数。"));
-    m_seepageCombo->addItem(QStringLiteral("无"), QString());
+    if (!darcy) m_seepageCombo->addItem(QStringLiteral("无"), QString());
     const auto& seepageModels = m_materialManager->seepageModels();
     for (const auto& seepageModel : seepageModels)
     {
@@ -2217,13 +2280,13 @@ void MaterialEntryWidget::rebuildForm(MaterialModel* model, MaterialEntry* entry
     m_seepageCombo->setCurrentIndex(seepageIndex >= 0 ? seepageIndex : 0);
     connect(m_seepageCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MaterialEntryWidget::onSeepageModelChanged);
-    m_advancedLayout->addRow(QStringLiteral("渗流模型"), m_seepageCombo);
+    seepageForm->addRow(QStringLiteral("渗流模型"), m_seepageCombo);
 
-    m_seepageFieldsWidget = new QWidget(advancedPage);
+    m_seepageFieldsWidget = new QWidget(seepagePage);
     m_seepageFieldsLayout = new QFormLayout(m_seepageFieldsWidget);
     configureParameterFormLayout(m_seepageFieldsLayout);
     m_seepageFieldsLayout->setContentsMargins(16, 2, 0, 6);
-    m_advancedLayout->addRow(m_seepageFieldsWidget);
+    seepageForm->addRow(m_seepageFieldsWidget);
     rebuildSeepageFields(entry);
 
     m_creepCombo = new CustomComboBox(advancedPage);

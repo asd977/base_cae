@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QDoubleValidator>
+#include <QIntValidator>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QFormLayout>
@@ -59,7 +60,7 @@ void sizeEditor(QWidget* widget)
         QStyleOptionComboBox option;option.initFrom(combo);option.rect=combo->rect();
         const int arrow=combo->style()->subControlRect(QStyle::CC_ComboBox,&option,QStyle::SC_ComboBoxArrow,combo).width();
         width=fm.horizontalAdvance(QStringLiteral("参数选项 / 0000"))+fm.height()+arrow;
-    } else if(auto* editor=qobject_cast<QLineEdit*>(widget);editor && qobject_cast<const QDoubleValidator*>(editor->validator())) {
+    } else if(auto* editor=qobject_cast<QLineEdit*>(widget);editor && (qobject_cast<const QDoubleValidator*>(editor->validator()) || qobject_cast<const QIntValidator*>(editor->validator()))) {
         const int frame=widget->style()->pixelMetric(QStyle::PM_DefaultFrameWidth,nullptr,widget);
         width=std::max(fm.horizontalAdvance(QStringLiteral("-0.000000")),fm.horizontalAdvance(editor->text()))+fm.height()+2*frame;
     }

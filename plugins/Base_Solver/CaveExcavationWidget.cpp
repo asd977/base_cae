@@ -115,6 +115,11 @@ void CaveExcavationWidget::ensureOverviewPanel()
     m_btnClearHighlight = clearBtn;
     topBar->addWidget(clearBtn);
 
+    auto* checkBolts = new QPushButton(QStringLiteral("锚杆检查与修复"), panel);
+    checkBolts->setObjectName(QStringLiteral("btnCheckCaveBolts"));
+    connect(checkBolts, &QPushButton::clicked, this, &CaveExcavationWidget::boltCheckRequested);
+    topBar->addWidget(checkBolts);
+
     auto* refreshBtn = new QPushButton(QStringLiteral("刷新"), panel);
     refreshBtn->setObjectName(QStringLiteral("btnRefreshCaveOverview"));
     refreshBtn->setMinimumHeight(24);

@@ -1,17 +1,26 @@
 #include <CompactDoubleSpinBox.h>
 #include "MeshQualityCheckWidget.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPainter>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
+#include <QTableWidget>
+#include <QTableWidgetItem>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -32,7 +41,8 @@ const QStringList& qualityCaseNames()
         QStringLiteral("计算范围检查"), QStringLiteral("土坝计算层检查"),
         QStringLiteral("单元节点排序检查"), QStringLiteral("雅可比求逆检查"),
         QStringLiteral("夹层单元厚度检查"), QStringLiteral("单元长细比检查"),
-        QStringLiteral("土坝悬空填筑单元检查"), QStringLiteral("材料参数合理性检查")};
+        QStringLiteral("土坝悬空填筑单元检查"), QStringLiteral("材料参数合理性检查"),
+        QStringLiteral("内部不共形面检查")};
     return names;
 }
 
@@ -46,6 +56,20 @@ QDoubleSpinBox* createDoubleSpin(QWidget* parent,
     spin->setDecimals(decimals);
     spin->setKeyboardTracking(false);
     return spin;
+}
+
+QIcon makeColorSwatchIcon(const QColor& color)
+{
+    if (!color.isValid())
+        return QIcon();
+    QPixmap pix(12, 12);
+    pix.fill(Qt::transparent);
+    QPainter p(&pix);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(color.darker(130));
+    p.setBrush(color);
+    p.drawRoundedRect(QRectF(1.0, 1.0, 10.0, 10.0), 2.5, 2.5);
+    return QIcon(pix);
 }
 
 } // namespace
@@ -80,20 +104,20 @@ MeshQualityCheckWidget::MeshQualityCheckWidget(QWidget* parent)
     mainLayout->addWidget(m_meshSummary);
 
     auto* basicGroup = new QGroupBox(QStringLiteral("检查内容"), content);
-    auto* basicForm = new QFormLayout(basicGroup);
-    basicForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_basicForm = new QFormLayout(basicGroup);
+    m_basicForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
     m_checkCase = new QComboBox(basicGroup);
     const auto& names = qualityCaseNames();
     for (int i = 0; i < names.size(); ++i)
         m_checkCase->addItem(QStringLiteral("%1：%2").arg(i).arg(names.at(i)), i);
-    basicForm->addRow(QStringLiteral("检查项目"), m_checkCase);
+    m_basicForm->addRow(QStringLiteral("检查项目"), m_checkCase);
 
     m_expectedObject = new QComboBox(basicGroup);
     m_expectedObject->addItem(QStringLiteral("洞室"), 6);
     m_expectedObject->addItem(QStringLiteral("均质坝"), 8);
     m_expectedObject->addItem(QStringLiteral("边坡"), 7);
-    basicForm->addRow(QStringLiteral("研究对象"), m_expectedObject);
+    m_basicForm->addRow(QStringLiteral("研究对象"), m_expectedObject);
     mainLayout->addWidget(basicGroup);
 
     m_handlingGroup = new QGroupBox(QStringLiteral("异常处理"), content);
@@ -166,8 +190,66 @@ MeshQualityCheckWidget::MeshQualityCheckWidget(QWidget* parent)
     m_status->setWordWrap(true);
     mainLayout->addWidget(m_status);
 
+    m_nonConformingGroup = new QGroupBox(QStringLiteral("不共形与拓扑明细"), content);
+    m_nonConformingGroup->setObjectName(QStringLiteral("nonConformingBreakdownGroup"));
+    auto* ncLayout = new QVBoxLayout(m_nonConformingGroup);
+    ncLayout->setContentsMargins(10, 10, 10, 10);
+    ncLayout->setSpacing(8);
+
+    m_nonConformingOverview = new QLabel(m_nonConformingGroup);
+    m_nonConformingOverview->setObjectName(QStringLiteral("nonConformingOverviewLabel"));
+    m_nonConformingOverview->setWordWrap(true);
+    ncLayout->addWidget(m_nonConformingOverview);
+
+    m_nonConformingTable = new QTableWidget(0, 3, m_nonConformingGroup);
+    m_nonConformingTable->setObjectName(QStringLiteral("nonConformingBreakdownTable"));
+    m_nonConformingTable->setHorizontalHeaderLabels(
+        {QStringLiteral("类别"), QStringLiteral("等级"), QStringLiteral("统计")});
+    m_nonConformingTable->verticalHeader()->setVisible(false);
+    m_nonConformingTable->verticalHeader()->setDefaultSectionSize(26);
+    m_nonConformingTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_nonConformingTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_nonConformingTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_nonConformingTable->setAlternatingRowColors(true);
+    m_nonConformingTable->setWordWrap(false);
+    m_nonConformingTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_nonConformingTable->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_nonConformingTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_nonConformingTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_nonConformingTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    m_nonConformingTable->horizontalHeader()->setStretchLastSection(false);
+    ncLayout->addWidget(m_nonConformingTable);
+
+    m_nonConformingDetail = new QLabel(m_nonConformingGroup);
+    m_nonConformingDetail->setObjectName(QStringLiteral("nonConformingDetailLabel"));
+    m_nonConformingDetail->setWordWrap(true);
+    ncLayout->addWidget(m_nonConformingDetail);
+
+    auto* ncActionRow = new QHBoxLayout();
+    ncActionRow->setContentsMargins(0, 0, 0, 0);
+    ncActionRow->setSpacing(8);
+    ncActionRow->addStretch(1);
+    m_locateDefectButton = new QPushButton(QStringLiteral("定位选中"), m_nonConformingGroup);
+    m_locateDefectButton->setObjectName(QStringLiteral("locateNonConformingButton"));
+    m_locateDefectButton->setEnabled(false);
+    ncActionRow->addWidget(m_locateDefectButton);
+    ncLayout->addLayout(ncActionRow);
+
+    m_nonConformingGroup->setVisible(false);
+    mainLayout->addWidget(m_nonConformingGroup);
+
+    auto* actionRow = new QHBoxLayout();
+    actionRow->setContentsMargins(0, 0, 0, 0);
+    actionRow->setSpacing(8);
+    actionRow->addStretch(1);
+
+    m_clearHighlightButton = new QPushButton(QStringLiteral("清除高亮"), content);
+    m_clearHighlightButton->setVisible(false);
+    actionRow->addWidget(m_clearHighlightButton);
+
     m_startButton = new QPushButton(QStringLiteral("开始检查"), content);
-    mainLayout->addWidget(m_startButton, 0, Qt::AlignRight);
+    actionRow->addWidget(m_startButton);
+    mainLayout->addLayout(actionRow);
     mainLayout->addStretch(1);
     scroll->setWidget(content);
 
@@ -175,6 +257,31 @@ MeshQualityCheckWidget::MeshQualityCheckWidget(QWidget* parent)
             this, [this]() { updateVisibleRows(); });
     connect(m_boundaryHandling, &QComboBox::currentIndexChanged,
             this, [this]() { updateVisibleRows(); });
+    connect(m_clearHighlightButton, &QPushButton::clicked,
+            this, &MeshQualityCheckWidget::clearHighlightRequested);
+    connect(m_nonConformingTable, &QTableWidget::currentCellChanged,
+            this, [this](int currentRow, int, int, int) {
+                Q_UNUSED(currentRow);
+                updateSelectedNonConformingDetail();
+                emit nonConformingCategorySelected(currentSelectedCategoryKey());
+            });
+    connect(m_nonConformingTable, &QTableWidget::cellDoubleClicked,
+            this, [this](int row, int) {
+                if (row >= 0 && row < m_nonConformingItems.size() &&
+                    m_nonConformingItems[row].hasItems)
+                {
+                    emit locateNonConformingCategoryRequested(m_nonConformingItems[row].key);
+                }
+            });
+    connect(m_locateDefectButton, &QPushButton::clicked, this, [this]() {
+        const QString key = currentSelectedCategoryKey();
+        const int row = m_nonConformingTable ? m_nonConformingTable->currentRow() : -1;
+        if (row >= 0 && row < m_nonConformingItems.size() &&
+            m_nonConformingItems[row].hasItems)
+        {
+            emit locateNonConformingCategoryRequested(key);
+        }
+    });
     connect(m_startButton, &QPushButton::clicked, this, [this]() {
         if (m_running)
             emit stopRequested();
@@ -282,6 +389,135 @@ void MeshQualityCheckWidget::setStatus(const QString& text, bool isError)
     m_status->setText(text);
 }
 
+void MeshQualityCheckWidget::setHasHighlight(bool hasHighlight)
+{
+    if (m_clearHighlightButton)
+        m_clearHighlightButton->setVisible(hasHighlight);
+}
+
+void MeshQualityCheckWidget::setNonConformingBreakdown(
+    const QString& overviewText,
+    const QVector<MeshNonConformingDisplayItem>& items)
+{
+    m_nonConformingItems = items;
+    if (!m_nonConformingGroup || !m_nonConformingTable)
+        return;
+
+    m_nonConformingOverview->setText(overviewText);
+    {
+        const QSignalBlocker blocker(m_nonConformingTable);
+        m_nonConformingTable->clearContents();
+        m_nonConformingTable->setRowCount(items.size());
+
+        for (int row = 0; row < items.size(); ++row)
+        {
+            const auto& item = items[row];
+
+            auto* labelItem = new QTableWidgetItem(item.label);
+            if (item.swatchColor.isValid())
+                labelItem->setIcon(makeColorSwatchIcon(item.swatchColor));
+            labelItem->setToolTip(item.detailText);
+
+            auto* sevItem = new QTableWidgetItem(item.severityText);
+            sevItem->setTextAlignment(Qt::AlignCenter);
+            QFont sevFont = sevItem->font();
+            if (item.severityLevel >= 3)
+            {
+                sevFont.setBold(true);
+                sevItem->setForeground(QColor(QStringLiteral("#c92a2a")));
+            }
+            else if (item.severityLevel == 2)
+            {
+                sevFont.setBold(true);
+                sevItem->setForeground(QColor(QStringLiteral("#d9480f")));
+            }
+            else if (item.severityLevel == 1)
+            {
+                sevItem->setForeground(QColor(QStringLiteral("#8a6d1d")));
+            }
+            else
+            {
+                sevItem->setForeground(QColor(QStringLiteral("#6c757d")));
+            }
+            sevItem->setFont(sevFont);
+
+            auto* countItem = new QTableWidgetItem(item.countSummary);
+            countItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            if (!item.hasItems)
+            {
+                const QColor muted(QStringLiteral("#7a869a"));
+                labelItem->setForeground(muted);
+                countItem->setForeground(muted);
+            }
+
+            m_nonConformingTable->setItem(row, 0, labelItem);
+            m_nonConformingTable->setItem(row, 1, sevItem);
+            m_nonConformingTable->setItem(row, 2, countItem);
+        }
+
+        const int headerH = m_nonConformingTable->horizontalHeader()->height();
+        const int rowH = m_nonConformingTable->verticalHeader()->defaultSectionSize();
+        const int frame = m_nonConformingTable->frameWidth() * 2;
+        m_nonConformingTable->setFixedHeight(
+            std::max(headerH, 26) + rowH * items.size() + frame + 2);
+
+        if (!items.isEmpty())
+            m_nonConformingTable->selectRow(0);
+    }
+
+    updateSelectedNonConformingDetail();
+    const bool isLocalNonConforming =
+        (m_checkCase && m_checkCase->currentData().toInt() == kNonConformingCheckCase);
+    m_nonConformingGroup->setVisible(isLocalNonConforming && !items.isEmpty());
+}
+
+void MeshQualityCheckWidget::clearNonConformingBreakdown()
+{
+    m_nonConformingItems.clear();
+    if (m_nonConformingTable)
+    {
+        const QSignalBlocker blocker(m_nonConformingTable);
+        m_nonConformingTable->clearContents();
+        m_nonConformingTable->setRowCount(0);
+    }
+    if (m_nonConformingOverview)
+        m_nonConformingOverview->clear();
+    if (m_nonConformingDetail)
+        m_nonConformingDetail->clear();
+    if (m_locateDefectButton)
+        m_locateDefectButton->setEnabled(false);
+    if (m_nonConformingGroup)
+        m_nonConformingGroup->setVisible(false);
+}
+
+QString MeshQualityCheckWidget::currentSelectedCategoryKey() const
+{
+    if (!m_nonConformingTable)
+        return QString();
+    const int row = m_nonConformingTable->currentRow();
+    if (row < 0 || row >= m_nonConformingItems.size())
+        return QString();
+    return m_nonConformingItems[row].key;
+}
+
+void MeshQualityCheckWidget::updateSelectedNonConformingDetail()
+{
+    const int row = m_nonConformingTable ? m_nonConformingTable->currentRow() : -1;
+    if (row < 0 || row >= m_nonConformingItems.size())
+    {
+        if (m_nonConformingDetail)
+            m_nonConformingDetail->clear();
+        if (m_locateDefectButton)
+            m_locateDefectButton->setEnabled(false);
+        return;
+    }
+    const auto& item = m_nonConformingItems[row];
+    if (m_nonConformingDetail)
+        m_nonConformingDetail->setText(item.detailText);
+    if (m_locateDefectButton)
+        m_locateDefectButton->setEnabled(item.hasItems);
+}
+
 QJsonObject MeshQualityCheckWidget::saveJson()
 {
     const MeshQualityCheckOptions value = options();
@@ -349,9 +585,12 @@ void MeshQualityCheckWidget::beforeUnload()
 void MeshQualityCheckWidget::updateVisibleRows()
 {
     const int selectedCase = m_checkCase->currentData().toInt();
+    const bool isLocalNonConforming = (selectedCase == kNonConformingCheckCase);
     const auto applies = [selectedCase](int caseNumber) {
         return selectedCase == 0 || selectedCase == caseNumber;
     };
+    if (m_basicForm)
+        m_basicForm->setRowVisible(m_expectedObject, !isLocalNonConforming);
     m_handlingForm->setRowVisible(m_objectHandling, applies(1));
     m_handlingForm->setRowVisible(m_verticalHandling, applies(2));
     m_handlingForm->setRowVisible(m_attributeHandling, applies(7));
@@ -365,9 +604,13 @@ void MeshQualityCheckWidget::updateVisibleRows()
     m_parameterForm->setRowVisible(m_jacobianTolerance, applies(15));
     m_parameterForm->setRowVisible(m_jacobianStart, applies(15));
     m_parameterForm->setRowVisible(m_aspectRatio, applies(17));
-    m_handlingGroup->setVisible(applies(1) || applies(2) || applies(7)
-                                || applies(11) || applies(12));
-    m_parameterGroup->setVisible(applies(11) || applies(12) || applies(15) || applies(17));
+    m_handlingGroup->setVisible(!isLocalNonConforming &&
+                                (applies(1) || applies(2) || applies(7)
+                                 || applies(11) || applies(12)));
+    m_parameterGroup->setVisible(!isLocalNonConforming &&
+                                 (applies(11) || applies(12) || applies(15) || applies(17)));
+    if (m_nonConformingGroup)
+        m_nonConformingGroup->setVisible(isLocalNonConforming && !m_nonConformingItems.isEmpty());
 }
 
 void MeshQualityCheckWidget::updateAutomaticParameters()

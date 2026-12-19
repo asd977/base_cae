@@ -2,6 +2,7 @@
 #define MATERIALMANAGERSERVICE_H
 
 #include <QString>
+#include <QHash>
 #include <QMap>
 #include <QSet>
 #include <QVector>
@@ -20,6 +21,13 @@ struct RockMaterialInfo
     int motherMatype = 0;    // CONMAT(:,84)
     double modulusGpa = 0.0;
     double densityKgPerM3 = 0.0;
+};
+
+struct BarMaterialOption
+{
+    QString entryId;
+    QString name;
+    int canonicalMatype = 0; // 0 表示尚未绑定到任何 MATYPE
 };
 
 struct MaterialManagerService
@@ -41,7 +49,7 @@ struct MaterialManagerService
     virtual void setMaterialTransitions(const QVector<QPair<int, int>>& transitions) = 0;
     // 工况级静力->动力材料关系只作为本次 IMAT.DAT 生成参数传入，
     // 不写回材料库，也不随工程保存。key=动力材料编号，value=静力材料编号。
-    virtual bool generateIMATFile(const QMap<int, int>& damDynamicSourceMappings = {}) = 0;
+    virtual bool generateIMATFile(const QMap<int, int>& damDynamicSourceMappings = {}, bool seepageOnly = false) = 0;
     virtual bool hasConfiguredMaterials() const = 0;
     virtual QMap<int, QString> assignedMaterialLabels() const = 0;
     virtual QMap<int, QString> calculationMaterialLabels() const = 0;
@@ -71,6 +79,8 @@ struct MaterialManagerService
         return QString();
     }
     virtual QMap<int, RockMaterialInfo> rockMaterialInfos() const { return {}; }
+    virtual QVector<BarMaterialOption> barMaterialOptions() const { return {}; }
+    virtual QHash<int, int> consolidatedSolverMatypeMap() const { return {}; }
     virtual void focusMaterialEntry(const QString& entryId) { Q_UNUSED(entryId); }
 };
 

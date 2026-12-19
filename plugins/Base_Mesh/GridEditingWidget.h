@@ -99,6 +99,8 @@ class GridEditingWidget : public BasePage
     void updateMaterialFilterLabels();
 
     void updateContextPresentation();
+    void syncEdgeCheckBoxFromViewport();
+    void applyEdgeVisibility(bool visible);
     void applyColorMode();
     void applyScalarColor(vtkMapper* mapper,
                           vtkDataSet* dataSet,

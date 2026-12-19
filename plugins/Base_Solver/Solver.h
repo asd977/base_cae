@@ -71,7 +71,8 @@ class Solver : public QObject, public SolverService
     void initTreeMenu();
     void setupNodeRole(ProjectNode* node, const QString& kind) const;
     void connectCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const;
-    void refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode) const;
+    void refreshCaveOverview(CaveExcavationWidget* page, ProjectNode* analysisNode,
+                             bool inspectBolts = false) const;
     void highlightCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const;
     void focusCaveStageIn3D(ProjectNode* analysisNode, int stageIndex) const;
     void setCaveOverviewHideSurroundingRock(ProjectNode* analysisNode, bool hide) const;
@@ -199,6 +200,16 @@ class Solver : public QObject, public SolverService
     bool m_batchDispatching{false};
     mutable QPointer<CaveExcavationWidget> m_activeCaveOverviewPage;
     mutable QString m_activeCaveOverviewUuid;
+    struct BoltCheckCache
+    {
+        QPointer<CaveExcavationWidget> page;
+        vtkMTimeType gridTime = 0;
+        int endStage = 0;
+        QVector<QVector<int>> excavation;
+        QSet<int> inactiveMaterials;
+        QMap<int, int> conflicts;
+    };
+    mutable BoltCheckCache m_boltCheck;
     mutable QPointer<QTreeWidget> m_observedTree;
     struct CaveOverviewContextBackup
     {

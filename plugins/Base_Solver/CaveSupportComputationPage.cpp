@@ -32,6 +32,7 @@
 #include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -202,25 +203,28 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
     m_ifWaveCombo->addItem(QStringLiteral("不启用"), QStringLiteral("0"));
     m_ifWaveCombo->addItem(QStringLiteral("启用地震时程分析"), QStringLiteral("1"));
 
-    auto bindTaskCheck = [this](QCheckBox* check, QComboBox* combo)
+    auto onTaskUiChanged = [this]()
     {
-        if (!check || !combo)
+        if (m_isUpdatingUi)
             return;
-        connect(check, &QCheckBox::toggled, this,
-                [this, combo](bool checked)
-                {
-                    if (m_isUpdatingUi)
-                        return;
-                    const int idx = combo->findData(checked ? QStringLiteral("1")
-                                                            : QStringLiteral("0"));
-                    if (idx >= 0 && combo->currentIndex() != idx)
-                        combo->setCurrentIndex(idx);
-                });
+        applyExcavationTaskControlsToCombos();
     };
-    bindTaskCheck(ui->chkIfEall, m_ifEallCombo);
-    bindTaskCheck(ui->chkIfJall, m_ifJallCombo);
-    bindTaskCheck(ui->chkIfE1toa, m_ifE1toaCombo);
-    bindTaskCheck(ui->chkIfJ1toa, m_ifJ1toaCombo);
+    connect(ui->radioExcavationStaged, &QRadioButton::toggled, this,
+            [onTaskUiChanged](bool checked)
+            {
+                if (checked)
+                    onTaskUiChanged();
+            });
+    connect(ui->radioExcavationOnce, &QRadioButton::toggled, this,
+            [onTaskUiChanged](bool checked)
+            {
+                if (checked)
+                    onTaskUiChanged();
+            });
+    connect(ui->chkTaskUnreinforced, &QCheckBox::toggled, this,
+            [onTaskUiChanged](bool) { onTaskUiChanged(); });
+    connect(ui->chkTaskReinforced, &QCheckBox::toggled, this,
+            [onTaskUiChanged](bool) { onTaskUiChanged(); });
     connect(ui->checkCreepSchedule, &QCheckBox::toggled, this,
             [this](bool)
             {
@@ -316,6 +320,26 @@ CaveSupportComputationPage::CaveSupportComputationPage(QWidget* parent)
 
 void CaveSupportComputationPage::setupBusinessUi()
 {
+    m_excavationEndCombo = new QComboBox(ui->groupAnalysisType);
+    m_excavationEndCombo->setObjectName(QStringLiteral("comboExcavationEndStage"));
+    m_excavationEndCombo->setToolTip(
+        QStringLiteral("指定本次计算的终止开挖级（IEXCA_END）；默认全部开挖至末级。"));
+    if (ui->formLayoutAnalysisType)
+        ui->formLayoutAnalysisType->addRow(QStringLiteral("计算开挖范围"), m_excavationEndCombo);
+    connect(m_excavationEndCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int)
+            {
+                if (m_isUpdatingUi || !m_excavationEndCombo)
+                    return;
+                m_excavationEndStage = qMax(0, m_excavationEndCombo->currentData().toInt());
+                m_caseData.iexcaSta = QStringLiteral("-1");
+                m_caseData.iexcaEnd = QString::number(-excavationEndStage());
+                if (m_iexcaStaEdit)
+                    m_iexcaStaEdit->setText(m_caseData.iexcaSta);
+                if (m_iexcaEndEdit)
+                    m_iexcaEndEdit->setText(m_caseData.iexcaEnd);
+            });
+
     m_btnAutoStageFromLayer = new QPushButton(QStringLiteral("按网格分层生成开挖级"), ui->groupAnalysisType);
     m_btnAutoStageFromLayer->setObjectName(QStringLiteral("btnAutoStageFromLayer"));
     m_btnAutoStageFromLayer->setToolTip(
@@ -642,19 +666,82 @@ void CaveSupportComputationPage::hideInternalControls()
     ui->line7Edit->setText(QStringLiteral("0.0"));
 }
 
+bool CaveSupportComputationPage::isStagedExcavationMode() const
+{
+    return !ui->radioExcavationOnce || !ui->radioExcavationOnce->isChecked();
+}
+
+void CaveSupportComputationPage::applyExcavationTaskControlsToCombos()
+{
+    const bool staged = isStagedExcavationMode();
+    const bool unreinf = ui->chkTaskUnreinforced && ui->chkTaskUnreinforced->isChecked();
+    const bool reinf = ui->chkTaskReinforced && ui->chkTaskReinforced->isChecked();
+
+    auto setFlag = [](QComboBox* combo, bool on)
+    {
+        if (!combo)
+            return;
+        const QSignalBlocker blocker(combo);
+        const int idx = combo->findData(on ? QStringLiteral("1") : QStringLiteral("0"));
+        if (idx >= 0)
+            combo->setCurrentIndex(idx);
+    };
+
+    // 开挖方式（逐级开挖 / 一次成洞）互斥，彻底避免同轮求解中 TASK 2 覆写 TASK 4 的 LOAD_JA1。
+    setFlag(m_ifEallCombo, !staged && unreinf);
+    setFlag(m_ifJallCombo, !staged && reinf);
+    setFlag(m_ifE1toaCombo, staged && unreinf);
+    setFlag(m_ifJ1toaCombo, staged && reinf);
+
+    updateStaticDependenciesUi();
+    if (m_craneBeamEnabledCheck && m_craneBeamEnabledCheck->isChecked())
+        emit craneBeamEnabledChanged(craneBeamEnabled());
+}
+
 void CaveSupportComputationPage::syncTaskCheckboxesFromCombos()
 {
-    auto syncOne = [](QCheckBox* check, QComboBox* combo)
+    const bool eAll = m_ifEallCombo && m_ifEallCombo->currentData().toString() == QStringLiteral("1");
+    const bool jAll = m_ifJallCombo && m_ifJallCombo->currentData().toString() == QStringLiteral("1");
+    const bool e1toa = m_ifE1toaCombo && m_ifE1toaCombo->currentData().toString() == QStringLiteral("1");
+    const bool j1toa = m_ifJ1toaCombo && m_ifJ1toaCombo->currentData().toString() == QStringLiteral("1");
+
+    // 兼容旧工程：若同时勾选了一次成洞与逐级开挖，优先保留逐级开挖并清空一次成洞标志，防止 LOAD_JA 串改。
+    const bool staged = (e1toa || j1toa) || !(eAll || jAll);
+    const bool unreinf = staged ? e1toa : eAll;
+    const bool reinf = staged ? j1toa : jAll;
+
+    if (staged && (eAll || jAll))
     {
-        if (!check || !combo)
-            return;
-        const QSignalBlocker blocker(check);
-        check->setChecked(combo->currentData().toString() == QStringLiteral("1"));
-    };
-    syncOne(ui->chkIfEall, m_ifEallCombo);
-    syncOne(ui->chkIfJall, m_ifJallCombo);
-    syncOne(ui->chkIfE1toa, m_ifE1toaCombo);
-    syncOne(ui->chkIfJ1toa, m_ifJ1toaCombo);
+        auto clearFlag = [](QComboBox* combo)
+        {
+            if (!combo)
+                return;
+            const QSignalBlocker blocker(combo);
+            const int idx = combo->findData(QStringLiteral("0"));
+            if (idx >= 0)
+                combo->setCurrentIndex(idx);
+        };
+        clearFlag(m_ifEallCombo);
+        clearFlag(m_ifJallCombo);
+    }
+
+    if (ui->radioExcavationStaged && ui->radioExcavationOnce)
+    {
+        const QSignalBlocker b1(ui->radioExcavationStaged);
+        const QSignalBlocker b2(ui->radioExcavationOnce);
+        ui->radioExcavationStaged->setChecked(staged);
+        ui->radioExcavationOnce->setChecked(!staged);
+    }
+    if (ui->chkTaskUnreinforced)
+    {
+        const QSignalBlocker blocker(ui->chkTaskUnreinforced);
+        ui->chkTaskUnreinforced->setChecked(unreinf);
+    }
+    if (ui->chkTaskReinforced)
+    {
+        const QSignalBlocker blocker(ui->chkTaskReinforced);
+        ui->chkTaskReinforced->setChecked(reinf);
+    }
 }
 
 bool CaveSupportComputationPage::creepScheduleEnabled() const
@@ -669,6 +756,7 @@ CaveSupportComputationPage::~CaveSupportComputationPage()
 
 void CaveSupportComputationPage::beforeLoad()
 {
+    updateExcavationEndOptions();
     updateCraneBeamInstallStages();
     refreshSeepageSources();
     refreshWaterElevationHints(false, false);
@@ -681,6 +769,28 @@ void CaveSupportComputationPage::beforeLoad()
 
 void CaveSupportComputationPage::beforeUnload() {
     if(m_quietBoundarySelection)m_quietBoundarySelection->stop();}
+
+void CaveSupportComputationPage::updateExcavationEndOptions()
+{
+    if (!m_excavationEndCombo)
+        return;
+
+    const int stageCount = excavationLevelCount();
+    if (m_excavationEndStage >= stageCount || m_excavationEndStage < 0)
+        m_excavationEndStage = 0;
+
+    const QSignalBlocker blocker(m_excavationEndCombo);
+    m_excavationEndCombo->clear();
+    m_excavationEndCombo->addItem(
+        stageCount > 1 ? QStringLiteral("全部开挖（1～%1 级）").arg(stageCount)
+                       : QStringLiteral("全部开挖（共 1 级）"),
+        0);
+    for (int stage = 1; stage < stageCount; ++stage)
+        m_excavationEndCombo->addItem(QStringLiteral("至第 %1 级").arg(stage), stage);
+
+    const int idx = m_excavationEndCombo->findData(m_excavationEndStage);
+    m_excavationEndCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+}
 
 void CaveSupportComputationPage::updateCraneBeamInstallStages()
 {
@@ -716,9 +826,9 @@ void CaveSupportComputationPage::setExcavationLevelCount(int count)
 
     onExcavationLevelCountChanged(target);
 
-    // Fortran 中开挖层号使用 -1、-2、...、-N。
+    // Fortran 中开挖层号使用 -1、-2、...、-N；保留用户选择的自定义终止级。
     m_caseData.iexcaSta = QStringLiteral("-1");
-    m_caseData.iexcaEnd = QString::number(-target);
+    m_caseData.iexcaEnd = QString::number(-excavationEndStage());
 
     if (m_iexcaStaEdit)
         m_iexcaStaEdit->setText(m_caseData.iexcaSta);
@@ -729,6 +839,14 @@ void CaveSupportComputationPage::setExcavationLevelCount(int count)
 int CaveSupportComputationPage::excavationLevelCount() const
 {
     return m_iexcaMaxSpin ? qMax(1, m_iexcaMaxSpin->value()) : 1;
+}
+
+int CaveSupportComputationPage::excavationEndStage() const
+{
+    const int stageCount = excavationLevelCount();
+    if (m_excavationEndStage <= 0 || m_excavationEndStage >= stageCount)
+        return stageCount;
+    return m_excavationEndStage;
 }
 
 int CaveSupportComputationPage::calculationTypeCode() const
@@ -848,7 +966,8 @@ bool CaveSupportComputationPage::liningInnerBoundaryRequired() const
 
 bool CaveSupportComputationPage::craneBeamEnabled() const
 {
-    return m_craneBeamEnabledCheck && m_craneBeamEnabledCheck->isChecked();
+    return isStagedExcavationMode() && m_craneBeamEnabledCheck &&
+           m_craneBeamEnabledCheck->isChecked();
 }
 
 int CaveSupportComputationPage::craneBeamInstallStage() const
@@ -934,9 +1053,10 @@ void CaveSupportComputationPage::refreshBoltSupportUi()
 void CaveSupportComputationPage::refreshCraneBeamUi()
 {
     const bool staticEnabled = calculationTypeCode() == 1 || calculationTypeCode() == 3;
-    const bool enabled = staticEnabled && craneBeamEnabled();
+    const bool showGroup = staticEnabled && isStagedExcavationMode();
+    const bool enabled = showGroup && craneBeamEnabled();
     if (m_craneBeamGroup)
-        m_craneBeamGroup->setVisible(staticEnabled);
+        m_craneBeamGroup->setVisible(showGroup);
     if (m_craneBeamInstallStageCombo)
         m_craneBeamInstallStageCombo->setEnabled(enabled);
     if (m_craneBeamReleaseSpin)
@@ -1590,8 +1710,12 @@ void CaveSupportComputationPage::updateAnalysisModeUi()
     const bool showStatic = (typeCode == 1 || typeCode == 3);
     const bool showDynamic = (typeCode == 2 || typeCode == 3);
 
-    if (ui->formLayoutAnalysisType && ui->widgetExcavationTasks)
-        ui->formLayoutAnalysisType->setRowVisible(ui->widgetExcavationTasks, showStatic);
+    if (ui->formLayoutAnalysisType && ui->widgetExcavationMode)
+        ui->formLayoutAnalysisType->setRowVisible(ui->widgetExcavationMode, showStatic);
+    if (ui->formLayoutAnalysisType && ui->widgetSupportTasks)
+        ui->formLayoutAnalysisType->setRowVisible(ui->widgetSupportTasks, showStatic);
+    if (ui->formLayoutAnalysisType && m_excavationEndCombo)
+        ui->formLayoutAnalysisType->setRowVisible(m_excavationEndCombo, showStatic);
     if (ui->formLayoutAnalysisType && m_btnAutoStageFromLayer)
         ui->formLayoutAnalysisType->setRowVisible(m_btnAutoStageFromLayer, showStatic);
     if (ui->groupStaticControl)
@@ -1600,7 +1724,7 @@ void CaveSupportComputationPage::updateAnalysisModeUi()
         ui->groupStaticControl->setEnabled(showStatic);
     }
     if (m_craneBeamGroup)
-        m_craneBeamGroup->setVisible(showStatic);
+        m_craneBeamGroup->setVisible(showStatic && isStagedExcavationMode());
     if (m_optionalFeaturesGroup)
         m_optionalFeaturesGroup->setVisible(showStatic);
 
@@ -1745,7 +1869,7 @@ bool CaveSupportComputationPage::validateInputs(QString* errorMessage) const
             || m_ifE1toaCombo->currentData().toString() == QStringLiteral("1")
             || m_ifJ1toaCombo->currentData().toString() == QStringLiteral("1");
         if (!hasTask)
-            return fail(QStringLiteral("至少需要选择一种洞室开挖任务。"));
+            return fail(QStringLiteral("至少需要选择一种支护选项（无加固或加固）。"));
 
         // Hidden reinforcement field is ignored when no reinforced excavation task is enabled.
 
@@ -1854,9 +1978,12 @@ QString CaveSupportComputationPage::sectionText()
     text += QString("%1    %2    IF_CHEN    IDAY_CASE\n").arg(c.ifChen, c.idayCase);
     const QString projectDir =
         PublicVariables::instance().get(PublicConstants::kProjectDirectoryKey).toString();
+    const int endStage = excavationEndStage();
+    const bool craneInstalledInRange =
+        craneBeamEnabled() && craneBeamInstallStage() <= endStage;
     const QString stateSubdirectory=CaveExcavationProtocol::dynamicStateSubdirectory(
         liningEnabled(),c.ifJ1toa==QStringLiteral("1"),c.ifE1toa==QStringLiteral("1"),
-        c.ifJall==QStringLiteral("1"),iexcaMax,craneBeamEnabled());
+        c.ifJall==QStringLiteral("1"),endStage,craneInstalledInRange);
     QString caseDir = QDir(SolverFilePaths::outputRoot(projectDir)).filePath(stateSubdirectory);
     caseDir = QDir::toNativeSeparators(caseDir) + QDir::separator();
     text += QString("'%1'     DIRDYNA\n").arg(caseDir);
@@ -1934,6 +2061,7 @@ QJsonObject CaveSupportComputationPage::saveJson()
     obj[QStringLiteral("ncase")] = 1;
     obj[QStringLiteral("current_case")] = 0;
     obj[QStringLiteral("iexca_max")] = excavationLevelCount();
+    obj[QStringLiteral("excavation_end_stage")] = m_excavationEndStage;
 
     QJsonArray excavationDays;
     const bool useCreep = creepScheduleEnabled();
@@ -2176,6 +2304,21 @@ void CaveSupportComputationPage::loadJson(const QJsonObject& obj)
         m_craneBeamEnabledCheck->setChecked(craneEnabled);
     }
 
+    m_excavationEndStage = 0;
+    if (obj.contains(QStringLiteral("excavation_end_stage")))
+    {
+        const int savedEnd = obj.value(QStringLiteral("excavation_end_stage")).toInt(0);
+        m_excavationEndStage = (savedEnd > 0 && savedEnd < iexcaMax) ? savedEnd : 0;
+    }
+    else
+    {
+        bool endOk = false;
+        const int legacyEnd = qAbs(m_caseData.iexcaEnd.trimmed().toInt(&endOk));
+        if (endOk && legacyEnd >= 1 && legacyEnd < iexcaMax)
+            m_excavationEndStage = legacyEnd;
+    }
+    updateExcavationEndOptions();
+
     updateCraneBeamInstallStages();
     const int savedStage = obj.value(QStringLiteral("crane_beam_install_stage"))
                                .toInt(legacyInstallOk && legacyInstall < 0
@@ -2261,10 +2404,11 @@ void CaveSupportComputationPage::onExcavationLevelCountChanged(int count)
     }
     SolverUiLayoutHelper::fitTableToRows(m_excavationDaysTable, target, 2, 6);
 
+    updateExcavationEndOptions();
     if (!m_isUpdatingUi)
     {
         m_caseData.iexcaSta = QStringLiteral("-1");
-        m_caseData.iexcaEnd = QString::number(-target);
+        m_caseData.iexcaEnd = QString::number(-excavationEndStage());
         m_iexcaStaEdit->setText(m_caseData.iexcaSta);
         m_iexcaEndEdit->setText(m_caseData.iexcaEnd);
     }
@@ -2422,7 +2566,7 @@ void CaveSupportComputationPage::saveCurrentCase()
     CaseData& c = m_caseData;
     c.icase = 1;
     c.iexcaSta = QStringLiteral("-1");
-    c.iexcaEnd = QString::number(-excavationLevelCount());
+    c.iexcaEnd = QString::number(-excavationEndStage());
     c.ifEall = m_ifEallCombo->currentData().toString().trimmed();
     c.ifJall = m_ifJallCombo->currentData().toString().trimmed();
     c.ifE1toa = m_ifE1toaCombo->currentData().toString().trimmed();
@@ -2452,8 +2596,9 @@ void CaveSupportComputationPage::loadCaseToUi()
 {
     m_isUpdatingUi = true;
     const CaseData& c = m_caseData;
+    updateExcavationEndOptions();
     m_iexcaStaEdit->setText(QStringLiteral("-1"));
-    m_iexcaEndEdit->setText(QString::number(-excavationLevelCount()));
+    m_iexcaEndEdit->setText(QString::number(-excavationEndStage()));
 
     auto select = [](QComboBox* combo, const QString& value)
     {

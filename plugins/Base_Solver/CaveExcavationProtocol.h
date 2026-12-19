@@ -2,13 +2,204 @@
 
 #include <QDir>
 #include <QFile>
+#include <QHash>
 #include <QSaveFile>
+#include <QSet>
 #include <QString>
 #include <QTextStream>
+#include <QVarLengthArray>
 #include <QVector>
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <limits>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace CaveExcavationProtocol
 {
+struct BoundaryFace
+{
+    int element = 0;
+    QVector<qint64> pointIds;
+};
+
+// Topological index of solid-element faces (3D) or edges (2D) for excavation IIJX
+// export. Mirrors native FAEXCA (IDELBOUND=1): deduplicates collapsed-vertex faces,
+// drops zero-area/zero-length degenerate faces, excludes faces shared with same-stage
+// or earlier-excavated elements, and requires an actual retained solid neighbor on
+// the opposite side so unshared exterior or non-conforming slit faces are never
+// written into IIJX_E*/IIJX_T*.
+struct BoundaryTopology
+{
+    struct CompactFace
+    {
+        std::array<qint64, 4> pointIds{{0, 0, 0, 0}};
+        int count = 0;
+    };
+
+    struct FaceKey
+    {
+        std::array<qint64, 4> sortedIds{{
+            std::numeric_limits<qint64>::min(),
+            std::numeric_limits<qint64>::min(),
+            std::numeric_limits<qint64>::min(),
+            std::numeric_limits<qint64>::min()
+        }};
+        int count = 0;
+
+        bool operator==(const FaceKey& other) const
+        {
+            return count == other.count && sortedIds == other.sortedIds;
+        }
+    };
+
+    struct FaceKeyHash
+    {
+        size_t operator()(const FaceKey& key) const noexcept
+        {
+            size_t h = static_cast<size_t>(key.count);
+            for (int i = 0; i < key.count; ++i)
+            {
+                h ^= std::hash<qint64>{}(key.sortedIds[i])
+                     + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return h;
+        }
+    };
+
+    int dimension = 3;
+    std::unordered_map<FaceKey, QVarLengthArray<int, 2>, FaceKeyHash> ownersByKey;
+    QHash<int, QVarLengthArray<CompactFace, 6>> facesByElement;
+
+    explicit BoundaryTopology(int dim = 3)
+        : dimension(dim)
+    {
+    }
+
+    static bool canonicalizeFace(const qint64* rawPoints, int rawCount, int dimension,
+                                 CompactFace& uniqueOut, FaceKey& keyOut)
+    {
+        if (!rawPoints || rawCount <= 0)
+            return false;
+        const int minNodes = (dimension == 2 ? 2 : 3);
+        const int maxNodes = (dimension == 2 ? 2 : 4);
+        if (rawCount < minNodes || rawCount > maxNodes)
+            return false;
+
+        uniqueOut = CompactFace{};
+        for (int i = 0; i < rawCount; ++i)
+        {
+            const qint64 pid = rawPoints[i];
+            bool duplicate = false;
+            for (int j = 0; j < uniqueOut.count; ++j)
+            {
+                if (uniqueOut.pointIds[j] == pid)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate)
+            {
+                if (uniqueOut.count >= maxNodes)
+                    return false;
+                uniqueOut.pointIds[uniqueOut.count++] = pid;
+            }
+        }
+        if (uniqueOut.count < minNodes || uniqueOut.count > maxNodes)
+            return false;
+
+        keyOut = FaceKey{};
+        keyOut.count = uniqueOut.count;
+        for (int i = 0; i < uniqueOut.count; ++i)
+            keyOut.sortedIds[i] = uniqueOut.pointIds[i];
+        std::sort(keyOut.sortedIds.begin(), keyOut.sortedIds.begin() + keyOut.count);
+        return true;
+    }
+
+    void addElementFace(int elementId, const qint64* rawPoints, int rawCount)
+    {
+        if (elementId <= 0)
+            return;
+        CompactFace uniqueFace;
+        FaceKey key;
+        if (!canonicalizeFace(rawPoints, rawCount, dimension, uniqueFace, key))
+            return;
+
+        auto& owners = ownersByKey[key];
+        if (!owners.contains(elementId))
+            owners.push_back(elementId);
+        facesByElement[elementId].push_back(uniqueFace);
+    }
+
+    void addElementFace(int elementId, const QVector<qint64>& rawPoints)
+    {
+        addElementFace(elementId, rawPoints.constData(), int(rawPoints.size()));
+    }
+
+    QVector<BoundaryFace> extractInterfaceFaces(const QVector<int>& selectedElements,
+                                                const QSet<int>& excludedElements) const
+    {
+        QSet<int> effectiveExcluded = excludedElements;
+        effectiveExcluded.reserve(effectiveExcluded.size() + selectedElements.size());
+        for (int ke : selectedElements)
+            effectiveExcluded.insert(ke);
+
+        QVector<BoundaryFace> result;
+        std::unordered_set<FaceKey, FaceKeyHash> writtenKeys;
+
+        for (int ke : selectedElements)
+        {
+            const auto elemIt = facesByElement.constFind(ke);
+            if (elemIt == facesByElement.constEnd())
+                continue;
+
+            for (const CompactFace& face : elemIt.value())
+            {
+                FaceKey key;
+                key.count = face.count;
+                for (int i = 0; i < face.count; ++i)
+                    key.sortedIds[i] = face.pointIds[i];
+                std::sort(key.sortedIds.begin(), key.sortedIds.begin() + key.count);
+
+                if (writtenKeys.find(key) != writtenKeys.end())
+                    continue;
+
+                const auto ownerIt = ownersByKey.find(key);
+                if (ownerIt == ownersByKey.end())
+                    continue;
+
+                bool hasOtherExcludedOwner = false;
+                bool hasRetainedNeighbor = false;
+                for (int ownerKe : ownerIt->second)
+                {
+                    if (ownerKe == ke)
+                        continue;
+                    if (effectiveExcluded.contains(ownerKe))
+                    {
+                        hasOtherExcludedOwner = true;
+                        break;
+                    }
+                    hasRetainedNeighbor = true;
+                }
+
+                if (hasOtherExcludedOwner || !hasRetainedNeighbor)
+                    continue;
+
+                writtenKeys.insert(key);
+                BoundaryFace out;
+                out.element = ke;
+                out.pointIds.reserve(face.count);
+                for (int i = 0; i < face.count; ++i)
+                    out.pointIds.push_back(face.pointIds[i]);
+                result.push_back(std::move(out));
+            }
+        }
+        return result;
+    }
+};
+
 // Match the last static task actually requested by ICAVE. CASE01 itself is
 // never a static result directory in AUTOCAVE.
 inline QString dynamicStateSubdirectory(bool lining, bool incrementalSupport,
